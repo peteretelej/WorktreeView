@@ -39,7 +39,8 @@
         "connect-src": "ipc: http://ipc.localhost http: https:",
         "img-src": "'self' data:",
         "style-src": "'self' 'unsafe-inline'"
-      }
+      },
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
