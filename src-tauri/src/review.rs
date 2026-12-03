@@ -185,12 +185,25 @@ fn open_untracked_file(root: &Path, file: &str) -> Result<Vec<u8>, CommandError>
 }
 
 // The remote-tracking ref a remote branch's review defaults against: the
-// remote's own HEAD when the clone recorded it, else its main/master/develop.
+// project base when it is a branch of the same remote, else the remote's own
+// HEAD when the clone recorded it, else its main/master/develop.
 // The local primary checkout is often weeks stale on machines that review
 // remote branches without checking them out, so the remote's own state is
 // the fork point that shows only the branch's changes.
-fn remote_default_ref<'a>(remotes: &'a [String], target_ref: &str) -> Option<&'a str> {
+fn remote_default_ref<'a>(
+    remotes: &'a [String],
+    target_ref: &str,
+    project_base: Option<&'a str>,
+) -> Option<&'a str> {
     let (remote, _) = target_ref.strip_prefix("refs/remotes/")?.split_once('/')?;
+    let same_remote = project_base.filter(|base| {
+        base.strip_prefix("refs/remotes/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(base_remote, _)| base_remote == remote)
+    });
+    if same_remote.is_some() {
+        return same_remote;
+    }
     let candidates = [
         format!("refs/remotes/{remote}/HEAD"),
         format!("refs/remotes/{remote}/main"),
@@ -263,10 +276,10 @@ async fn refs_inventory_local(
         return Err(git_execution_error(&stderr));
     }
     let (heads, remotes, tags) = split_ref_classes(&stdout)?;
-    let primary = primary_branch_preferring(&heads, preferred.as_deref());
+    let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference));
+        .and_then(|reference| remote_default_ref(&remotes, reference, primary));
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let Some(worktree_branch) = worktree_branch {
@@ -339,10 +352,10 @@ async fn refs_inventory_remote(
     )
     .await?;
     let (heads, remotes, tags) = split_ref_classes(&first.ok(0)?.stdout)?;
-    let primary = primary_branch_preferring(&heads, preferred.as_deref());
+    let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference));
+        .and_then(|reference| remote_default_ref(&remotes, reference, primary));
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let (Some(worktree_branch), Some(primary)) = (&worktree_branch, primary) {
@@ -3767,17 +3780,24 @@ repo.to_str().unwrap().into(),
             "refs/remotes/azure/develop".to_string(),
         ];
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/origin/feature"),
+            remote_default_ref(&remotes, "refs/remotes/origin/feature", None),
             Some("refs/remotes/origin/HEAD")
         );
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/azure/feature"),
+            remote_default_ref(&remotes, "refs/remotes/azure/feature", None),
             Some("refs/remotes/azure/develop")
         );
         // No candidate on the target's remote and no cross-remote pickup.
-        assert_eq!(remote_default_ref(&remotes, "refs/remotes/upstream/main"), None);
-        assert_eq!(remote_default_ref(&remotes, "refs/heads/main"), None);
-        assert_eq!(remote_default_ref(&remotes, "HEAD"), None);
+        assert_eq!(remote_default_ref(&remotes, "refs/remotes/upstream/main", None), None);
+        assert_eq!(remote_default_ref(&remotes, "refs/heads/main", None), None);
+        assert_eq!(remote_default_ref(&remotes, "HEAD", None), None);
+        // A project base on the target's remote wins; one elsewhere does not.
+        let base = Some("refs/remotes/origin/develop");
+        assert_eq!(remote_default_ref(&remotes, "refs/remotes/origin/feature", base), base);
+        assert_eq!(
+            remote_default_ref(&remotes, "refs/remotes/azure/feature", base),
+            Some("refs/remotes/azure/develop")
+        );
     }
 
     #[tokio::test]

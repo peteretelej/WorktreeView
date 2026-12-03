@@ -189,15 +189,16 @@ pub(crate) fn canonical_base_sha(base: &str) -> &str {
     }
 }
 
-// A per-project choice stored in the app wins when that branch still exists
-// locally; otherwise the built-in main/master order applies.
-pub(crate) fn primary_branch_preferring<'a>(branches: &'a [String], preferred: Option<&str>) -> Option<&'a str> {
-    if let Some(preferred) = preferred {
-        if let Some(found) = branches.iter().find(|branch| branch.as_str() == preferred) {
-            return Some(found.as_str());
-        }
-    }
-    primary_branch(branches)
+// The stored project base wins while it still exists, local or remote-tracking.
+pub(crate) fn primary_branch_preferring<'a>(
+    branches: &'a [String],
+    remotes: &'a [String],
+    preferred: Option<&str>,
+) -> Option<&'a str> {
+    let stored = preferred.and_then(|preferred| {
+        branches.iter().chain(remotes).find(|branch| branch.as_str() == preferred)
+    });
+    stored.map(String::as_str).or_else(|| primary_branch(branches))
 }
 
 pub(crate) fn primary_branch(branches: &[String]) -> Option<&str> {
@@ -333,12 +334,14 @@ mod tests {
     #[test]
     fn stored_choice_wins_only_while_the_branch_exists() {
         let heads: Vec<String> = vec!["refs/heads/main".into(), "refs/heads/develop".into()];
-        assert_eq!(primary_branch_preferring(&heads, Some("refs/heads/develop")), Some("refs/heads/develop"));
-        assert_eq!(primary_branch_preferring(&heads, Some("refs/heads/gone")), Some("refs/heads/main"));
-        assert_eq!(primary_branch_preferring(&heads, None), Some("refs/heads/main"));
+        let remotes: Vec<String> = vec!["refs/remotes/origin/develop".into()];
+        let pick = |preferred| primary_branch_preferring(&heads, &remotes, preferred);
+        assert_eq!(pick(Some("refs/heads/develop")), Some("refs/heads/develop"));
+        assert_eq!(pick(Some("refs/remotes/origin/develop")), Some("refs/remotes/origin/develop"));
+        assert_eq!(pick(Some("refs/remotes/origin/gone")), Some("refs/heads/main"));
+        assert_eq!(pick(None), Some("refs/heads/main"));
         let gitflow: Vec<String> = vec!["refs/heads/develop".into()];
-        assert_eq!(primary_branch_preferring(&gitflow, None), None);
-        assert_eq!(primary_branch_preferring(&gitflow, Some("refs/heads/develop")), Some("refs/heads/develop"));
+        assert_eq!(primary_branch_preferring(&gitflow, &[], None), None);
     }
 
     #[test]

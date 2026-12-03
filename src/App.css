@@ -2246,7 +2246,8 @@ button:disabled {
 .branch-picker { position: relative; display: grid; width: 180px; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; color: var(--muted); font-size: 9px; text-transform: uppercase; }
 .branch-picker label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .branch-selection { overflow: hidden; max-width: 90px; color: var(--foreground); font-size: 9px; text-overflow: ellipsis; text-transform: none; white-space: nowrap; }
-.branch-picker input { grid-column: 1 / -1; width: 100%; height: 29px; padding: 0 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--background); color: var(--foreground); font: 11px var(--font-mono); text-transform: none; }
+.branch-picker input { grid-column: 1 / -1; }
+.branch-picker input, .base-tree input { width: 100%; height: 29px; padding: 0 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--background); color: var(--foreground); font: 11px var(--font-mono); text-transform: none; }
 .branch-options { position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; display: flex; width: min(280px, calc(100vw - 40px)); max-height: 320px; overflow-y: auto; flex-direction: column; padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: var(--elevated); box-shadow: var(--shadow-dropdown); text-transform: none; }
 .branch-options > button { flex: none; overflow: hidden; padding: 6px 7px; border: 0; border-radius: 3px; background: transparent; color: var(--foreground); cursor: pointer; font: 11px var(--font-mono); text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 .branch-options > button:hover, .branch-options > button:focus-visible, .branch-options > button[aria-selected="true"] { background: var(--primary-soft); }
@@ -2771,3 +2772,20 @@ button.comment-anchor:hover code { text-decoration: underline; text-underline-of
 .skill-cue-copy { display: flex; min-width: 0; flex-direction: column; gap: 2px; text-align: left; }
 .skill-cue-copy strong { font-weight: 600; }
 .skill-cue-copy span { color: var(--muted); }
+
+.base-select { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 8px; border: 1px solid var(--primary); border-radius: 5px; background: var(--background); color: var(--foreground); font: 11px var(--font-mono); cursor: pointer; }
+.base-select:hover { background: var(--surface-2); }
+.base-select svg { color: var(--primary); }
+.base-select-label { color: var(--muted); }
+.base-select code { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.base-tree { display: flex; flex-direction: column; gap: 6px; }
+.base-tree-list { display: flex; max-height: 360px; flex-direction: column; overflow-y: auto; }
+.base-tree-group, .base-tree-ref { display: flex; flex: none; width: 100%; align-items: center; gap: 5px; overflow: hidden; padding: 5px 7px; border: 0; border-radius: 3px; background: transparent; color: var(--foreground); cursor: pointer; font: 11px var(--font-mono); text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.base-tree-group:hover, .base-tree-ref:hover, .base-tree-group:focus-visible, .base-tree-ref:focus-visible, .base-tree-ref[aria-pressed="true"] { background: var(--primary-soft); }
+.base-tree-group { color: var(--muted); font-weight: 600; }
+.base-tree-group .chev { flex: none; transition: transform 0.12s; }
+.base-tree-group[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.base-tree-count { margin-left: auto; font-weight: 400; }
+.base-tree-ref { display: block; padding-left: 24px; }
+.base-tree-empty { padding: 8px; color: var(--muted); font-size: 10px; text-align: center; }
+.base-select-wrap { display: inline-flex; flex: none; align-items: center; gap: 4px; }

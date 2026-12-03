@@ -33,8 +33,9 @@ use commands::{
     match_comment_anchors, open_log_dir, open_remote_repo, open_repo, open_review_file,
     open_url, read_review_file, read_review_file_bytes, read_review_patch, remove_repo,
     remove_server_project, reply_comment, restart_mcp, save_server_connection, search_portal,
-    set_autostart_enabled, set_comment_resolved, set_repo_default_base, set_repo_pinned, set_server_project_pinned,
-    set_settings, set_skill_prompt, set_surface_pinned, update_review_request,
+    set_autostart_enabled, set_comment_resolved, set_repo_default_base, set_repo_pinned,
+    set_server_project_pinned, set_settings, set_skill_prompt, set_surface_pinned,
+    update_review_request,
 };
 use serde::Serialize;
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};

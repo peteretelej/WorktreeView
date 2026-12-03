@@ -57,6 +57,32 @@ export function shortToken(token: string) {
   return /^[0-9a-f]{40}$/i.test(refname) ? refname.slice(0, 7) : refname;
 }
 
+// "local/" keeps a stale local branch apart from its origin/ copy.
+export function baseRefLabel(ref: string) {
+  return ref.startsWith("refs/heads/") ? `local/${ref.slice("refs/heads/".length)}` : shortToken(ref);
+}
+
+export type BaseRefGroup = { label: "Local" | "Remote"; refs: { ref: string; name: string }[] };
+
+const REMOTE_BRANCH = /^refs\/remotes\/[^/]+\/(?!HEAD$)/;
+
+// Matches the shown name or the chip label.
+export function groupBaseRefs(refs: string[], query: string): BaseRefGroup[] {
+  const search = query.trim().toLowerCase();
+  const local: BaseRefGroup = { label: "Local", refs: [] };
+  const remote: BaseRefGroup = { label: "Remote", refs: [] };
+  for (const ref of refs) {
+    const group = ref.startsWith("refs/heads/") ? local : REMOTE_BRANCH.test(ref) ? remote : null;
+    if (!group) continue;
+    const name = shortToken(ref);
+    if (search && !name.toLowerCase().includes(search) && !baseRefLabel(ref).toLowerCase().includes(search)) continue;
+    group.refs.push({ ref, name });
+  }
+  const groups = [local, remote];
+  for (const group of groups) group.refs.sort((left, right) => left.name.localeCompare(right.name));
+  return search ? groups.filter((group) => group.refs.length > 0) : groups;
+}
+
 // Commit rows and meta lines only have room for a given name's first word.
 export function shortAuthor(author: string) {
   return author.split(/\s+/)[0] || author;

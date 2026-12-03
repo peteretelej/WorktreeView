@@ -72,7 +72,11 @@ async fn branch_inventory_local(path: &Path, preferred: Option<&str>) -> Result<
         .iter()
         .map(|record| record.ref_name.clone())
         .collect();
-    let default_branch = primary_branch_preferring(&heads, preferred).map(str::to_string);
+    let remote_names: Vec<String> = remote
+        .iter()
+        .map(|record| record.ref_name.clone())
+        .collect();
+    let default_branch = primary_branch_preferring(&heads, &remote_names, preferred).map(str::to_string);
 
     // One --merged pass answers for every ref at once; no per-branch
     // merge-base probes.
@@ -213,7 +217,11 @@ async fn branch_inventory_remote_with(
         .iter()
         .map(|record| record.ref_name.clone())
         .collect();
-    let default_branch = primary_branch_preferring(&heads, preferred).map(str::to_string);
+    let remote_names: Vec<String> = remote
+        .iter()
+        .map(|record| record.ref_name.clone())
+        .collect();
+    let default_branch = primary_branch_preferring(&heads, &remote_names, preferred).map(str::to_string);
 
     let mut second: Vec<BatchFragment> = Vec::new();
     let mut merged_slot = None;
@@ -611,6 +619,31 @@ mod tests {
         assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/trunk"));
 
         test_git(&repo, &["branch", "--quiet", "-D", "trunk"]);
+        let inventory = branch_inventory(&pool, path).await.unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/master"));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_accepts_a_remote_tracking_project_base() {
+        let repo = test_repo("inventory-remote-base");
+        test_git(&repo, &["branch", "-M", "master"]);
+        test_git(&repo, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+
+        let pool = test_pool().await;
+        let path = repo.to_str().unwrap().to_string();
+        sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, 'demo', 1, 1)")
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::store::set_repo_default_base_in_pool(&pool, &path, Some("refs/remotes/origin/develop"))
+            .await
+            .unwrap();
+        let inventory = branch_inventory(&pool, path.clone()).await.unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/remotes/origin/develop"));
+
+        test_git(&repo, &["update-ref", "-d", "refs/remotes/origin/develop"]);
         let inventory = branch_inventory(&pool, path).await.unwrap();
         assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/master"));
         std::fs::remove_dir_all(repo).unwrap();

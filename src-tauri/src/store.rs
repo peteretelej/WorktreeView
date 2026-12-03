@@ -420,6 +420,25 @@ pub(crate) async fn repo_default_base_in_pool(pool: &SqlitePool, path: &str) -> 
         .flatten()
 }
 
+fn base_branch_ref(branch: &str) -> Result<String, CommandError> {
+    if let Some(remote_branch) = branch.strip_prefix("refs/remotes/") {
+        return match remote_branch.split_once('/') {
+            Some((remote, name)) if !remote.is_empty() && !name.is_empty() && name != "HEAD" => {
+                crate::git::validate_ref(remote, "remote")?;
+                crate::git::validate_ref(name, "branch")?;
+                Ok(branch.to_string())
+            }
+            _ => Err(CommandError::new(
+                "invalid_path",
+                "A remote base must name a remote and a branch.",
+            )),
+        };
+    }
+    let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    crate::git::validate_ref(name, "branch")?;
+    Ok(format!("refs/heads/{name}"))
+}
+
 pub(crate) async fn set_repo_default_base_in_pool(
     pool: &SqlitePool,
     path: &str,
@@ -433,15 +452,16 @@ pub(crate) async fn set_repo_default_base_in_pool(
                 .await?;
         }
         Some(branch) => {
-            let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-            crate::git::validate_ref(name, "branch")?;
-            let full = format!("refs/heads/{name}");
+            let full = base_branch_ref(branch)?;
             let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM repos WHERE path = ?")
                 .bind(path)
                 .fetch_optional(pool)
                 .await?;
             if known.is_none() {
-                return Err(CommandError::new("persistence", "The repository is not stored, so its base branch cannot be saved."));
+                return Err(CommandError::new(
+                    "persistence",
+                    "The repository is not stored, so its base branch cannot be saved.",
+                ));
             }
             sqlx::query("INSERT INTO repo_default_base (repo_path, branch) VALUES (?, ?) ON CONFLICT(repo_path) DO UPDATE SET branch = excluded.branch")
                 .bind(path)
@@ -1026,9 +1046,13 @@ mod tests {
         upsert_repo(&pool, "/based", "based", 100).await.unwrap();
         assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
         set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
-        assert_eq!(repo_default_base_in_pool(&pool, "/based").await.as_deref(), Some("refs/heads/develop"));
-        set_repo_default_base_in_pool(&pool, "/based", Some("refs/heads/release/4.1")).await.unwrap();
-        assert_eq!(repo_default_base_in_pool(&pool, "/based").await.as_deref(), Some("refs/heads/release/4.1"));
+        let stored = repo_default_base_in_pool(&pool, "/based").await;
+        assert_eq!(stored.as_deref(), Some("refs/heads/develop"));
+        for branch in ["refs/heads/release/4.1", "refs/remotes/origin/release/4.1"] {
+            set_repo_default_base_in_pool(&pool, "/based", Some(branch)).await.unwrap();
+            let stored = repo_default_base_in_pool(&pool, "/based").await;
+            assert_eq!(stored.as_deref(), Some(branch));
+        }
         set_repo_default_base_in_pool(&pool, "/based", Some("  ")).await.unwrap();
         assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
         set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
@@ -1039,10 +1063,14 @@ mod tests {
     #[tokio::test]
     async fn repo_default_base_rejects_unknown_repos_and_bad_refs() {
         let pool = test_pool().await;
-        let missing = set_repo_default_base_in_pool(&pool, "/missing", Some("develop")).await.unwrap_err();
+        let missing = set_repo_default_base_in_pool(&pool, "/missing", Some("develop"))
+            .await
+            .unwrap_err();
         assert_eq!(missing.code, "persistence");
         upsert_repo(&pool, "/based", "based", 100).await.unwrap();
-        assert!(set_repo_default_base_in_pool(&pool, "/based", Some("-bad")).await.is_err());
+        for bad in ["-bad", "refs/remotes/origin/HEAD", "refs/remotes/origin", "refs/remotes/-origin/develop"] {
+            assert!(set_repo_default_base_in_pool(&pool, "/based", Some(bad)).await.is_err(), "{bad}");
+        }
         assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
     }
 
