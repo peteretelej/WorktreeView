@@ -218,6 +218,19 @@ fn remote_default_ref<'a>(
     })
 }
 
+// Without a stored project base, a local project follows the branch the
+// origin remote names as its default (refs/remotes/origin/HEAD).
+pub(crate) async fn origin_head(path: &std::path::Path) -> Option<String> {
+    match run_git(path, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).await {
+        Ok((0, stdout, _)) => std::str::from_utf8(&stdout)
+            .ok()
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
 pub(crate) async fn refs_inventory(
     pool: &SqlitePool,
     path: String,
@@ -232,7 +245,13 @@ pub(crate) async fn refs_inventory(
     }
     let preferred = repo_default_base_in_pool(pool, &path).await;
     match read_target(pool, &path).await? {
-        ReadTarget::Local(path) => refs_inventory_local(path, worktree_branch, target_ref, preferred).await,
+        ReadTarget::Local(path) => {
+            let preferred = match preferred {
+                Some(stored) => Some(stored),
+                None => origin_head(&path).await,
+            };
+            refs_inventory_local(path, worktree_branch, target_ref, preferred).await
+        }
         ReadTarget::Remote(target) => refs_inventory_remote(&target, worktree_branch, target_ref, preferred).await,
     }
 }
@@ -3840,7 +3859,8 @@ repo.to_str().unwrap().into(),
         let inventory = refs_inventory(&pool, repo.to_str().unwrap().into(), None, None)
             .await
             .unwrap();
-        assert_eq!(inventory.default_base, Some("refs/heads/main".into()));
+        // origin/HEAD names origin/main, which a local project follows.
+        assert_eq!(inventory.default_base, Some("refs/remotes/origin/main".into()));
 
         let inventory = refs_inventory(
             &pool,
@@ -3863,7 +3883,7 @@ repo.to_str().unwrap().into(),
         .unwrap();
         assert_eq!(inventory.default_base, Some(fork_sha));
 
-        // Local targets keep the primary-branch base.
+        // Local targets keep the project base, here origin's default branch.
         let inventory = refs_inventory(
             &pool,
 repo.to_str().unwrap().into(),
@@ -3872,7 +3892,7 @@ repo.to_str().unwrap().into(),
         )
         .await
         .unwrap();
-        assert_eq!(inventory.default_base, Some("refs/heads/main".into()));
+        assert_eq!(inventory.default_base, Some("refs/remotes/origin/main".into()));
 
         std::fs::remove_dir_all(repo).unwrap();
     }

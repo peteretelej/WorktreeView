@@ -42,7 +42,13 @@ pub(crate) async fn branch_inventory(
 ) -> Result<BranchInventory, CommandError> {
     let preferred = repo_default_base_in_pool(pool, &path).await;
     match read_target(pool, &path).await? {
-        ReadTarget::Local(path) => branch_inventory_local(&path, preferred.as_deref()).await,
+        ReadTarget::Local(path) => {
+            let preferred = match preferred {
+                Some(stored) => Some(stored),
+                None => crate::review::origin_head(&path).await,
+            };
+            branch_inventory_local(&path, preferred.as_deref()).await
+        }
         ReadTarget::Remote(target) => branch_inventory_remote(&target, preferred.as_deref()).await,
     }
 }
@@ -619,6 +625,29 @@ mod tests {
         assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/trunk"));
 
         test_git(&repo, &["branch", "--quiet", "-D", "trunk"]);
+        let inventory = branch_inventory(&pool, path).await.unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/master"));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_follows_origin_head_until_a_base_is_stored() {
+        let repo = test_repo("inventory-origin-head");
+        test_git(&repo, &["branch", "-M", "master"]);
+        test_git(&repo, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+        test_git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]);
+
+        let pool = test_pool().await;
+        let path = repo.to_str().unwrap().to_string();
+        sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, 'demo', 1, 1)")
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let inventory = branch_inventory(&pool, path.clone()).await.unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/remotes/origin/develop"));
+
+        crate::store::set_repo_default_base_in_pool(&pool, &path, Some("master")).await.unwrap();
         let inventory = branch_inventory(&pool, path).await.unwrap();
         assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/master"));
         std::fs::remove_dir_all(repo).unwrap();
