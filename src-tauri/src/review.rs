@@ -1,10 +1,11 @@
 use crate::cache;
+use crate::store::repo_default_base_in_pool;
 use crate::git::{
     acceptable_diff_exit, batch_fragment, configured_filter_names, effective_head_ref,
     ensure_work_tree, filter_override_args, fragment_sha, git_args, git_execution_error,
     no_index_diff_fragment, parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
     parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_failure,
-    primary_branch, read_target, read_worktree_target, reject_applicable_filters,
+    primary_branch_preferring, read_target, read_worktree_target, reject_applicable_filters,
     resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch,
     run_remote_batch_with, run_remote_read_with, stdin_git_command, unsupported_filter_error,
     validate_file, validate_ref, validate_scope_combination, validate_untracked_combination,
@@ -216,9 +217,10 @@ pub(crate) async fn refs_inventory(
     if let Some(target_ref) = &target_ref {
         validate_ref(target_ref, "target_ref")?;
     }
+    let preferred = repo_default_base_in_pool(pool, &path).await;
     match read_target(pool, &path).await? {
-        ReadTarget::Local(path) => refs_inventory_local(path, worktree_branch, target_ref).await,
-        ReadTarget::Remote(target) => refs_inventory_remote(&target, worktree_branch, target_ref).await,
+        ReadTarget::Local(path) => refs_inventory_local(path, worktree_branch, target_ref, preferred).await,
+        ReadTarget::Remote(target) => refs_inventory_remote(&target, worktree_branch, target_ref, preferred).await,
     }
 }
 
@@ -244,6 +246,7 @@ async fn refs_inventory_local(
     path: std::path::PathBuf,
     worktree_branch: Option<String>,
     target_ref: Option<String>,
+    preferred: Option<String>,
 ) -> Result<RefInventory, CommandError> {
     let (exit_code, stdout, stderr) = run_git(
         &path,
@@ -260,7 +263,7 @@ async fn refs_inventory_local(
         return Err(git_execution_error(&stderr));
     }
     let (heads, remotes, tags) = split_ref_classes(&stdout)?;
-    let primary = primary_branch(&heads);
+    let primary = primary_branch_preferring(&heads, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
         .and_then(|reference| remote_default_ref(&remotes, reference));
@@ -322,6 +325,7 @@ async fn refs_inventory_remote(
     target: &RemoteTarget,
     worktree_branch: Option<String>,
     target_ref: Option<String>,
+    preferred: Option<String>,
 ) -> Result<RefInventory, CommandError> {
     let first = run_remote_batch(
         target,
@@ -335,7 +339,7 @@ async fn refs_inventory_remote(
     )
     .await?;
     let (heads, remotes, tags) = split_ref_classes(&first.ok(0)?.stdout)?;
-    let primary = primary_branch(&heads);
+    let primary = primary_branch_preferring(&heads, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
         .and_then(|reference| remote_default_ref(&remotes, reference));

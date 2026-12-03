@@ -40,7 +40,7 @@ use crate::store::{
     add_server_project_in_pool, delete_server_connection_in_pool, get_settings_in_pool,
     list_server_connections_in_pool, load_repos, mark_activity_seen_in_pool, now_millis,
     open_remote_repo_path, open_repo_path, remove_repo_in_pool, remove_server_project_in_pool,
-    save_server_connection_in_pool, set_repo_pinned_in_pool, set_server_project_pinned_in_pool,
+    save_server_connection_in_pool, set_repo_default_base_in_pool, set_repo_pinned_in_pool, set_server_project_pinned_in_pool,
     set_settings_in_pool, set_skill_prompt_key_in_pool, Repo, ServerConnection, ServerProject,
     Settings,
 };
@@ -432,6 +432,15 @@ async fn worktree_change_count(worktree_path: &Path) -> Result<u32, CommandError
         return Err(git_execution_error(&stderr));
     }
     Ok(parse_status_count(&stdout))
+}
+
+#[tauri::command]
+pub(crate) async fn set_repo_default_base(
+    path: String,
+    branch: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), CommandError> {
+    set_repo_default_base_in_pool(&state.pool, &path, branch.as_deref()).await
 }
 
 #[tauri::command]

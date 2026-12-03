@@ -42,9 +42,11 @@
 //! `create_user_token` (rotation; printed once), `delete_user_token`
 //! (revoke a leaked token without deleting the account).
 //!
-//! 16 IPC commands are excluded from HTTP, each with the reason it has no
+//! 17 IPC commands are excluded from HTTP, each with the reason it has no
 //! server meaning: `set_repo_pinned` and `set_surface_pinned`
-//! (presentation prefs stay client-local), `get_settings` and
+//! (presentation prefs stay client-local), `set_repo_default_base` (the
+//! viewer's base-branch choice for a desktop project; server projects keep
+//! the main/master default), `get_settings` and
 //! `set_settings` (desktop-local settings; server bind config is
 //! ops-level, documented in docs/server.md), `mark_activity_seen` (the
 //! seen cursor would become one shared cross-user watermark),

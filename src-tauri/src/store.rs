@@ -410,6 +410,49 @@ pub(crate) async fn open_remote_repo_path(
     })
 }
 
+// Read failures fall back to the built-in order rather than failing the view.
+pub(crate) async fn repo_default_base_in_pool(pool: &SqlitePool, path: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>("SELECT branch FROM repo_default_base WHERE repo_path = ?")
+        .bind(path)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(crate) async fn set_repo_default_base_in_pool(
+    pool: &SqlitePool,
+    path: &str,
+    branch: Option<&str>,
+) -> Result<(), CommandError> {
+    match branch.map(str::trim).filter(|value| !value.is_empty()) {
+        None => {
+            sqlx::query("DELETE FROM repo_default_base WHERE repo_path = ?")
+                .bind(path)
+                .execute(pool)
+                .await?;
+        }
+        Some(branch) => {
+            let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+            crate::git::validate_ref(name, "branch")?;
+            let full = format!("refs/heads/{name}");
+            let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM repos WHERE path = ?")
+                .bind(path)
+                .fetch_optional(pool)
+                .await?;
+            if known.is_none() {
+                return Err(CommandError::new("persistence", "The repository is not stored, so its base branch cannot be saved."));
+            }
+            sqlx::query("INSERT INTO repo_default_base (repo_path, branch) VALUES (?, ?) ON CONFLICT(repo_path) DO UPDATE SET branch = excluded.branch")
+                .bind(path)
+                .bind(full)
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn set_repo_pinned_in_pool(
     pool: &SqlitePool,
     path: &str,
@@ -975,6 +1018,42 @@ mod tests {
         assert_eq!(load_repos(&pool).await.unwrap()[0].pinned_at, pinned);
         assert_eq!(set_repo_pinned_in_pool(&pool, "/pinned", false).await.unwrap(), None);
         assert_eq!(load_repos(&pool).await.unwrap()[0].pinned_at, None);
+    }
+
+    #[tokio::test]
+    async fn repo_default_base_set_replace_and_clear() {
+        let pool = test_pool().await;
+        upsert_repo(&pool, "/based", "based", 100).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+        set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await.as_deref(), Some("refs/heads/develop"));
+        set_repo_default_base_in_pool(&pool, "/based", Some("refs/heads/release/4.1")).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await.as_deref(), Some("refs/heads/release/4.1"));
+        set_repo_default_base_in_pool(&pool, "/based", Some("  ")).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+        set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
+        set_repo_default_base_in_pool(&pool, "/based", None).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+    }
+
+    #[tokio::test]
+    async fn repo_default_base_rejects_unknown_repos_and_bad_refs() {
+        let pool = test_pool().await;
+        let missing = set_repo_default_base_in_pool(&pool, "/missing", Some("develop")).await.unwrap_err();
+        assert_eq!(missing.code, "persistence");
+        upsert_repo(&pool, "/based", "based", 100).await.unwrap();
+        assert!(set_repo_default_base_in_pool(&pool, "/based", Some("-bad")).await.is_err());
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+    }
+
+    #[tokio::test]
+    async fn removing_a_repo_drops_its_default_base() {
+        let pool = test_pool().await;
+        upsert_repo(&pool, "/based", "based", 100).await.unwrap();
+        set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
+        remove_repo_in_pool(&pool, "/based").await.unwrap();
+        upsert_repo(&pool, "/based", "based", 200).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
     }
 
     #[tokio::test]

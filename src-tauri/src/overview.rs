@@ -1,9 +1,10 @@
 use crate::git::{
-    git_args, git_execution_error, parse_branch_records, parse_worktrees, primary_branch,
+    git_args, git_execution_error, parse_branch_records, parse_worktrees, primary_branch_preferring,
     read_target, run_git, run_remote_batch_with, BatchFragment, ReadTarget, RemoteTarget,
     BranchRecord,
     BranchSummary,
 };
+use crate::store::repo_default_base_in_pool;
 use crate::CommandError;
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -39,13 +40,14 @@ pub(crate) async fn branch_inventory(
     pool: &SqlitePool,
     path: String,
 ) -> Result<BranchInventory, CommandError> {
+    let preferred = repo_default_base_in_pool(pool, &path).await;
     match read_target(pool, &path).await? {
-        ReadTarget::Local(path) => branch_inventory_local(&path).await,
-        ReadTarget::Remote(target) => branch_inventory_remote(&target).await,
+        ReadTarget::Local(path) => branch_inventory_local(&path, preferred.as_deref()).await,
+        ReadTarget::Remote(target) => branch_inventory_remote(&target, preferred.as_deref()).await,
     }
 }
 
-async fn branch_inventory_local(path: &Path) -> Result<BranchInventory, CommandError> {
+async fn branch_inventory_local(path: &Path, preferred: Option<&str>) -> Result<BranchInventory, CommandError> {
     let (exit_code, stdout, stderr) =
         run_git(path, &["for-each-ref", "refs/heads", "refs/remotes", BRANCH_FORMAT]).await?;
     if exit_code != 0 {
@@ -70,7 +72,7 @@ async fn branch_inventory_local(path: &Path) -> Result<BranchInventory, CommandE
         .iter()
         .map(|record| record.ref_name.clone())
         .collect();
-    let default_branch = primary_branch(&heads).map(str::to_string);
+    let default_branch = primary_branch_preferring(&heads, preferred).map(str::to_string);
 
     // One --merged pass answers for every ref at once; no per-branch
     // merge-base probes.
@@ -154,13 +156,14 @@ fn branch_summary(
 // default branch, in a second sized exactly to what is needed. Batch-level
 // failures propagate like local spawn failures; fragment-level failures
 // degrade exactly like the local probes.
-async fn branch_inventory_remote(target: &RemoteTarget) -> Result<BranchInventory, CommandError> {
-    branch_inventory_remote_with(&crate::git::process_spawner(), target).await
+async fn branch_inventory_remote(target: &RemoteTarget, preferred: Option<&str>) -> Result<BranchInventory, CommandError> {
+    branch_inventory_remote_with(&crate::git::process_spawner(), target, preferred).await
 }
 
 async fn branch_inventory_remote_with(
     spawner: &crate::git::Spawner,
     target: &RemoteTarget,
+    preferred: Option<&str>,
 ) -> Result<BranchInventory, CommandError> {
     let unconditional = run_remote_batch_with(
         spawner,
@@ -210,7 +213,7 @@ async fn branch_inventory_remote_with(
         .iter()
         .map(|record| record.ref_name.clone())
         .collect();
-    let default_branch = primary_branch(&heads).map(str::to_string);
+    let default_branch = primary_branch_preferring(&heads, preferred).map(str::to_string);
 
     let mut second: Vec<BatchFragment> = Vec::new();
     let mut merged_slot = None;
@@ -587,6 +590,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inventory_follows_the_stored_project_base_while_it_exists() {
+        let repo = test_repo("inventory-stored-base");
+        test_git(&repo, &["branch", "-M", "master"]);
+        test_git(&repo, &["checkout", "--quiet", "-b", "trunk"]);
+        std::fs::write(repo.join("trunk.txt"), "trunk\n").unwrap();
+        test_git(&repo, &["add", "trunk.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "trunk work"]);
+        test_git(&repo, &["checkout", "--quiet", "master"]);
+
+        let pool = test_pool().await;
+        let path = repo.to_str().unwrap().to_string();
+        sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, 'demo', 1, 1)")
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::store::set_repo_default_base_in_pool(&pool, &path, Some("trunk")).await.unwrap();
+        let inventory = branch_inventory(&pool, path.clone()).await.unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/trunk"));
+
+        test_git(&repo, &["branch", "--quiet", "-D", "trunk"]);
+        let inventory = branch_inventory(&pool, path).await.unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/master"));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
     async fn worktree_branches_without_upstream_get_the_fallback() {
         let repo = test_repo("inventory-worktree");
         let linked = crate::testutil::test_path("inventory-worktree-linked");
@@ -661,7 +691,7 @@ mod tests {
             "/srv/repo",
         )
         .unwrap();
-        let inventory = branch_inventory_remote_with(&spawner, &target)
+        let inventory = branch_inventory_remote_with(&spawner, &target, None)
             .await
             .unwrap();
         assert_eq!(scripts.lock().unwrap().len(), 2);

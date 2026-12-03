@@ -189,6 +189,17 @@ pub(crate) fn canonical_base_sha(base: &str) -> &str {
     }
 }
 
+// A per-project choice stored in the app wins when that branch still exists
+// locally; otherwise the built-in main/master order applies.
+pub(crate) fn primary_branch_preferring<'a>(branches: &'a [String], preferred: Option<&str>) -> Option<&'a str> {
+    if let Some(preferred) = preferred {
+        if let Some(found) = branches.iter().find(|branch| branch.as_str() == preferred) {
+            return Some(found.as_str());
+        }
+    }
+    primary_branch(branches)
+}
+
 pub(crate) fn primary_branch(branches: &[String]) -> Option<&str> {
     if branches.iter().any(|branch| branch == "refs/heads/main") {
         Some("refs/heads/main")
@@ -317,6 +328,17 @@ mod tests {
         assert!(validate_file("-file.txt").is_err());
         assert!(validate_file("../file.txt").is_err());
         assert!(validate_file("src/file.txt").is_ok());
+    }
+
+    #[test]
+    fn stored_choice_wins_only_while_the_branch_exists() {
+        let heads: Vec<String> = vec!["refs/heads/main".into(), "refs/heads/develop".into()];
+        assert_eq!(primary_branch_preferring(&heads, Some("refs/heads/develop")), Some("refs/heads/develop"));
+        assert_eq!(primary_branch_preferring(&heads, Some("refs/heads/gone")), Some("refs/heads/main"));
+        assert_eq!(primary_branch_preferring(&heads, None), Some("refs/heads/main"));
+        let gitflow: Vec<String> = vec!["refs/heads/develop".into()];
+        assert_eq!(primary_branch_preferring(&gitflow, None), None);
+        assert_eq!(primary_branch_preferring(&gitflow, Some("refs/heads/develop")), Some("refs/heads/develop"));
     }
 
     #[test]

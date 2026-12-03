@@ -33,7 +33,7 @@ use commands::{
     match_comment_anchors, open_log_dir, open_remote_repo, open_repo, open_review_file,
     open_url, read_review_file, read_review_file_bytes, read_review_patch, remove_repo,
     remove_server_project, reply_comment, restart_mcp, save_server_connection, search_portal,
-    set_autostart_enabled, set_comment_resolved, set_repo_pinned, set_server_project_pinned,
+    set_autostart_enabled, set_comment_resolved, set_repo_default_base, set_repo_pinned, set_server_project_pinned,
     set_settings, set_skill_prompt, set_surface_pinned, update_review_request,
 };
 use serde::Serialize;
@@ -328,6 +328,7 @@ pub fn run() {
             fetch_project,
             fetch_review_objects,
             set_repo_pinned,
+            set_repo_default_base,
             set_surface_pinned,
             list_refs,
             list_commits,
@@ -736,8 +737,8 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        // The embedded set: the consolidated baseline plus 0002 through 0009.
-        assert_eq!(versions.len(), 9);
+        // The embedded set: the consolidated baseline plus 0002 through 0010.
+        assert_eq!(versions.len(), 10);
         sqlx::query("SELECT path, name, last_opened_at, created_at FROM repos LIMIT 1")
             .fetch_all(&pool)
             .await
@@ -798,7 +799,7 @@ mod tests {
                 .unwrap();
         // The overwritten backup held the first rebuilt store: the full
         // embedded migration set.
-        assert_eq!(preserved.0, 9);
+        assert_eq!(preserved.0, 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -873,7 +874,7 @@ mod tests {
                 .await
                 .unwrap();
         // The rebuilt store carries the full embedded migration set.
-        assert_eq!(versions.len(), 9);
+        assert_eq!(versions.len(), 10);
         sqlx::query("SELECT path, name, last_opened_at, created_at FROM repos LIMIT 1")
             .fetch_all(&pool)
             .await

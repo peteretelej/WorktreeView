@@ -7,10 +7,11 @@ normalized domain data through narrow, typed Tauri commands.
 
 ## Backend (`src-tauri/src`)
 
-- `commands.rs`: thin typed IPC adapters. The full command surface is 55
+- `commands.rs`: thin typed IPC adapters. The full command surface is 56
   commands: `open_repo`, `open_remote_repo`, `list_repos`, `list_worktrees`,
   `list_worktree_status`, `remove_repo`, `get_branch_inventory`,
   `fetch_project`, `fetch_review_objects`, `set_repo_pinned`,
+  `set_repo_default_base`,
   `set_surface_pinned`, `list_refs`, `list_commits`, `describe_commit`,
   `list_review_changes`, `list_surfaces`, `list_attention`,
   `list_portal_reviews`, `list_portal_threads`, `get_portal_thread`,
