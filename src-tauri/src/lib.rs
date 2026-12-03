@@ -315,7 +315,7 @@ pub fn run() {
             // tray menu's Quit (or the macOS app menu).
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                hide_main_window(window);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -386,6 +386,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
     app.run(|app_handle, event| {
+        // A Dock click on the running app sends reopen, not a second launch.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
+            show_main_window(app_handle);
+        }
         if let tauri::RunEvent::Exit = event {
             // Best-effort: stop the loopback listener so the server task
             // removes the config file; nothing joins the task. A
@@ -403,10 +408,51 @@ pub fn run() {
     });
 }
 
+// On macOS a fullscreen window hidden in place leaves its Space behind as an
+// empty black screen, and show() cannot bring it back. Leave fullscreen first
+// and hide after the exit animation: is_fullscreen() turns false at once and a
+// hide during the animation is ignored, so the wait is a fixed span. The
+// window stays transparent meanwhile; show_main_window restores it.
+fn hide_main_window(window: &tauri::Window) {
+    if !window.is_fullscreen().unwrap_or(false) {
+        let _ = window.hide();
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    set_window_alpha(window.ns_window().ok(), 0.0);
+    let _ = window.set_fullscreen(false);
+    let window = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let target = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let _ = target.hide();
+        });
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn set_window_alpha(ns_window: Option<*mut std::ffi::c_void>, alpha: f64) {
+    let Some(ptr) = ns_window.filter(|ptr| !ptr.is_null()) else {
+        return;
+    };
+    // SAFETY: Tauri hands out the live NSWindow of this window, and every
+    // caller runs on the main thread.
+    let ns_window = unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() };
+    ns_window.setAlphaValue(alpha);
+}
+
 // Reveal and raise the main window; shared by the tray click, the tray
-// menu's Open item, and second-launch forwarding.
+// menu's Open item, second-launch forwarding and the macOS reopen event.
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        {
+            let target = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                set_window_alpha(target.ns_window().ok(), 1.0);
+            });
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
