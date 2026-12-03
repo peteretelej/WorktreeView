@@ -2379,7 +2379,9 @@ mod tests {
             let marker = PathBuf::from(std::env::var_os(MARKER_ENV).unwrap());
             let pool = test_pool().await;
             let error = review_patch(
+                &pool,
                 repo.to_str().unwrap().into(),
+                None,
                 base,
                 None,
                 true,
