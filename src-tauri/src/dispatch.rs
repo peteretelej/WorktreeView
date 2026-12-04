@@ -45,8 +45,9 @@
 //! 17 IPC commands are excluded from HTTP, each with the reason it has no
 //! server meaning: `set_repo_pinned` and `set_surface_pinned`
 //! (presentation prefs stay client-local), `set_repo_default_base` (the
-//! viewer's base-branch choice for a desktop project; server projects keep
-//! the main/master default), `get_settings` and
+//! viewer's base-branch choice for a desktop project; server projects read
+//! their repositories locally, so they get the built-in default:
+//! `origin/HEAD`, then main/master), `get_settings` and
 //! `set_settings` (desktop-local settings; server bind config is
 //! ops-level, documented in docs/server.md), `mark_activity_seen` (the
 //! seen cursor would become one shared cross-user watermark),
