@@ -490,7 +490,7 @@ mod tests {
     #[cfg(unix)]
     use crate::review::review_changes;
     #[cfg(unix)]
-    use crate::read_review_patch;
+    use crate::review::review_patch;
     #[cfg(unix)]
     use std::process::Command as StdCommand;
 
@@ -662,8 +662,10 @@ mod tests {
         assert!(index.files.iter().any(|file| file.path == "tracked.txt"));
         assert!(!marker.exists());
 
-        let patch = read_review_patch(
+        let patch = review_patch(
+            &pool,
             repo.to_str().unwrap().into(),
+            None,
             "HEAD".into(),
             None,
             false,

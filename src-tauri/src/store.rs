@@ -410,6 +410,69 @@ pub(crate) async fn open_remote_repo_path(
     })
 }
 
+// Read failures fall back to the built-in order rather than failing the view.
+pub(crate) async fn repo_default_base_in_pool(pool: &SqlitePool, path: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>("SELECT branch FROM repo_default_base WHERE repo_path = ?")
+        .bind(path)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn base_branch_ref(branch: &str) -> Result<String, CommandError> {
+    if let Some(remote_branch) = branch.strip_prefix("refs/remotes/") {
+        return match remote_branch.split_once('/') {
+            Some((remote, name)) if !remote.is_empty() && !name.is_empty() && name != "HEAD" => {
+                crate::git::validate_ref(remote, "remote")?;
+                crate::git::validate_ref(name, "branch")?;
+                Ok(branch.to_string())
+            }
+            _ => Err(CommandError::new(
+                "invalid_path",
+                "A remote base must name a remote and a branch.",
+            )),
+        };
+    }
+    let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    crate::git::validate_ref(name, "branch")?;
+    Ok(format!("refs/heads/{name}"))
+}
+
+pub(crate) async fn set_repo_default_base_in_pool(
+    pool: &SqlitePool,
+    path: &str,
+    branch: Option<&str>,
+) -> Result<(), CommandError> {
+    match branch.map(str::trim).filter(|value| !value.is_empty()) {
+        None => {
+            sqlx::query("DELETE FROM repo_default_base WHERE repo_path = ?")
+                .bind(path)
+                .execute(pool)
+                .await?;
+        }
+        Some(branch) => {
+            let full = base_branch_ref(branch)?;
+            let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM repos WHERE path = ?")
+                .bind(path)
+                .fetch_optional(pool)
+                .await?;
+            if known.is_none() {
+                return Err(CommandError::new(
+                    "persistence",
+                    "The repository is not stored, so its base branch cannot be saved.",
+                ));
+            }
+            sqlx::query("INSERT INTO repo_default_base (repo_path, branch) VALUES (?, ?) ON CONFLICT(repo_path) DO UPDATE SET branch = excluded.branch")
+                .bind(path)
+                .bind(full)
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn set_repo_pinned_in_pool(
     pool: &SqlitePool,
     path: &str,
@@ -975,6 +1038,50 @@ mod tests {
         assert_eq!(load_repos(&pool).await.unwrap()[0].pinned_at, pinned);
         assert_eq!(set_repo_pinned_in_pool(&pool, "/pinned", false).await.unwrap(), None);
         assert_eq!(load_repos(&pool).await.unwrap()[0].pinned_at, None);
+    }
+
+    #[tokio::test]
+    async fn repo_default_base_set_replace_and_clear() {
+        let pool = test_pool().await;
+        upsert_repo(&pool, "/based", "based", 100).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+        set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
+        let stored = repo_default_base_in_pool(&pool, "/based").await;
+        assert_eq!(stored.as_deref(), Some("refs/heads/develop"));
+        for branch in ["refs/heads/release/4.1", "refs/remotes/origin/release/4.1"] {
+            set_repo_default_base_in_pool(&pool, "/based", Some(branch)).await.unwrap();
+            let stored = repo_default_base_in_pool(&pool, "/based").await;
+            assert_eq!(stored.as_deref(), Some(branch));
+        }
+        set_repo_default_base_in_pool(&pool, "/based", Some("  ")).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+        set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
+        set_repo_default_base_in_pool(&pool, "/based", None).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+    }
+
+    #[tokio::test]
+    async fn repo_default_base_rejects_unknown_repos_and_bad_refs() {
+        let pool = test_pool().await;
+        let missing = set_repo_default_base_in_pool(&pool, "/missing", Some("develop"))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "persistence");
+        upsert_repo(&pool, "/based", "based", 100).await.unwrap();
+        for bad in ["-bad", "refs/remotes/origin/HEAD", "refs/remotes/origin", "refs/remotes/-origin/develop"] {
+            assert!(set_repo_default_base_in_pool(&pool, "/based", Some(bad)).await.is_err(), "{bad}");
+        }
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
+    }
+
+    #[tokio::test]
+    async fn removing_a_repo_drops_its_default_base() {
+        let pool = test_pool().await;
+        upsert_repo(&pool, "/based", "based", 100).await.unwrap();
+        set_repo_default_base_in_pool(&pool, "/based", Some("develop")).await.unwrap();
+        remove_repo_in_pool(&pool, "/based").await.unwrap();
+        upsert_repo(&pool, "/based", "based", 200).await.unwrap();
+        assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
     }
 
     #[tokio::test]

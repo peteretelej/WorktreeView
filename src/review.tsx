@@ -16,7 +16,7 @@ import { canReRequest, canVerdict, canWithdraw, requestStatusLabel, validateRequ
 import { CommentStream, CommentThreadView, DraftComposer, InlineCommentComposer, inlineCards, selectableRow, type CanvasPaneContext, type CommentsApi, type PaneTab } from "./comments.tsx";
 import { CommentBody } from "./markdown.tsx";
 import { ReviewsStrip } from "./canvas.tsx";
-import { errorMessage, shortToken } from "./format";
+import { baseRefLabel, errorMessage, groupBaseRefs, shortToken, type BaseRefGroup } from "./format";
 import { unwrapLoad, type RemoteLoad } from "./remoteLoads";
 import { CopyButton, Empty, Pager, useLivePaneWidths, usePaneWidth } from "./ui";
 import { capPaneWidths } from "./panes.ts";
@@ -452,6 +452,60 @@ function RequestForm({ identityKey, headSha, source, onCreated }: { identityKey:
       <button className="request-action primary" type="submit" disabled={submitting}>{submitting ? "Sending..." : "Send request"}</button>
     </div>
   </form>;
+}
+
+export function BaseBranchSelect({ branches, value, onChange }: { branches: string[]; value: string | null; onChange: (branch: string | null) => void }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    function onOutside(event: MouseEvent) {
+      if (rootRef.current && event.target instanceof Node && !rootRef.current.contains(event.target)) setOpen(false);
+    }
+    function onKey(event: KeyboardEvent) { if (event.key === "Escape") setOpen(false); }
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onOutside); document.removeEventListener("keydown", onKey); };
+  }, [open]);
+  // The stored base comes back with the next inventory load, which takes a
+  // moment on a large repository; the chip shows the pick until then so it
+  // does not read as a missed click.
+  const [picked, setPicked] = useState<string | null>(null);
+  useEffect(() => setPicked(null), [value]);
+  const shown = picked ?? value;
+  const pick = (next: string | null) => { setOpen(false); if (next === shown) return; setPicked(next); onChange(next); };
+  return <div className="compare-wrap base-select-wrap" ref={rootRef}><button className="base-select" type="button" aria-haspopup="true" aria-expanded={open} title="Project base branch: the default review base for its worktrees" onClick={() => setOpen((current) => !current)}><GitBranch size={12} /><span className="base-select-label">base</span><code>{shown ? baseRefLabel(shown) : "none"}</code><ChevronDown size={11} /></button>{shown && <CopyButton value={shortToken(shown)} label="Copy branch name" />}{open && <div className="compare-pop" role="group" aria-label="Project base branch"><BaseBranchTree branches={branches} value={shown} onPick={pick} /></div>}</div>;
+}
+
+// Groups start folded except the one holding the current base, so thousands
+// of remote branches do not render on open; a search unfolds every match.
+function BaseBranchTree({ branches, value, onPick }: { branches: string[]; value: string | null; onPick: (ref: string | null) => void }) {
+  const [query, setQuery] = useState("");
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
+  const [pages, setPages] = useState<Record<string, number>>({});
+  const groups = useMemo(() => groupBaseRefs(branches, query), [branches, query]);
+  const searching = query.trim() !== "";
+  const isOpen = (group: BaseRefGroup) => !(folded[group.label] ?? !(searching || group.refs.some((item) => item.ref === value)));
+  const firstMatch = searching ? groups[0]?.refs[0]?.ref : undefined;
+  return <div className="base-tree">
+    <input aria-label="Search branches" placeholder="Search branches" autoFocus autoComplete="off" autoCorrect="off" spellCheck={false} value={query} onChange={(event) => { setQuery(event.currentTarget.value); setFolded({}); setPages({}); }} onKeyDown={(event) => { if (event.key === "Enter" && firstMatch) onPick(firstMatch); }} />
+    {/* Rows pick on mousedown and keep focus in the search box: once it holds
+        text, its blur swallowed the first click in the macOS webview. */}
+    <div className="base-tree-list" onMouseDown={(event) => event.preventDefault()}>
+      {!searching && <button className="base-tree-ref" type="button" title="Forget the stored base: origin's default branch, else main, then master" onMouseDown={() => onPick(null)} onClick={() => onPick(null)}>Built-in default</button>}
+      {groups.map((group) => {
+        const expanded = isOpen(group);
+        const pageCount = Math.max(1, Math.ceil(group.refs.length / BRANCH_PAGE_SIZE));
+        const page = Math.min(pages[group.label] ?? 0, pageCount - 1);
+        return <div key={group.label}>
+          <button className="base-tree-group" type="button" aria-expanded={expanded} onClick={() => setFolded((current) => ({ ...current, [group.label]: expanded }))}><ChevronRight size={12} className="chev" />{group.label}<span className="base-tree-count">{group.refs.length}</span></button>
+          {expanded && group.refs.slice(page * BRANCH_PAGE_SIZE, (page + 1) * BRANCH_PAGE_SIZE).map((item) => <button key={item.ref} className="base-tree-ref" type="button" aria-pressed={item.ref === value} title={item.ref} onMouseDown={() => onPick(item.ref)} onClick={() => onPick(item.ref)}>{item.name}</button>)}
+          {expanded && pageCount > 1 && <Pager label={`${group.label} branch pages`} page={page} pages={pageCount} total={group.refs.length} size={BRANCH_PAGE_SIZE} onPage={(next) => setPages((current) => ({ ...current, [group.label]: next }))} />}
+        </div>;
+      })}
+      {searching && groups.length === 0 && <span className="base-tree-empty">No matching branches</span>}
+    </div>
+  </div>;
 }
 
 export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target, refs, base, scope, reversed, index, loading, selectedFile, patch, patchError, patchLoading, fileView, diffPrefs, diffToggles, comments, content, contentLoading, contentError, imageSrc, imageError, imageLoading, onEnsureContent, canBack, canForward, onHistoryBack, onHistoryForward, onBack, onBaseChange, onTargetChange, onPreset, onReverse, onFileView, onFile, panes, onPaneVisibility, branchAction, focusedCommentId, reviewRefreshTick, requestRefreshTick, paneWidth, onPaneWidthCommit, onPaneReset, filesWidth, onFilesWidthCommit, onFilesReset, paneTab, onPaneTab, canvas, externalJump, osOpenRepoKey, osOpenBlocked, onOsOpenFailure, resolveSource, readOnly }: { repoPath: string; repoName: string; liveWorktree?: Worktree; worktrees?: Worktree[]; target: ReviewTarget; refs: RefInventory; base: string; scope: ReviewScope; reversed: boolean; index: ReviewIndex | null; loading: boolean; selectedFile: ChangedFile | null; patch: FilePatch | null; patchError: string; patchLoading: boolean; fileView: ChangedFilesView; diffPrefs: DiffPreferences; diffToggles: React.ReactNode; comments: CommentsApi; content: FileContent | null; contentLoading: boolean; contentError: string; imageSrc: string | null; imageError: string; imageLoading: boolean; onEnsureContent: () => void; canBack: boolean; canForward: boolean; onHistoryBack: () => void; onHistoryForward: () => void; onBack: () => void; onBaseChange: (value: string) => void; onTargetChange: (target: ReviewTarget) => void; onPreset: (preset: WorktreeReviewPreset) => void; onReverse: () => void; onFileView: (view: ChangedFilesView) => void; onFile: (file: ChangedFile) => void; panes: { files: boolean; comments: boolean }; onPaneVisibility: (next: { files: boolean; comments: boolean }) => void; branchAction?: { ref: string; busy: boolean; run: () => void } | null; focusedCommentId: number | null; reviewRefreshTick: number; requestRefreshTick: number; paneWidth: number; onPaneWidthCommit: (width: number) => void; onPaneReset: () => void; filesWidth: number; onFilesWidthCommit: (width: number) => void; onFilesReset: () => void; paneTab: PaneTab; onPaneTab: (tab: PaneTab) => void; canvas?: CanvasPaneContext; externalJump?: { filePath: string; line: number; nonce: number } | null; osOpenRepoKey?: string | null; osOpenBlocked?: boolean; onOsOpenFailure?: () => void; resolveSource: SourceResolver; readOnly: boolean }) {

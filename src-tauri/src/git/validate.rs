@@ -189,6 +189,18 @@ pub(crate) fn canonical_base_sha(base: &str) -> &str {
     }
 }
 
+// The stored project base wins while it still exists, local or remote-tracking.
+pub(crate) fn primary_branch_preferring<'a>(
+    branches: &'a [String],
+    remotes: &'a [String],
+    preferred: Option<&str>,
+) -> Option<&'a str> {
+    let stored = preferred.and_then(|preferred| {
+        branches.iter().chain(remotes).find(|branch| branch.as_str() == preferred)
+    });
+    stored.map(String::as_str).or_else(|| primary_branch(branches))
+}
+
 pub(crate) fn primary_branch(branches: &[String]) -> Option<&str> {
     if branches.iter().any(|branch| branch == "refs/heads/main") {
         Some("refs/heads/main")
@@ -317,6 +329,19 @@ mod tests {
         assert!(validate_file("-file.txt").is_err());
         assert!(validate_file("../file.txt").is_err());
         assert!(validate_file("src/file.txt").is_ok());
+    }
+
+    #[test]
+    fn stored_choice_wins_only_while_the_branch_exists() {
+        let heads: Vec<String> = vec!["refs/heads/main".into(), "refs/heads/develop".into()];
+        let remotes: Vec<String> = vec!["refs/remotes/origin/develop".into()];
+        let pick = |preferred| primary_branch_preferring(&heads, &remotes, preferred);
+        assert_eq!(pick(Some("refs/heads/develop")), Some("refs/heads/develop"));
+        assert_eq!(pick(Some("refs/remotes/origin/develop")), Some("refs/remotes/origin/develop"));
+        assert_eq!(pick(Some("refs/remotes/origin/gone")), Some("refs/heads/main"));
+        assert_eq!(pick(None), Some("refs/heads/main"));
+        let gitflow: Vec<String> = vec!["refs/heads/develop".into()];
+        assert_eq!(primary_branch_preferring(&gitflow, &[], None), None);
     }
 
     #[test]

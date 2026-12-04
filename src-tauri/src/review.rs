@@ -1,10 +1,11 @@
 use crate::cache;
+use crate::store::repo_default_base_in_pool;
 use crate::git::{
     acceptable_diff_exit, batch_fragment, configured_filter_names, effective_head_ref,
     ensure_work_tree, filter_override_args, fragment_sha, git_args, git_execution_error,
     no_index_diff_fragment, parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
     parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_failure,
-    primary_branch, read_target, read_worktree_target, reject_applicable_filters,
+    primary_branch_preferring, read_target, read_worktree_target, reject_applicable_filters,
     resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch,
     run_remote_batch_with, run_remote_read_with, stdin_git_command, unsupported_filter_error,
     validate_file, validate_ref, validate_scope_combination, validate_untracked_combination,
@@ -184,12 +185,25 @@ fn open_untracked_file(root: &Path, file: &str) -> Result<Vec<u8>, CommandError>
 }
 
 // The remote-tracking ref a remote branch's review defaults against: the
-// remote's own HEAD when the clone recorded it, else its main/master/develop.
+// project base when it is a branch of the same remote, else the remote's own
+// HEAD when the clone recorded it, else its main/master/develop.
 // The local primary checkout is often weeks stale on machines that review
 // remote branches without checking them out, so the remote's own state is
 // the fork point that shows only the branch's changes.
-fn remote_default_ref<'a>(remotes: &'a [String], target_ref: &str) -> Option<&'a str> {
+fn remote_default_ref<'a>(
+    remotes: &'a [String],
+    target_ref: &str,
+    project_base: Option<&'a str>,
+) -> Option<&'a str> {
     let (remote, _) = target_ref.strip_prefix("refs/remotes/")?.split_once('/')?;
+    let same_remote = project_base.filter(|base| {
+        base.strip_prefix("refs/remotes/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(base_remote, _)| base_remote == remote)
+    });
+    if same_remote.is_some() {
+        return same_remote;
+    }
     let candidates = [
         format!("refs/remotes/{remote}/HEAD"),
         format!("refs/remotes/{remote}/main"),
@@ -204,6 +218,19 @@ fn remote_default_ref<'a>(remotes: &'a [String], target_ref: &str) -> Option<&'a
     })
 }
 
+// Without a stored project base, a local project follows the branch the
+// origin remote names as its default (refs/remotes/origin/HEAD).
+pub(crate) async fn origin_head(path: &std::path::Path) -> Option<String> {
+    match run_git(path, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).await {
+        Ok((0, stdout, _)) => std::str::from_utf8(&stdout)
+            .ok()
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
 pub(crate) async fn refs_inventory(
     pool: &SqlitePool,
     path: String,
@@ -216,9 +243,16 @@ pub(crate) async fn refs_inventory(
     if let Some(target_ref) = &target_ref {
         validate_ref(target_ref, "target_ref")?;
     }
+    let preferred = repo_default_base_in_pool(pool, &path).await;
     match read_target(pool, &path).await? {
-        ReadTarget::Local(path) => refs_inventory_local(path, worktree_branch, target_ref).await,
-        ReadTarget::Remote(target) => refs_inventory_remote(&target, worktree_branch, target_ref).await,
+        ReadTarget::Local(path) => {
+            let preferred = match preferred {
+                Some(stored) => Some(stored),
+                None => origin_head(&path).await,
+            };
+            refs_inventory_local(path, worktree_branch, target_ref, preferred).await
+        }
+        ReadTarget::Remote(target) => refs_inventory_remote(&target, worktree_branch, target_ref, preferred).await,
     }
 }
 
@@ -244,6 +278,7 @@ async fn refs_inventory_local(
     path: std::path::PathBuf,
     worktree_branch: Option<String>,
     target_ref: Option<String>,
+    preferred: Option<String>,
 ) -> Result<RefInventory, CommandError> {
     let (exit_code, stdout, stderr) = run_git(
         &path,
@@ -260,10 +295,10 @@ async fn refs_inventory_local(
         return Err(git_execution_error(&stderr));
     }
     let (heads, remotes, tags) = split_ref_classes(&stdout)?;
-    let primary = primary_branch(&heads);
+    let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference));
+        .and_then(|reference| remote_default_ref(&remotes, reference, primary));
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let Some(worktree_branch) = worktree_branch {
@@ -322,6 +357,7 @@ async fn refs_inventory_remote(
     target: &RemoteTarget,
     worktree_branch: Option<String>,
     target_ref: Option<String>,
+    preferred: Option<String>,
 ) -> Result<RefInventory, CommandError> {
     let first = run_remote_batch(
         target,
@@ -335,10 +371,10 @@ async fn refs_inventory_remote(
     )
     .await?;
     let (heads, remotes, tags) = split_ref_classes(&first.ok(0)?.stdout)?;
-    let primary = primary_branch(&heads);
+    let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference));
+        .and_then(|reference| remote_default_ref(&remotes, reference, primary));
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let (Some(worktree_branch), Some(primary)) = (&worktree_branch, primary) {
@@ -2379,7 +2415,9 @@ mod tests {
             let marker = PathBuf::from(std::env::var_os(MARKER_ENV).unwrap());
             let pool = test_pool().await;
             let error = review_patch(
+                &pool,
                 repo.to_str().unwrap().into(),
+                None,
                 base,
                 None,
                 true,
@@ -3761,17 +3799,24 @@ repo.to_str().unwrap().into(),
             "refs/remotes/azure/develop".to_string(),
         ];
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/origin/feature"),
+            remote_default_ref(&remotes, "refs/remotes/origin/feature", None),
             Some("refs/remotes/origin/HEAD")
         );
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/azure/feature"),
+            remote_default_ref(&remotes, "refs/remotes/azure/feature", None),
             Some("refs/remotes/azure/develop")
         );
         // No candidate on the target's remote and no cross-remote pickup.
-        assert_eq!(remote_default_ref(&remotes, "refs/remotes/upstream/main"), None);
-        assert_eq!(remote_default_ref(&remotes, "refs/heads/main"), None);
-        assert_eq!(remote_default_ref(&remotes, "HEAD"), None);
+        assert_eq!(remote_default_ref(&remotes, "refs/remotes/upstream/main", None), None);
+        assert_eq!(remote_default_ref(&remotes, "refs/heads/main", None), None);
+        assert_eq!(remote_default_ref(&remotes, "HEAD", None), None);
+        // A project base on the target's remote wins; one elsewhere does not.
+        let base = Some("refs/remotes/origin/develop");
+        assert_eq!(remote_default_ref(&remotes, "refs/remotes/origin/feature", base), base);
+        assert_eq!(
+            remote_default_ref(&remotes, "refs/remotes/azure/feature", base),
+            Some("refs/remotes/azure/develop")
+        );
     }
 
     #[tokio::test]
@@ -3814,7 +3859,8 @@ repo.to_str().unwrap().into(),
         let inventory = refs_inventory(&pool, repo.to_str().unwrap().into(), None, None)
             .await
             .unwrap();
-        assert_eq!(inventory.default_base, Some("refs/heads/main".into()));
+        // origin/HEAD names origin/main, which a local project follows.
+        assert_eq!(inventory.default_base, Some("refs/remotes/origin/main".into()));
 
         let inventory = refs_inventory(
             &pool,
@@ -3837,7 +3883,7 @@ repo.to_str().unwrap().into(),
         .unwrap();
         assert_eq!(inventory.default_base, Some(fork_sha));
 
-        // Local targets keep the primary-branch base.
+        // Local targets keep the project base, here origin's default branch.
         let inventory = refs_inventory(
             &pool,
 repo.to_str().unwrap().into(),
@@ -3846,7 +3892,7 @@ repo.to_str().unwrap().into(),
         )
         .await
         .unwrap();
-        assert_eq!(inventory.default_base, Some("refs/heads/main".into()));
+        assert_eq!(inventory.default_base, Some("refs/remotes/origin/main".into()));
 
         std::fs::remove_dir_all(repo).unwrap();
     }

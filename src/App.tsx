@@ -22,7 +22,7 @@ import { canonicalBaseSha } from "./comments.ts";
 import type { CodeRef } from "./markdown.tsx";
 import { copyText } from "./clipboard";
 import { BrandMark, CopyButton, Empty, Pager, TopBar, UpdatedStamp } from "./ui";
-import { BRANCH_PAGE_SIZE, parseHunks, patchIdentityOf, sameReview, DiffToggles, ReviewView, type DiffPreferences, type FileContent, type FilePatch, type ReviewIndex } from "./review";
+import { BaseBranchSelect, BRANCH_PAGE_SIZE, parseHunks, patchIdentityOf, sameReview, DiffToggles, ReviewView, type DiffPreferences, type FileContent, type FilePatch, type ReviewIndex } from "./review";
 import { HistoryView, type CommitPage, type HistoryEntry, type HistoryState } from "./history";
 import "./App.css";
 
@@ -1166,6 +1166,13 @@ function App() {
     void refreshSurfaces(repoPath);
     setStatusNonce((nonce) => nonce + 1);
   }
+  async function changeBaseBranch(repoPath: string, branch: string | null) {
+    try {
+      await invoke("set_repo_default_base", { path: repoPath, branch });
+    } catch (error) { setOperationError(errorMessage(error)); return; }
+    setStatusNonce((nonce) => nonce + 1);
+  }
+
   async function refreshProject() {
     const repo = activeRepo;
     if (!repo) return;
@@ -1772,7 +1779,7 @@ function App() {
 </span>{activeInventory?.origin_url && <span className="meta-chip" title={activeInventory.origin_url}>
 <span className="meta-chip-label">{originSlug(activeInventory.origin_url)}</span>
 <CopyButton value={activeInventory.origin_url} label="Copy clone URL" />
-</span>}{activeInventory?.default_branch && <span className="meta-chip" title="Default branch">
+</span>}{activeInventory && !activeRepoRemote && activeInventory.branches.length > 0 ? <BaseBranchSelect branches={[...activeInventory.branches, ...activeInventory.remote_branches].map((branch) => branch.ref_name)} value={activeInventory.default_branch} onChange={(branch) => void changeBaseBranch(activeRepo.path, branch)} /> : activeInventory?.default_branch && <span className="meta-chip" title="Default branch">
 <span className="meta-chip-label">default {shortToken(activeInventory.default_branch)}</span>
 <CopyButton value={shortToken(activeInventory.default_branch)} label="Copy branch name" />
 </span>}</div>}</div>{activeRepo && <div className="heading-actions" ref={menuAnchorRef}>
