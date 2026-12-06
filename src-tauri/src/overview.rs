@@ -41,20 +41,14 @@ pub(crate) async fn branch_inventory(
     pool: &SqlitePool,
     path: String,
 ) -> Result<BranchInventory, CommandError> {
-    let preferred = repo_default_base_in_pool(pool, &path).await;
+    let stored = repo_default_base_in_pool(pool, &path).await;
     match read_target(pool, &path).await? {
-        ReadTarget::Local(path) => {
-            let preferred = match preferred {
-                Some(stored) => Some(stored),
-                None => crate::review::origin_head(&path).await,
-            };
-            branch_inventory_local(&path, preferred.as_deref()).await
-        }
-        ReadTarget::Remote(target) => branch_inventory_remote(&target, preferred.as_deref()).await,
+        ReadTarget::Local(path) => branch_inventory_local(&path, stored).await,
+        ReadTarget::Remote(target) => branch_inventory_remote(&target, stored.as_deref()).await,
     }
 }
 
-async fn branch_inventory_local(path: &Path, preferred: Option<&str>) -> Result<BranchInventory, CommandError> {
+async fn branch_inventory_local(path: &Path, stored: Option<String>) -> Result<BranchInventory, CommandError> {
     let (exit_code, stdout, stderr) =
         run_git(path, &["for-each-ref", "refs/heads", "refs/remotes", BRANCH_FORMAT]).await?;
     if exit_code != 0 {
@@ -83,7 +77,8 @@ async fn branch_inventory_local(path: &Path, preferred: Option<&str>) -> Result<
         .iter()
         .map(|record| record.ref_name.clone())
         .collect();
-    let default_branch = primary_branch_preferring(&heads, &remote_names, preferred).map(str::to_string);
+    let preferred = crate::review::preferred_base(path, &heads, &remote_names, stored).await;
+    let default_branch = primary_branch_preferring(&heads, &remote_names, preferred.as_deref()).map(str::to_string);
     // The default contains itself and its remote-tracking twin reads as
     // merged whenever local main is current; neither row may wear the
     // merged flag, in the UI or in what list_review_targets reports.
@@ -424,7 +419,9 @@ fn parse_ahead_behind(stdout: &[u8]) -> Result<Option<(u32, u32)>, CommandError>
 }
 
 async fn origin_url(path: &Path) -> Option<String> {
-    let (exit_code, stdout, _) = run_git(path, &["config", "--get", "remote.origin.url"])
+    // --default= keeps a repository without an origin remote off the failed
+    // command log; --get alone exits 1 for the missing key.
+    let (exit_code, stdout, _) = run_git(path, &["config", "--get", "--default=", "remote.origin.url"])
         .await
         .ok()?;
     if exit_code != 0 {
@@ -698,6 +695,37 @@ mod tests {
         test_git(&repo, &["branch", "--quiet", "-D", "trunk"]);
         let inventory = branch_inventory(&pool, path).await.unwrap();
         assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/master"));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_returns_to_origin_head_when_the_stored_base_is_deleted() {
+        let repo = test_repo("inventory-deleted-base");
+        test_git(&repo, &["branch", "-M", "master"]);
+        test_git(&repo, &["checkout", "--quiet", "-b", "trunk"]);
+        std::fs::write(repo.join("trunk.txt"), "trunk\n").unwrap();
+        test_git(&repo, &["add", "trunk.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "trunk work"]);
+        test_git(&repo, &["checkout", "--quiet", "master"]);
+        test_git(&repo, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+        test_git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]);
+
+        let pool = test_pool().await;
+        let path = repo.to_str().unwrap().to_string();
+        sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, 'demo', 1, 1)")
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::store::set_repo_default_base_in_pool(&pool, &path, Some("trunk")).await.unwrap();
+        let inventory = branch_inventory(&pool, path.clone()).await.unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/heads/trunk"));
+
+        test_git(&repo, &["branch", "--quiet", "-D", "trunk"]);
+        let inventory = branch_inventory(&pool, path).await.unwrap();
+        // The deleted base returns to origin's default, not past it to the
+        // local primary.
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/remotes/origin/develop"));
         std::fs::remove_dir_all(repo).unwrap();
     }
 

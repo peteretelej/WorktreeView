@@ -221,13 +221,31 @@ fn remote_default_ref<'a>(
 // Without a stored project base, a local project follows the branch the
 // origin remote names as its default (refs/remotes/origin/HEAD).
 pub(crate) async fn origin_head(path: &std::path::Path) -> Option<String> {
-    match run_git(path, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).await {
+    // for-each-ref exits 0 with no output where the symref is absent, so a
+    // project without origin/HEAD is not logged as a failed command.
+    match run_git(path, &["for-each-ref", "refs/remotes/origin/HEAD", "--format=%(symref)"]).await {
         Ok((0, stdout, _)) => std::str::from_utf8(&stdout)
             .ok()
             .map(str::trim)
             .filter(|reference| !reference.is_empty())
             .map(str::to_string),
         _ => None,
+    }
+}
+
+// A stored base is followed while it still exists; one that was deleted
+// counts as none, so it falls back to origin's default like a project that
+// never stored one. Resolved after the listing so existence is known.
+pub(crate) async fn preferred_base(
+    path: &std::path::Path,
+    heads: &[String],
+    remotes: &[String],
+    stored: Option<String>,
+) -> Option<String> {
+    let exists = |name: &str| heads.iter().chain(remotes).any(|reference| reference == name);
+    match stored {
+        Some(stored) if exists(&stored) => Some(stored),
+        _ => origin_head(path).await,
     }
 }
 
@@ -243,16 +261,10 @@ pub(crate) async fn refs_inventory(
     if let Some(target_ref) = &target_ref {
         validate_ref(target_ref, "target_ref")?;
     }
-    let preferred = repo_default_base_in_pool(pool, &path).await;
+    let stored = repo_default_base_in_pool(pool, &path).await;
     match read_target(pool, &path).await? {
-        ReadTarget::Local(path) => {
-            let preferred = match preferred {
-                Some(stored) => Some(stored),
-                None => origin_head(&path).await,
-            };
-            refs_inventory_local(path, worktree_branch, target_ref, preferred).await
-        }
-        ReadTarget::Remote(target) => refs_inventory_remote(&target, worktree_branch, target_ref, preferred).await,
+        ReadTarget::Local(path) => refs_inventory_local(path, worktree_branch, target_ref, stored).await,
+        ReadTarget::Remote(target) => refs_inventory_remote(&target, worktree_branch, target_ref, stored).await,
     }
 }
 
@@ -278,7 +290,7 @@ async fn refs_inventory_local(
     path: std::path::PathBuf,
     worktree_branch: Option<String>,
     target_ref: Option<String>,
-    preferred: Option<String>,
+    stored: Option<String>,
 ) -> Result<RefInventory, CommandError> {
     let (exit_code, stdout, stderr) = run_git(
         &path,
@@ -295,6 +307,7 @@ async fn refs_inventory_local(
         return Err(git_execution_error(&stderr));
     }
     let (heads, remotes, tags) = split_ref_classes(&stdout)?;
+    let preferred = preferred_base(&path, &heads, &remotes, stored).await;
     let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
@@ -3817,6 +3830,44 @@ repo.to_str().unwrap().into(),
             remote_default_ref(&remotes, "refs/remotes/azure/feature", base),
             Some("refs/remotes/azure/develop")
         );
+    }
+
+    #[tokio::test]
+    async fn deleted_stored_base_returns_to_origin_head() {
+        let repo = test_repo("deleted-stored-base");
+        let pool = test_pool().await;
+        test_git(&repo, &["branch", "-M", "main"]);
+        test_git(&repo, &["checkout", "--quiet", "-b", "release"]);
+        std::fs::write(repo.join("release.txt"), "release\n").unwrap();
+        test_git(&repo, &["add", "release.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "release work"]);
+        test_git(&repo, &["checkout", "--quiet", "main"]);
+        test_git(&repo, &["update-ref", "refs/remotes/origin/release", "refs/heads/release"]);
+        test_git(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"],
+        );
+
+        let path = repo.to_str().unwrap().to_string();
+        sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, 'demo', 1, 1)")
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::store::set_repo_default_base_in_pool(&pool, &path, Some("release"))
+            .await
+            .unwrap();
+        let inventory = refs_inventory(&pool, path.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(inventory.default_base, Some("refs/heads/release".into()));
+
+        test_git(&repo, &["branch", "--quiet", "-D", "release"]);
+        let inventory = refs_inventory(&pool, path, None, None).await.unwrap();
+        // The deleted base returns to origin's default, not past it to the
+        // local primary.
+        assert_eq!(inventory.default_base, Some("refs/remotes/origin/release".into()));
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[tokio::test]
