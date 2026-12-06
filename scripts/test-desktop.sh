@@ -543,6 +543,11 @@ if (( msys_host )); then
   )
 fi
 if [[ "$engine" == podman ]]; then
+  # Podman adds its own passwd entry for the numeric runtime user by default,
+  # with the image workdir as home. It would shadow the entry the image
+  # synthesizes for the suite's ssh profile, so keep the image's passwd as
+  # Docker sees it.
+  create_cmd+=(--passwd=false)
   if [[ $(run_with_container_deadline "$engine" info --format '{{.Host.Security.Rootless}}') == true ]]; then
     # Rootless Podman remaps the explicit non-root user to subordinate host
     # IDs that own nothing on the bind mounts; keep-id pins the container
