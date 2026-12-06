@@ -40,6 +40,29 @@ pub(crate) fn validate_fetch_name(value: &str, name: &str) -> Result<(), Command
     Ok(())
 }
 
+// A stored branch name must be one git would accept under refs/heads/: no
+// empty component, none starting with a dot or ending in .lock, and none of
+// the characters or sequences git forbids in a ref name.
+pub(crate) fn validate_branch_name(value: &str, name: &str) -> Result<(), CommandError> {
+    validate_ref(value, name)?;
+    let invalid_component =
+        |component: &str| component.is_empty() || component.starts_with('.') || component.ends_with(".lock");
+    let invalid = value.ends_with('.')
+        || value.contains("..")
+        || value.contains("@{")
+        || value.split('/').any(invalid_component)
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control() || "~^:?*[\\".contains(character));
+    if invalid {
+        return Err(CommandError::new(
+            "invalid_path",
+            format!("The {name} contains characters that are not valid in a ref name."),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_file(value: &str) -> Result<(), CommandError> {
     let path = Path::new(value);
     if value.is_empty()
