@@ -40,6 +40,7 @@ use commands::{
 use serde::Serialize;
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -387,8 +388,11 @@ pub fn run() {
         .expect("error while building tauri application");
     app.run(|app_handle, event| {
         // A Dock click on the running app sends reopen, not a second launch.
+        // It is answered whether or not a window counts as visible: inside
+        // the fullscreen exit span the window is on screen but transparent,
+        // and the click must still cancel the pending hide.
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
+        if let tauri::RunEvent::Reopen { .. } = event {
             show_main_window(app_handle);
         }
         if let tauri::RunEvent::Exit = event {
@@ -408,6 +412,12 @@ pub fn run() {
     });
 }
 
+// Every show bumps this counter, and the delayed hide acts only while no
+// show happened since it was scheduled: a reopen inside the fullscreen exit
+// span stays open. A second close does not bump, so every close still ends
+// hidden.
+static SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 // On macOS a fullscreen window hidden in place leaves its Space behind as an
 // empty black screen, and show() cannot bring it back. Leave fullscreen first
 // and hide after the exit animation: is_fullscreen() turns false at once and a
@@ -421,12 +431,15 @@ fn hide_main_window(window: &tauri::Window) {
     #[cfg(target_os = "macos")]
     set_window_alpha(window.ns_window().ok(), 0.0);
     let _ = window.set_fullscreen(false);
+    let scheduled_at = SHOW_GENERATION.load(Ordering::Relaxed);
     let window = window.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let target = window.clone();
         let _ = window.run_on_main_thread(move || {
-            let _ = target.hide();
+            if SHOW_GENERATION.load(Ordering::Relaxed) == scheduled_at {
+                let _ = target.hide();
+            }
         });
     });
 }
@@ -445,6 +458,7 @@ fn set_window_alpha(ns_window: Option<*mut std::ffi::c_void>, alpha: f64) {
 // Reveal and raise the main window; shared by the tray click, the tray
 // menu's Open item, second-launch forwarding and the macOS reopen event.
 fn show_main_window(app: &tauri::AppHandle) {
+    SHOW_GENERATION.fetch_add(1, Ordering::Relaxed);
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
         {
