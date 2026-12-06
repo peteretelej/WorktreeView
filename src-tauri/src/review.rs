@@ -185,8 +185,9 @@ fn open_untracked_file(root: &Path, file: &str) -> Result<Vec<u8>, CommandError>
 }
 
 // The remote-tracking ref a remote branch's review defaults against: the
-// project base when it is a branch of the same remote, else the remote's own
-// HEAD when the clone recorded it, else its main/master/develop.
+// project base when it is a branch of the same remote, or the remote-tracking
+// twin of a stored local base, else the remote's own HEAD when the clone
+// recorded it, else its main/master/develop.
 // The local primary checkout is often weeks stale on machines that review
 // remote branches without checking them out, so the remote's own state is
 // the fork point that shows only the branch's changes.
@@ -194,6 +195,7 @@ fn remote_default_ref<'a>(
     remotes: &'a [String],
     target_ref: &str,
     project_base: Option<&'a str>,
+    stored: Option<&'a str>,
 ) -> Option<&'a str> {
     let (remote, _) = target_ref.strip_prefix("refs/remotes/")?.split_once('/')?;
     let same_remote = project_base.filter(|base| {
@@ -203,6 +205,20 @@ fn remote_default_ref<'a>(
     });
     if same_remote.is_some() {
         return same_remote;
+    }
+    // A stored local base is the project base only while it still exists, so
+    // that equality is what keeps a deleted pick from reaching the review.
+    let twin = stored
+        .filter(|base| Some(*base) == project_base)
+        .and_then(|base| base.strip_prefix("refs/heads/"))
+        .and_then(|name| {
+            remotes
+                .iter()
+                .find(|reference| **reference == format!("refs/remotes/{remote}/{name}"))
+        })
+        .map(String::as_str);
+    if twin.is_some() {
+        return twin;
     }
     let candidates = [
         format!("refs/remotes/{remote}/HEAD"),
@@ -240,11 +256,11 @@ pub(crate) async fn preferred_base(
     path: &std::path::Path,
     heads: &[String],
     remotes: &[String],
-    stored: Option<String>,
+    stored: Option<&str>,
 ) -> Option<String> {
     let exists = |name: &str| heads.iter().chain(remotes).any(|reference| reference == name);
     match stored {
-        Some(stored) if exists(&stored) => Some(stored),
+        Some(stored) if exists(stored) => Some(stored.to_string()),
         _ => origin_head(path).await,
     }
 }
@@ -307,11 +323,11 @@ async fn refs_inventory_local(
         return Err(git_execution_error(&stderr));
     }
     let (heads, remotes, tags) = split_ref_classes(&stdout)?;
-    let preferred = preferred_base(&path, &heads, &remotes, stored).await;
+    let preferred = preferred_base(&path, &heads, &remotes, stored.as_deref()).await;
     let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref
         .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference, primary));
+        .and_then(|reference| remote_default_ref(&remotes, reference, primary, stored.as_deref()));
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let Some(worktree_branch) = worktree_branch {
@@ -340,8 +356,8 @@ async fn refs_inventory_local(
         }
     } else if let (Some(target_ref), Some(base_ref)) = (&target_ref, remote_base) {
         // A remote branch reviews from its fork point: the merge-base
-        // against the remote's own default ref, so the local primary's
-        // staleness cannot inflate the change list. Unrelated histories
+        // against its base ref on the remote's own state, so the local
+        // primary's staleness cannot inflate the change list. Unrelated histories
         // fall back to the plain primary-branch base.
         let args = vec!["merge-base".into(), target_ref.clone(), base_ref.into()];
         let args = git_args(&args);
@@ -370,7 +386,7 @@ async fn refs_inventory_remote(
     target: &RemoteTarget,
     worktree_branch: Option<String>,
     target_ref: Option<String>,
-    preferred: Option<String>,
+    stored: Option<String>,
 ) -> Result<RefInventory, CommandError> {
     let first = run_remote_batch(
         target,
@@ -384,10 +400,10 @@ async fn refs_inventory_remote(
     )
     .await?;
     let (heads, remotes, tags) = split_ref_classes(&first.ok(0)?.stdout)?;
-    let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
+    let primary = primary_branch_preferring(&heads, &remotes, stored.as_deref());
     let remote_base = target_ref
         .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference, primary));
+        .and_then(|reference| remote_default_ref(&remotes, reference, primary, stored.as_deref()));
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let (Some(worktree_branch), Some(primary)) = (&worktree_branch, primary) {
@@ -421,8 +437,8 @@ async fn refs_inventory_remote(
         }
     } else if let (Some(target_ref), Some(base_ref)) = (&target_ref, remote_base) {
         // A remote branch reviews from its fork point: the merge-base
-        // against the remote's own default ref, so the primary's staleness
-        // cannot inflate the change list. Unrelated histories fall back to
+        // against its base ref on the remote's own state, so the primary's
+        // staleness cannot inflate the change list. Unrelated histories fall back to
         // the plain primary-branch base.
         let second = run_remote_batch(
             target,
@@ -3809,27 +3825,111 @@ repo.to_str().unwrap().into(),
         let remotes = vec![
             "refs/remotes/origin/HEAD".to_string(),
             "refs/remotes/origin/main".to_string(),
+            "refs/remotes/origin/develop".to_string(),
             "refs/remotes/azure/develop".to_string(),
         ];
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/origin/feature", None),
+            remote_default_ref(&remotes, "refs/remotes/origin/feature", None, None),
             Some("refs/remotes/origin/HEAD")
         );
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/azure/feature", None),
+            remote_default_ref(&remotes, "refs/remotes/azure/feature", None, None),
             Some("refs/remotes/azure/develop")
         );
         // No candidate on the target's remote and no cross-remote pickup.
-        assert_eq!(remote_default_ref(&remotes, "refs/remotes/upstream/main", None), None);
-        assert_eq!(remote_default_ref(&remotes, "refs/heads/main", None), None);
-        assert_eq!(remote_default_ref(&remotes, "HEAD", None), None);
+        assert_eq!(remote_default_ref(&remotes, "refs/remotes/upstream/main", None, None), None);
+        assert_eq!(remote_default_ref(&remotes, "refs/heads/main", None, None), None);
+        assert_eq!(remote_default_ref(&remotes, "HEAD", None, None), None);
         // A project base on the target's remote wins; one elsewhere does not.
         let base = Some("refs/remotes/origin/develop");
-        assert_eq!(remote_default_ref(&remotes, "refs/remotes/origin/feature", base), base);
+        assert_eq!(remote_default_ref(&remotes, "refs/remotes/origin/feature", base, base), base);
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/azure/feature", base),
+            remote_default_ref(&remotes, "refs/remotes/azure/feature", base, base),
             Some("refs/remotes/azure/develop")
         );
+        // A stored local base reaches a remote branch through its
+        // remote-tracking twin, ahead of the remote's own default.
+        let local = Some("refs/heads/develop");
+        assert_eq!(
+            remote_default_ref(&remotes, "refs/remotes/origin/feature", local, local),
+            Some("refs/remotes/origin/develop")
+        );
+        // No twin on that remote: the remote's own default stands.
+        let untwinned = Some("refs/heads/release");
+        assert_eq!(
+            remote_default_ref(&remotes, "refs/remotes/origin/feature", untwinned, untwinned),
+            Some("refs/remotes/origin/HEAD")
+        );
+        // A deleted pick is no longer the project base, so it does not reach
+        // the review through a twin that still exists.
+        assert_eq!(
+            remote_default_ref(
+                &remotes,
+                "refs/remotes/origin/feature",
+                Some("refs/heads/main"),
+                local
+            ),
+            Some("refs/remotes/origin/HEAD")
+        );
+        // The built-in local primary is not a stored pick.
+        assert_eq!(
+            remote_default_ref(&remotes, "refs/remotes/origin/feature", Some("refs/heads/main"), None),
+            Some("refs/remotes/origin/HEAD")
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_ref_target_honors_a_stored_local_base_through_its_twin() {
+        let repo = test_repo("remote-local-base");
+        let pool = test_pool().await;
+        test_git(&repo, &["branch", "-M", "main"]);
+        test_git(&repo, &["checkout", "--quiet", "-b", "develop"]);
+        std::fs::write(repo.join("develop.txt"), "develop\n").unwrap();
+        test_git(&repo, &["add", "develop.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "develop work"]);
+        test_git(&repo, &["checkout", "--quiet", "-b", "feature"]);
+        std::fs::write(repo.join("feature.txt"), "feature\n").unwrap();
+        test_git(&repo, &["add", "feature.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "feature work"]);
+        test_git(&repo, &["checkout", "--quiet", "main"]);
+        for branch in ["main", "develop", "feature"] {
+            let target = format!("refs/remotes/origin/{branch}");
+            test_git(&repo, &["update-ref", &target, &format!("refs/heads/{branch}")]);
+        }
+        test_git(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        );
+        let default_sha = test_rev_parse(&repo, "refs/remotes/origin/main");
+        let twin_sha = test_rev_parse(&repo, "refs/remotes/origin/develop");
+
+        let path = repo.to_str().unwrap().to_string();
+        sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, 'demo', 1, 1)")
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::store::set_repo_default_base_in_pool(&pool, &path, Some("develop"))
+            .await
+            .unwrap();
+        // The remote branch forks from the twin, not from the remote's default.
+        let inventory = refs_inventory(&pool, path.clone(), None, Some("refs/remotes/origin/feature".into()))
+            .await
+            .unwrap();
+        assert_eq!(inventory.default_base, Some(twin_sha));
+        // Local targets keep the stored local base itself.
+        let inventory = refs_inventory(&pool, path.clone(), None, Some("refs/heads/feature".into()))
+            .await
+            .unwrap();
+        assert_eq!(inventory.default_base, Some("refs/heads/develop".into()));
+
+        // A deleted pick returns the remote branch to the remote's default.
+        test_git(&repo, &["branch", "--quiet", "-D", "develop"]);
+        let inventory = refs_inventory(&pool, path, None, Some("refs/remotes/origin/feature".into()))
+            .await
+            .unwrap();
+        assert_eq!(inventory.default_base, Some(default_sha));
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[tokio::test]

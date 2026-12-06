@@ -58,13 +58,7 @@ Any ref is a review target: a worktree, a local or remote-tracking
 branch, a tag, or an individual commit, none of which require a
 checkout.
 
-A review's default base is the branch's fork point, not a branch tip.
-Worktree reviews merge-base the checked-out branch against the local
-primary branch; a remote-tracking branch merge-bases against the
-remote's own default (`origin/HEAD`, else its main/master/develop),
-because the local primary checkout is often weeks stale on machines that
-review remote branches without checking them out, and a stale tip
-inflates the change list with everything that already landed.
+A review's default base is the branch's fork point, not a branch tip. The base is the project's default branch: a stored base (the base chip) while it still exists, else `origin/HEAD`, else the local primary. A worktree or local branch review merge-bases against it directly. A remote-tracking branch merge-bases against remote state instead: a remote-tracking base on the same remote, or the remote's copy of a stored local base when the remote has one, else the remote's own default (`origin/HEAD`, else its main/master/develop), because the local primary checkout is often weeks stale on machines that review remote branches without checking them out, and a stale tip inflates the change list with everything that already landed.
 
 ### Presets
 

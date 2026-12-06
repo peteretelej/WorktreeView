@@ -77,7 +77,7 @@ async fn branch_inventory_local(path: &Path, stored: Option<String>) -> Result<B
         .iter()
         .map(|record| record.ref_name.clone())
         .collect();
-    let preferred = crate::review::preferred_base(path, &heads, &remote_names, stored).await;
+    let preferred = crate::review::preferred_base(path, &heads, &remote_names, stored.as_deref()).await;
     let default_branch = primary_branch_preferring(&heads, &remote_names, preferred.as_deref()).map(str::to_string);
     // The default contains itself and its remote-tracking twin reads as
     // merged whenever local main is current; neither row may wear the
