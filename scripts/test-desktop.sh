@@ -21,7 +21,7 @@ run_preflight() {
 }
 
 # Windows hosts run the runner from Git Bash (an MSYS-family host) where host
-# paths and Docker arguments need explicit conversion handling. Detect the
+# paths and engine arguments need explicit conversion handling. Detect the
 # host once; every Windows-specific branch below keys on msys_host.
 msys_host=0
 case $(uname -s) in
@@ -46,6 +46,30 @@ fi
 
 if (( $# != 1 )); then
   printf 'usage: npm run test:desktop -- <absolute-self-contained-fixture-path>\n' >&2
+  exit 2
+fi
+
+# Container engine selection: WORKTREEVIEW_E2E_RUNTIME pins docker or
+# podman; unset prefers docker and falls back to podman, so a host with a
+# single engine runs unqualified.
+case ${WORKTREEVIEW_E2E_RUNTIME:-} in
+  docker|podman)
+    engine=$WORKTREEVIEW_E2E_RUNTIME ;;
+  "")
+    if command -v docker >/dev/null 2>&1; then
+      engine=docker
+    elif command -v podman >/dev/null 2>&1; then
+      engine=podman
+    else
+      printf 'no container engine found; install docker or podman, or set WORKTREEVIEW_E2E_RUNTIME\n' >&2
+      exit 2
+    fi ;;
+  *)
+    printf 'WORKTREEVIEW_E2E_RUNTIME must be docker or podman\n' >&2
+    exit 2 ;;
+esac
+if ! command -v "$engine" >/dev/null 2>&1; then
+  printf 'the %s CLI was not found on PATH\n' "$engine" >&2
   exit 2
 fi
 
@@ -105,7 +129,7 @@ container_id=
 container_name=
 image_id=
 resource_nonce=
-docker_resources_possible=0
+engine_resources_possible=0
 container_create_started=0
 run_dir=
 run_dir_owned=0
@@ -155,7 +179,7 @@ finalize_evidence() {
   return "$status"
 }
 
-run_cleanup_docker() {
+run_cleanup_engine() {
   local cleanup_resource_deadline_ms=$1
   shift
   local remaining_ms timeout_seconds
@@ -166,7 +190,8 @@ run_cleanup_docker() {
   if (( msys_host )); then
     # MSYS rewrites the anchored container-name filter (name=^/...$) into a
     # Windows path that silently matches nothing, which would strand the
-    # run's labeled resources. None of these arguments need conversion.
+    # run's labeled resources. None of these arguments need conversion, for
+    # either engine.
     env MSYS2_ARG_CONV_EXCL='*' \
       timeout --signal=TERM --kill-after="${termination_grace_seconds}s" "${timeout_seconds}s" "$@"
   else
@@ -177,8 +202,14 @@ run_cleanup_docker() {
 remove_owned_container() {
   local cleanup_resource_deadline_ms=$1
   local output candidate inspected inspected_id inspected_run inspected_nonce
-  if ! output=$(run_cleanup_docker "$cleanup_resource_deadline_ms" docker container ls --all --quiet --no-trunc \
-    --filter "name=^/${container_name}$" \
+  # Docker stores container names with a leading slash in its API view;
+  # podman does not, so the anchored name filter differs by engine.
+  local name_filter="name=^/${container_name}$"
+  if [[ "$engine" == podman ]]; then
+    name_filter="name=^${container_name}$"
+  fi
+  if ! output=$(run_cleanup_engine "$cleanup_resource_deadline_ms" "$engine" container ls --all --quiet --no-trunc \
+    --filter "$name_filter" \
     --filter "label=com.worktreeview.e2e.run-id=$run_id" \
     --filter "label=com.worktreeview.e2e.resource-nonce=$resource_nonce"); then
     return 1
@@ -190,21 +221,21 @@ remove_owned_container() {
   fi
   [[ "$output" != *$'\n'* && "$output" =~ ^[0-9a-f]{64}$ ]] || return 1
   candidate=$output
-  if ! inspected=$(run_cleanup_docker "$cleanup_resource_deadline_ms" docker container inspect --format \
+  if ! inspected=$(run_cleanup_engine "$cleanup_resource_deadline_ms" "$engine" container inspect --format \
     '{{.Id}}|{{index .Config.Labels "com.worktreeview.e2e.run-id"}}|{{index .Config.Labels "com.worktreeview.e2e.resource-nonce"}}' "$candidate"); then
     return 1
   fi
   IFS='|' read -r inspected_id inspected_run inspected_nonce <<<"$inspected"
   [[ "$inspected_id" == "$candidate" && "$inspected_run" == "$run_id" && "$inspected_nonce" == "$resource_nonce" ]] || return 1
   container_id=$candidate
-  run_cleanup_docker "$cleanup_resource_deadline_ms" docker container rm -f -- "$container_id" >/dev/null 2>&1
+  run_cleanup_engine "$cleanup_resource_deadline_ms" "$engine" container rm -f -- "$container_id" >/dev/null 2>&1
 }
 
 remove_owned_images() {
   local cleanup_resource_deadline_ms=$1
   local output candidate inspected inspected_id inspected_run inspected_nonce status=0
   local -a candidates=()
-  if ! output=$(run_cleanup_docker "$cleanup_resource_deadline_ms" docker image ls --all --quiet --no-trunc \
+  if ! output=$(run_cleanup_engine "$cleanup_resource_deadline_ms" "$engine" image ls --all --quiet --no-trunc \
     --filter "label=com.worktreeview.e2e.run-id=$run_id" \
     --filter "label=com.worktreeview.e2e.resource-nonce=$resource_nonce"); then
     return 1
@@ -218,18 +249,23 @@ remove_owned_images() {
   mapfile -t candidates <<<"$output"
   for candidate in "${candidates[@]}"; do
     [[ "$candidate" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-    if ! inspected=$(run_cleanup_docker "$cleanup_resource_deadline_ms" docker image inspect --format \
+    if ! inspected=$(run_cleanup_engine "$cleanup_resource_deadline_ms" "$engine" image inspect --format \
       '{{.Id}}|{{index .Config.Labels "com.worktreeview.e2e.run-id"}}|{{index .Config.Labels "com.worktreeview.e2e.resource-nonce"}}' "$candidate"); then
       status=1
       continue
     fi
     IFS='|' read -r inspected_id inspected_run inspected_nonce <<<"$inspected"
+    # Podman's image inspect reports .Id without the sha256: prefix its own
+    # image ls uses; normalize to the candidate's form before comparing.
+    if [[ "$engine" == podman && "$inspected_id" != sha256:* ]]; then
+      inspected_id="sha256:$inspected_id"
+    fi
     if [[ "$inspected_id" != "$candidate" || "$inspected_run" != "$run_id" || "$inspected_nonce" != "$resource_nonce" ]]; then
       status=1
       continue
     fi
     image_id=$candidate
-    run_cleanup_docker "$cleanup_resource_deadline_ms" docker image rm -- "$candidate" >/dev/null 2>&1 || status=1
+    run_cleanup_engine "$cleanup_resource_deadline_ms" "$engine" image rm -- "$candidate" >/dev/null 2>&1 || status=1
   done
   return "$status"
 }
@@ -242,7 +278,7 @@ cleanup() {
   cleanup_start=$(now_ms)
   cleanup_deadline=$((cleanup_start + 120000))
   cleanup_resource_deadline=$((cleanup_deadline - 30000))
-  if (( docker_resources_possible )); then
+  if (( engine_resources_possible )); then
     resources_resolved=0
     images_resolved=0
     while (( $(now_ms) < cleanup_resource_deadline )); do
@@ -364,28 +400,32 @@ fi
 trap cleanup EXIT
 
 # Single host-path normalization point: on MSYS hosts derive the Windows-form
-# strings once (forward slashes avoid backslash-escaping hazards; Docker
-# accepts the form) for every Docker argument carrying a host path. Shell and
-# Git operations keep using the MSYS-internal forms.
+# strings once (forward slashes avoid backslash-escaping hazards; both
+# engines accept the form) for every engine argument carrying a host path.
+# Shell and Git operations keep using the MSYS-internal forms.
 fixture_mount_source=$fixture
 artifacts_mount_source=$run_dir_abs
-iidfile_docker=$iidfile
+iidfile_engine=$iidfile
 if (( msys_host )); then
   if ! fixture_mount_source=$(cygpath -m -- "$fixture") ||
     ! artifacts_mount_source=$(cygpath -m -- "$run_dir_abs") ||
-    ! iidfile_docker=$(cygpath -m -- "$iidfile"); then
-    printf 'failed to derive Windows-form Docker paths\n' >&2
+    ! iidfile_engine=$(cygpath -m -- "$iidfile"); then
+    printf 'failed to derive Windows-form engine paths\n' >&2
     exit 2
   fi
 fi
 
 run_preflight \
-  docker info >/dev/null
-run_preflight \
-  docker buildx version >/dev/null
+  "$engine" info >/dev/null
+if [[ "$engine" == docker ]]; then
+  # BuildKit is the Docker-side build frontend; podman's native build has
+  # no separate frontend CLI to probe.
+  run_preflight \
+    docker buildx version >/dev/null
+fi
 
 # 30s preflight + 30m5s build + 10m5s runtime + 2m cleanup = 42m40s.
-docker_resources_possible=1
+engine_resources_possible=1
 
 bounded_stream() {
   local line count bytes overflow=0 tail_file="$runner_log.tail"
@@ -421,8 +461,16 @@ bounded_stream() {
 build_start=$(now_ms)
 build_cmd=(
   timeout --signal=TERM --kill-after=5s 30m
-  env DOCKER_BUILDKIT=1 docker buildx build --load
-  --iidfile "$iidfile_docker"
+)
+if [[ "$engine" == docker ]]; then
+  build_cmd+=(env DOCKER_BUILDKIT=1 docker buildx build --load)
+else
+  # podman build writes straight to its local store, so there is no --load
+  # step and no BuildKit env to set.
+  build_cmd+=("$engine" build)
+fi
+build_cmd+=(
+  --iidfile "$iidfile_engine"
   --label "com.worktreeview.e2e.run-id=$run_id"
   --label "com.worktreeview.e2e.resource-nonce=$resource_nonce"
   -f e2e/Dockerfile .
@@ -452,18 +500,18 @@ run_with_container_deadline() {
 }
 
 if [[ -z "$image_id" ]]; then
-  printf 'BuildKit did not produce one immutable image ID\n' >&2
+  printf 'the build did not produce one immutable image ID\n' >&2
   exit 1
 fi
-image_inspect=(docker image inspect "$image_id")
+image_inspect=("$engine" image inspect "$image_id")
 run_with_container_deadline "${image_inspect[@]}" >/dev/null
-image_label=(docker image inspect --format '{{ index .Config.Labels "com.worktreeview.e2e.run-id" }}' "$image_id")
+image_label=("$engine" image inspect --format '{{ index .Config.Labels "com.worktreeview.e2e.run-id" }}' "$image_id")
 [[ $(run_with_container_deadline "${image_label[@]}") == "$run_id" ]] || { printf 'image ownership label mismatch\n' >&2; exit 1; }
-image_nonce=(docker image inspect --format '{{ index .Config.Labels "com.worktreeview.e2e.resource-nonce" }}' "$image_id")
+image_nonce=("$engine" image inspect --format '{{ index .Config.Labels "com.worktreeview.e2e.resource-nonce" }}' "$image_id")
 [[ $(run_with_container_deadline "${image_nonce[@]}") == "$resource_nonce" ]] || { printf 'image ownership nonce mismatch\n' >&2; exit 1; }
 
 create_cmd=(
-  docker container create
+  "$engine" container create
   --name "$container_name"
   --label "com.worktreeview.e2e.run-id=$run_id"
   --label "com.worktreeview.e2e.resource-nonce=$resource_nonce"
@@ -483,9 +531,9 @@ if [[ "$force_failure" == 1 ]]; then
   create_cmd+=(--env WORKTREEVIEW_E2E_FORCE_FAILURE=1)
 fi
 if (( msys_host )); then
-  # Windows bind mounts surface as root-owned inside the Docker Desktop VM,
-  # so git in the container would reject the read-only fixture as
-  # dubious-ownership for any non-root runtime user. Allow-list the
+  # Windows bind mounts surface as root-owned inside the Docker Desktop or
+  # Podman machine VM, so git in the container would reject the read-only
+  # fixture as dubious-ownership for any non-root runtime user. Allow-list the
   # container fixture path through Git's environment config; system and
   # global config stay neutralized and hooks stay neutralized by the suite.
   create_cmd+=(
@@ -493,6 +541,15 @@ if (( msys_host )); then
     --env GIT_CONFIG_KEY_0=safe.directory
     --env GIT_CONFIG_VALUE_0=/fixtures/worktreeview
   )
+fi
+if [[ "$engine" == podman ]]; then
+  if [[ $(run_with_container_deadline "$engine" info --format '{{.Host.Security.Rootless}}') == true ]]; then
+    # Rootless Podman remaps the explicit non-root user to subordinate host
+    # IDs that own nothing on the bind mounts; keep-id pins the container
+    # user to the invoking IDs so the fixture and artifacts paths stay
+    # usable. Rootful engines have no such remap and keep today's command.
+    create_cmd+=(--userns=keep-id)
+  fi
 fi
 create_cmd+=("$image_id")
 if (( msys_host )); then
@@ -505,46 +562,65 @@ if (( msys_host )); then
 fi
 container_create_started=1
 created_id=$(run_with_container_deadline "${create_cmd[@]}")
-[[ "$created_id" =~ ^[0-9a-f]{64}$ ]] || { printf 'Docker returned an invalid container ID\n' >&2; exit 1; }
+[[ "$created_id" =~ ^[0-9a-f]{64}$ ]] || { printf 'the engine returned an invalid container ID\n' >&2; exit 1; }
 container_id=$created_id
 
-inspect_cmd=(docker container inspect "$container_id")
+inspect_cmd=("$engine" container inspect "$container_id")
 inspect_json=$(run_with_container_deadline "${inspect_cmd[@]}")
 if (( ${#inspect_json} > 262144 )); then
   printf 'container inspection exceeded 256 KiB\n' >&2
   exit 1
 fi
 printf '%s\n' "$inspect_json" >"$run_dir/container-inspect.json"
-node - "$run_dir/container-inspect.json" "$fixture_mount_source" "$artifacts_mount_source" "$uid" "$gid" "$image_id" "$run_id" "$resource_nonce" "$msys_host" <<'NODE'
+node - "$run_dir/container-inspect.json" "$fixture_mount_source" "$artifacts_mount_source" "$uid" "$gid" "$image_id" "$run_id" "$resource_nonce" "$msys_host" "$engine" <<'NODE'
 const fs = require("node:fs");
-const [inspectPath, fixture, artifacts, uid, gid, imageId, runId, resourceNonce, msysHost] = process.argv.slice(2);
-// Docker Desktop daemons may report mount sources in a different form than
-// the CLI sent (slash direction, drive-letter case, or the
-// /run/desktop/mnt/host/<drive>/<rest> translation). On MSYS hosts only,
+const [inspectPath, fixture, artifacts, uid, gid, imageId, runId, resourceNonce, msysHost, engine] = process.argv.slice(2);
+// Engine daemons may report mount sources in a different form than the CLI
+// sent: Docker Desktop translates through /run/desktop/mnt/host/<drive>/...
+// and Podman machines through /mnt/<drive>/.... On MSYS hosts only,
 // normalize both sides before comparing; Linux stays an exact comparison.
 const normalizeHostPath = (value) => {
   let path = value.replace(/\\/g, "/");
-  const translated = path.match(/^\/run\/desktop\/mnt\/host\/([A-Za-z])\/(.*)$/);
-  if (translated) path = `${translated[1].toLowerCase()}:/${translated[2]}`;
+  const desktop = path.match(/^\/run\/desktop\/mnt\/host\/([A-Za-z])\/(.*)$/);
+  if (desktop) path = `${desktop[1].toLowerCase()}:/${desktop[2]}`;
+  const machine = path.match(/^\/mnt\/([A-Za-z])\/(.*)$/);
+  if (machine) path = `${machine[1].toLowerCase()}:/${machine[2]}`;
   path = path.replace(/^([A-Za-z]):/, (drive) => drive.toLowerCase());
   while (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
   return path;
 };
 const sameMountSource = (reported, expected) =>
   msysHost === "1" ? normalizeHostPath(reported) === normalizeHostPath(expected) : reported === expected;
+// Podman reports the requested no-new-privileges state without its ":true"
+// value, expresses "cap-drop ALL" as the concrete list of dropped default
+// capabilities, and returns .Image without the sha256: prefix.
+const DEFAULT_CAPABILITIES = [
+  "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL",
+  "CAP_NET_BIND_SERVICE", "CAP_SETFCAP", "CAP_SETGID", "CAP_SETPCAP", "CAP_SETUID", "CAP_SYS_CHROOT",
+];
 const parsed = JSON.parse(fs.readFileSync(inspectPath, "utf8"));
 if (!Array.isArray(parsed) || parsed.length !== 1) throw new Error("expected one container inspection");
 const item = parsed[0];
 const host = item.HostConfig;
 if (host.NetworkMode !== "none") throw new Error("network mode");
-if (!host.CapDrop?.includes("ALL")) throw new Error("capability drop");
-if (!host.SecurityOpt?.includes("no-new-privileges:true")) throw new Error("security option");
+const capabilityDropped = engine === "podman"
+  ? DEFAULT_CAPABILITIES.every((capability) => host.CapDrop?.includes(capability))
+  : host.CapDrop?.includes("ALL");
+if (!capabilityDropped) throw new Error("capability drop");
+const noNewPrivileges = engine === "podman"
+  ? host.SecurityOpt?.includes("no-new-privileges")
+  : host.SecurityOpt?.includes("no-new-privileges:true");
+if (!noNewPrivileges) throw new Error("security option");
 if (host.NanoCpus !== 2_000_000_000) throw new Error("CPU limit");
 if (host.Memory !== 4 * 1024 ** 3) throw new Error("memory limit");
 if (host.PidsLimit !== 512) throw new Error("PID limit");
 if (host.ShmSize !== 1024 ** 3) throw new Error("shared-memory limit");
 if (item.Config.User !== `${uid}:${gid}` || uid === "0" || gid === "0") throw new Error("effective user");
-if (item.Image !== imageId || !/^sha256:[0-9a-f]{64}$/.test(item.Image)) throw new Error("immutable image");
+if (engine === "podman") {
+  if (!/^[0-9a-f]{64}$/.test(item.Image) || item.Image !== imageId.replace(/^sha256:/, "")) throw new Error("immutable image");
+} else {
+  if (!/^sha256:[0-9a-f]{64}$/.test(item.Image) || item.Image !== imageId) throw new Error("immutable image");
+}
 if (item.Config.Labels?.["com.worktreeview.e2e.run-id"] !== runId) throw new Error("container ownership");
 if (item.Config.Labels?.["com.worktreeview.e2e.resource-nonce"] !== resourceNonce) throw new Error("container ownership nonce");
 if (item.Mounts.length !== 2) throw new Error("unexpected mount count");
@@ -562,7 +638,7 @@ NODE
 rm -f -- "$iidfile"
 iidfile=
 runtime_start=$(now_ms)
-start_cmd=(docker container start --attach "$container_id")
+start_cmd=("$engine" container start --attach "$container_id")
 set +e
 run_with_container_deadline "${start_cmd[@]}" 2>&1 | bounded_stream
 runtime_status=("${PIPESTATUS[@]}")

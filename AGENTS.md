@@ -28,7 +28,7 @@ the only Git engine; the rationale lives in
   `updates.rs` (the user-driven updater) do the rest.
   The module map lives in [docs/architecture.md](docs/architecture.md).
 - `src-tauri/migrations/`: append-only sqlx migrations.
-- `e2e/`: headless desktop e2e suite, run in Docker.
+- `e2e/`: headless desktop e2e suite, run in Docker or Podman.
 - `docs/`: durable docs, one concern per page, indexed in
   [docs/README.md](docs/README.md).
 - `skills/worktreeview/`: the installable agent skill that teaches app
@@ -46,12 +46,14 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run dev                     # full desktop dev run (needs a display)
 npm run build                   # native app and platform bundles
-npm run test:desktop -- /absolute/fixture/path   # Docker desktop e2e
+npm run test:desktop -- /absolute/fixture/path   # desktop e2e (Docker or Podman)
 ```
 
-`test:desktop` runs the real bundled app in Docker: Linux hosts need
-Docker Engine with BuildKit, Windows hosts need Git Bash plus Docker
-Desktop with the WSL2 backend. The fixture must be a standalone
+`test:desktop` runs the real bundled app in a container engine: Docker is
+the default (Linux hosts need Docker Engine with BuildKit, Windows hosts
+need Git Bash plus Docker Desktop with the WSL2 backend), and Podman is
+selected with `WORKTREEVIEW_E2E_RUNTIME=podman` (or automatically when
+Docker is absent). The fixture must be a standalone
 self-contained local Git repository (a linked worktree cannot be one),
 and evidence lands under `artifacts/tauri-e2e/<run-id>/`.
 
