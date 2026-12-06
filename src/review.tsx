@@ -501,7 +501,7 @@ function BaseBranchTree({ branches, value, onPick }: { branches: string[]; value
     {/* Rows pick on mousedown and keep focus in the search box: once it holds
         text, its blur swallowed the first click in the macOS webview. */}
     <div className="base-tree-list" onMouseDown={(event) => event.preventDefault()}>
-      {!searching && <button className="base-tree-ref" type="button" title="Forget the stored base: origin's default branch, else main, then master" onMouseDown={(event) => { if (event.button === 0) onPick(null); }} onClick={() => onPick(null)}>Built-in default</button>}
+      {!searching && <button className="base-tree-ref" type="button" title="Forget the stored base and return to the default branch" onMouseDown={(event) => { if (event.button === 0) onPick(null); }} onClick={() => onPick(null)}>Built-in default</button>}
       {groups.map((group) => {
         const expanded = isOpen(group);
         const pageCount = Math.max(1, Math.ceil(group.refs.length / BRANCH_PAGE_SIZE));

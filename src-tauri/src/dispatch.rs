@@ -11,7 +11,7 @@
 //! that does not parse into the command's arguments answers 400
 //! `invalid_arguments`.
 //!
-//! Coverage mirrors the shipped 52-command IPC surface, classified once:
+//! Coverage mirrors the shipped 64-command IPC surface, classified once:
 //!
 //! 33 straight dispatch routes (the human review domain): `open_repo`,
 //! `list_repos`, `list_worktrees`, `list_worktree_status`, `remove_repo`,
@@ -62,6 +62,18 @@
 //! connection and project-source management: which servers a desktop
 //! app talks to is viewer-local state, and a server's own deployment
 //! is configured on its host, not over its API).
+//!
+//! The other 11 commands stay off HTTP for two reasons. Ten are desktop
+//! app operations with no server meaning: `check_for_updates`,
+//! `get_update_status`, `install_update` and `restart_app` (the in-app
+//! updater acts on the desktop install), `get_autostart_enabled` and
+//! `set_autostart_enabled` (start-at-login is an OS registration on the
+//! desktop), `list_skill_targets`, `install_skill_target` and
+//! `set_skill_prompt` (they detect and install the agent skill in the
+//! viewer's own agent folders and record the viewer's dismissed install
+//! prompt), and `open_url` (it opens a link in the desktop browser). The
+//! eleventh, `list_canvas_docs`, is a store read served on the MCP face;
+//! the command API has no route for it.
 
 use crate::agents::{
     create_agent_token_in_pool, delete_agent_token_in_pool, list_agent_tokens_in_pool,

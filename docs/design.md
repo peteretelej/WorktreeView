@@ -29,11 +29,7 @@ the main branch.
 
 ## The project overview
 
-Opening a project lands on its overview, not a bare history surface. The
-header answers "what is this project": copyable chips for the project
-path, origin remote (or local-only), and default branch. A filter row
-with tabs (Worktrees, Branches, Remote, Archived) carrying per-tab
-counts, plus a search input, scopes the inventory directly on the page.
+Opening a project lands on its overview, not a bare history surface. The header answers "what is this project": copyable chips for the project path and origin remote (or local-only), and the **base** chip, a default-branch picker over local and remote-tracking branches that stores its choice per project (a remote project has no picker and shows the default branch as a chip). A filter row with tabs (Worktrees, Branches, Remote, Archived) carrying per-tab counts, plus a search input, scopes the inventory directly on the page.
 
 The worktree tab (main worktree first) shows each worktree's branch,
 path, last commit (subject, author, age), and status chips: the changed

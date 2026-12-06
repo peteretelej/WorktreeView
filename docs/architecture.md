@@ -7,32 +7,7 @@ normalized domain data through narrow, typed Tauri commands.
 
 ## Backend (`src-tauri/src`)
 
-- `commands.rs`: thin typed IPC adapters. The full command surface is 56
-  commands: `open_repo`, `open_remote_repo`, `list_repos`, `list_worktrees`,
-  `list_worktree_status`, `remove_repo`, `get_branch_inventory`,
-  `fetch_project`, `fetch_review_objects`, `set_repo_pinned`,
-  `set_repo_default_base`,
-  `set_surface_pinned`, `list_refs`, `list_commits`, `describe_commit`,
-  `list_review_changes`, `list_surfaces`, `list_attention`,
-  `list_portal_reviews`, `list_portal_threads`, `get_portal_thread`,
-  `search_portal`, `list_portal_activity`, `mark_activity_seen`,
-  `list_requests`, `create_review_request`, `update_review_request`,
-  `read_review_patch`, `read_review_file`, `read_review_file_bytes`,
-  `open_review_file`, `open_log_dir`, `get_settings`, `set_settings`,
-  `list_server_connections`, `save_server_connection`,
-  `delete_server_connection`, `add_server_project`,
-  `remove_server_project`, `set_server_project_pinned`,
-  `list_agent_tokens`, `create_agent_token`, `delete_agent_token`,
-  `get_mcp_status`, `restart_mcp`, `list_skill_targets`,
-  `install_skill_target`, `set_skill_prompt`, `create_comment`,
-  `list_comments`, `list_submissions`, `reply_comment`,
-  `set_comment_resolved`, `edit_comment`, `delete_comment`,
-  `match_comment_anchors`. The shared
-  implementations behind these adapters run without the app and are what
-  the command API dispatches to. The six server-connection commands are
-  purely local store operations (connection rows and project references
-  in the desktop's own store); no server call runs from Rust, and the
-  crate gains no HTTP client.
+- `commands.rs`: thin typed IPC adapters. The full command surface is 64 commands: `open_repo`, `open_remote_repo`, `list_repos`, `list_worktrees`, `list_worktree_status`, `remove_repo`, `get_branch_inventory`, `fetch_project`, `fetch_review_objects`, `set_repo_pinned`, `set_repo_default_base`, `set_surface_pinned`, `list_refs`, `list_commits`, `describe_commit`, `list_review_changes`, `list_surfaces`, `list_attention`, `list_portal_reviews`, `list_portal_threads`, `get_portal_thread`, `search_portal`, `list_portal_activity`, `mark_activity_seen`, `list_requests`, `create_review_request`, `update_review_request`, `read_review_patch`, `read_review_file`, `read_review_file_bytes`, `open_review_file`, `open_url`, `open_log_dir`, `get_settings`, `set_settings`, `get_autostart_enabled`, `set_autostart_enabled`, `get_update_status`, `check_for_updates`, `install_update`, `restart_app`, `list_server_connections`, `save_server_connection`, `delete_server_connection`, `add_server_project`, `remove_server_project`, `set_server_project_pinned`, `list_agent_tokens`, `create_agent_token`, `delete_agent_token`, `get_mcp_status`, `restart_mcp`, `list_skill_targets`, `install_skill_target`, `set_skill_prompt`, `create_comment`, `list_comments`, `list_canvas_docs`, `list_submissions`, `reply_comment`, `set_comment_resolved`, `edit_comment`, `delete_comment`, `match_comment_anchors`. The shared implementations behind these adapters run without the app and are what the command API dispatches to. The six server-connection commands are purely local store operations (connection rows and project references in the desktop's own store); no server call runs from Rust, and the crate gains no HTTP client.
 - `agents.rs`: the token store: per-agent tokens as table rows with only
   their SHA-256 hex hash persisted. Secrets carry a `wv` prefix followed
   by 32 random bytes hex, generated once at creation and never stored or
@@ -131,21 +106,7 @@ normalized domain data through narrow, typed Tauri commands.
   findings as agent comments with severity, submission reference, and the
   calling token's ownership in one transaction. `list_submissions`
   returns stored sections as typed entries, never raw JSON.
-- `dispatch.rs`: the human command API: one dispatch table serving the
-  typed command surface over uniform `POST /api/<command>` routes for
-  authenticated human actors. Coverage is classified once from the IPC
-  surface (33 straight routes any member may call, 3 admin-only
-  agent-token routes, 6 admin-only user/user-token management routes over
-  `identity.rs`, and 16 commands excluded with recorded reasons, from
-  client-local preferences and viewer-local server connections to
-  desktop-only OS and SSH actions; `open_remote_repo` is a desktop
-  affordance and the server reviews repositories on their own disks);
-  the module doc is the classification
-  of record. Route bodies are JSON objects in the
-  webview's camelCase argument convention, results serialize exactly as
-  IPC returns them, and command errors keep the IPC `{code, message}`
-  shape at HTTP 400; transport-level refusals are 401 `unauthorized`, 403
-  `forbidden`, and 400 `invalid_arguments` in the same shape.
+- `dispatch.rs`: the human command API: one dispatch table serving the typed command surface over uniform `POST /api/<command>` routes for authenticated human actors. Coverage is classified once from the IPC surface: 36 of the 64 commands ride HTTP (33 straight routes any member may call, 3 admin-only agent-token routes), alongside 6 admin-only user/user-token management routes over `identity.rs` that are not IPC commands. Of the rest, 17 are excluded with recorded reasons, from client-local preferences and viewer-local server connections to desktop-only OS and SSH actions (`open_remote_repo` is a desktop affordance and the server reviews repositories on their own disks), and 11 stay off HTTP: 10 are desktop app operations (updates, start-at-login, agent-skill install, `open_url`) and `list_canvas_docs` is served on the MCP face; the module doc is the classification of record. Route bodies are JSON objects in the webview's camelCase argument convention, results serialize exactly as IPC returns them, and command errors keep the IPC `{code, message}` shape at HTTP 400; transport-level refusals are 401 `unauthorized`, 403 `forbidden`, and 400 `invalid_arguments` in the same shape.
 - `events.rs`: owns the activity-log SQL: `record_event` takes the
   caller's executor (connection or transaction) so an event commits with
   the mutation it narrates, and `list_events_in_pool` serves both order
