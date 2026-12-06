@@ -424,8 +424,10 @@ fn base_branch_ref(branch: &str) -> Result<String, CommandError> {
     if let Some(remote_branch) = branch.strip_prefix("refs/remotes/") {
         return match remote_branch.split_once('/') {
             Some((remote, name)) if !remote.is_empty() && !name.is_empty() && name != "HEAD" => {
-                crate::git::validate_ref(remote, "remote")?;
-                crate::git::validate_ref(name, "branch")?;
+                // Both segments are components of one ref name, so the
+                // remote is held to the same rules as the branch.
+                crate::git::validate_branch_name(remote, "remote")?;
+                crate::git::validate_branch_name(name, "branch")?;
                 Ok(branch.to_string())
             }
             _ => Err(CommandError::new(
@@ -435,7 +437,7 @@ fn base_branch_ref(branch: &str) -> Result<String, CommandError> {
         };
     }
     let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-    crate::git::validate_ref(name, "branch")?;
+    crate::git::validate_branch_name(name, "branch")?;
     Ok(format!("refs/heads/{name}"))
 }
 
@@ -1068,7 +1070,26 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing.code, "persistence");
         upsert_repo(&pool, "/based", "based", 100).await.unwrap();
-        for bad in ["-bad", "refs/remotes/origin/HEAD", "refs/remotes/origin", "refs/remotes/-origin/develop"] {
+        for good in ["release/4.1", "v1.2", "feature+flag", "a@b"] {
+            set_repo_default_base_in_pool(&pool, "/based", Some(good)).await.unwrap();
+        }
+        set_repo_default_base_in_pool(&pool, "/based", None).await.unwrap();
+        for bad in [
+            "-bad",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin",
+            "refs/remotes/-origin/develop",
+            "refs/remotes/origin/release/v1.lock",
+            "refs/remotes/orig~in/develop",
+            "main..develop",
+            "main^{",
+            "release/.hidden",
+            "release/v1.lock",
+            "develop.",
+            "main@{1}",
+            "release//4.1",
+            "a b",
+        ] {
             assert!(set_repo_default_base_in_pool(&pool, "/based", Some(bad)).await.is_err(), "{bad}");
         }
         assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
