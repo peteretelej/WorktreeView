@@ -98,7 +98,7 @@ pub(crate) fn fragment_sha(
 }
 
 pub(crate) use validate::{
-    canonical_base_sha, effective_head_ref, ensure_work_tree, partial_clone_failure,
+    canonical_base_sha, effective_head_ref, ensure_work_tree, is_default_row, partial_clone_failure,
     primary_branch_preferring, remote_branch_of_tracking_ref, resolve_empty_tree, resolve_ref,
     validate_fetch_name, validate_file, validate_ref, validate_scope_combination,
     validate_untracked_combination,

@@ -1,6 +1,7 @@
 use crate::git::{
-    git_args, git_execution_error, parse_branch_records, parse_worktrees, primary_branch_preferring,
-    read_target, run_git, run_remote_batch_with, BatchFragment, ReadTarget, RemoteTarget,
+    git_args, git_execution_error, is_default_row, parse_branch_records, parse_worktrees,
+    primary_branch_preferring, read_target, run_git, run_remote_batch_with, BatchFragment,
+    ReadTarget, RemoteTarget,
     BranchRecord,
     BranchSummary,
 };
@@ -83,6 +84,12 @@ async fn branch_inventory_local(path: &Path, preferred: Option<&str>) -> Result<
         .map(|record| record.ref_name.clone())
         .collect();
     let default_branch = primary_branch_preferring(&heads, &remote_names, preferred).map(str::to_string);
+    // The default contains itself and its remote-tracking twin reads as
+    // merged whenever local main is current; neither row may wear the
+    // merged flag, in the UI or in what list_review_targets reports.
+    let default_row = |refname: &str| {
+        default_branch.as_deref().is_some_and(|default| is_default_row(refname, default))
+    };
 
     // One --merged pass answers for every ref at once; no per-branch
     // merge-base probes.
@@ -116,11 +123,12 @@ async fn branch_inventory_local(path: &Path, preferred: Option<&str>) -> Result<
             Some((ahead, behind)) => (Some(ahead), Some(behind)),
             None => (None, None),
         };
+        let is_default = default_row(&record.ref_name);
         branches.push(branch_summary(
             record,
             ahead,
             behind,
-            merged.contains(&record.ref_name),
+            merged.contains(&record.ref_name) && !is_default,
         ));
     }
     // Remote-tracking branches carry no meaningful upstream track of their
@@ -128,7 +136,8 @@ async fn branch_inventory_local(path: &Path, preferred: Option<&str>) -> Result<
     let remote_branches: Vec<BranchSummary> = remote
         .iter()
         .map(|record| {
-            branch_summary(record, None, None, merged.contains(&record.ref_name))
+            let is_default = default_row(&record.ref_name);
+            branch_summary(record, None, None, merged.contains(&record.ref_name) && !is_default)
         })
         .collect();
 
@@ -228,6 +237,11 @@ async fn branch_inventory_remote_with(
         .map(|record| record.ref_name.clone())
         .collect();
     let default_branch = primary_branch_preferring(&heads, &remote_names, preferred).map(str::to_string);
+    // The default's own rows never wear the merged flag; see the local
+    // inventory.
+    let default_row = |refname: &str| {
+        default_branch.as_deref().is_some_and(|default| is_default_row(refname, default))
+    };
 
     let mut second: Vec<BatchFragment> = Vec::new();
     let mut merged_slot = None;
@@ -300,11 +314,12 @@ async fn branch_inventory_remote_with(
             Some((ahead, behind)) => (Some(ahead), Some(behind)),
             None => (None, None),
         };
+        let is_default = default_row(&record.ref_name);
         branches.push(branch_summary(
             record,
             ahead,
             behind,
-            merged.contains(&record.ref_name),
+            merged.contains(&record.ref_name) && !is_default,
         ));
     }
     // Remote-tracking branches carry no meaningful upstream track of their
@@ -312,7 +327,8 @@ async fn branch_inventory_remote_with(
     let remote_branches: Vec<BranchSummary> = remote
         .iter()
         .map(|record| {
-            branch_summary(record, None, None, merged.contains(&record.ref_name))
+            let is_default = default_row(&record.ref_name);
+            branch_summary(record, None, None, merged.contains(&record.ref_name) && !is_default)
         })
         .collect();
 
@@ -515,6 +531,9 @@ mod tests {
         assert_eq!(remote_master.subject, "main moves");
         assert_eq!(remote_master.upstream, None);
         assert_eq!((remote_master.ahead, remote_master.behind), (None, None));
+        // The default's remote-tracking twin is contained by the --merged
+        // pass, yet it must not read as merged.
+        assert!(!remote_master.merged);
 
         let master = inventory
             .branches
@@ -522,7 +541,7 @@ mod tests {
             .find(|branch| branch.ref_name == "refs/heads/master")
             .unwrap();
         assert_eq!((master.ahead, master.behind), (Some(0), Some(0)));
-        assert!(master.merged);
+        assert!(!master.merged);
         assert_eq!(master.subject, "main moves");
         assert_eq!(master.author, "WorktreeView Tests");
         assert_eq!(
@@ -596,10 +615,62 @@ mod tests {
                 .unwrap()
                 .merged
         };
-        assert!(merged_of("master"));
         assert!(merged_of("landed"));
         assert!(!merged_of("open"));
+        // The default contains itself, yet its own row never reads as merged.
+        assert!(!merged_of("master"));
 
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_keeps_the_default_and_its_twin_unmerged_under_a_remote_tracking_default() {
+        let repo = test_repo("inventory-remote-default-merged");
+        test_git(&repo, &["branch", "-M", "master"]);
+
+        test_git(&repo, &["checkout", "--quiet", "-b", "landed"]);
+        std::fs::write(repo.join("landed.txt"), "landed\n").unwrap();
+        test_git(&repo, &["add", "landed.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "landed work"]);
+        test_git(&repo, &["checkout", "--quiet", "-b", "open"]);
+        std::fs::write(repo.join("open.txt"), "open\n").unwrap();
+        test_git(&repo, &["add", "open.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "open work"]);
+        test_git(&repo, &["checkout", "--quiet", "master"]);
+        test_git(&repo, &["merge", "--quiet", "--ff-only", "landed"]);
+        // An ordinary clone: the twin points at master and origin/HEAD names it.
+        test_git(&repo, &["update-ref", "refs/remotes/origin/master", "HEAD"]);
+        test_git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"]);
+        // A fork's other remote carries a same-named branch of its own.
+        test_git(&repo, &["update-ref", "refs/remotes/upstream/master", "HEAD"]);
+
+        let pool = test_pool().await;
+        let inventory = branch_inventory(&pool, repo.to_str().unwrap().into())
+            .await
+            .unwrap();
+        assert_eq!(inventory.default_branch.as_deref(), Some("refs/remotes/origin/master"));
+        let merged_of = |name: &str| {
+            inventory
+                .branches
+                .iter()
+                .find(|branch| branch.ref_name == format!("refs/heads/{name}"))
+                .unwrap()
+                .merged
+        };
+        assert!(!merged_of("master"));
+        assert!(merged_of("landed"));
+        assert!(!merged_of("open"));
+        let remote_merged = |ref_name: &str| {
+            inventory
+                .remote_branches
+                .iter()
+                .find(|branch| branch.ref_name == ref_name)
+                .unwrap()
+                .merged
+        };
+        assert!(!remote_merged("refs/remotes/origin/master"));
+        // Another remote's same-named branch is an ordinary row.
+        assert!(remote_merged("refs/remotes/upstream/master"));
         std::fs::remove_dir_all(repo).unwrap();
     }
 
@@ -774,6 +845,6 @@ mod tests {
             .iter()
             .find(|branch| branch.ref_name == "refs/heads/master")
             .unwrap();
-        assert!(master.merged);
+        assert!(!master.merged);
     }
 }

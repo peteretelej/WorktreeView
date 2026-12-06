@@ -134,7 +134,8 @@ pub(crate) struct BranchRecord {
 // sync state for the worktree table. ahead/behind are None when unknown (no
 // upstream and no fallback base, or a gone upstream). merged is whether the
 // default branch already contains the branch tip, false when no default
-// branch could be resolved.
+// branch could be resolved and never set on the default's own rows (the
+// local branch and its remote-tracking twin), which it always contains.
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct BranchSummary {
     pub(crate) ref_name: String,
