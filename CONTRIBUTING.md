@@ -21,7 +21,7 @@ Platform specifics:
 - Windows: MSVC Rust toolchain and Visual Studio Build Tools with the
   Desktop development with C++ workload. WebView2 ships with current
   Windows releases, Git for Windows must be on `PATH`, and Docker Desktop
-  with the WSL2 backend is needed for desktop e2e.
+  (WSL2 backend) or Podman is needed for desktop e2e.
 
 ## Setup
 
@@ -113,10 +113,14 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ## Desktop testing
 
-Headless desktop validation runs the real bundled app inside Docker, so the
-host does not need Xvfb, WebKitGTK, DBus, Rust, or display configuration.
-Linux hosts require Docker Engine with BuildKit/buildx support; Windows
-hosts require Git Bash plus Docker Desktop with the WSL2 backend. Run the
+Headless desktop validation runs the real bundled app inside a container
+engine, so the host does not need Xvfb, WebKitGTK, DBus, Rust, or display
+configuration. Docker is the default: Docker Engine with BuildKit/buildx
+support on Linux, Git Bash plus Docker Desktop with the WSL2 backend on
+Windows. Podman 5 or newer is supported as a second engine: select it with
+`WORKTREEVIEW_E2E_RUNTIME=podman`; with the variable unset the runner
+prefers Docker and falls back to Podman automatically when Docker is
+absent (on Windows the Podman machine must be running). Run the
 supported test command with an absolute fixture path:
 
 ```sh
@@ -134,22 +138,22 @@ bind.
 
 The command runs the real bundled Tauri app, UI, Rust IPC, native read-only
 Git, SQLite reload and restart flows, failure handling, and bounded
-collection checks inside Docker. The runtime image carries the OpenSSH
+collection checks inside the engine's container. The runtime image carries the OpenSSH
 client and server so the remote-project spec can run a throwaway sshd on
 loopback and drive the remote review path end to end; the container itself
 still has no network, and loopback is unaffected by that. It writes bounded
 diagnostics to one
 `artifacts/tauri-e2e/<run-id>/` directory. The runtime is offline, non-root,
 capability-dropped, and resource-bounded. Cleanup removes only the recorded
-owned container and immutable loaded image, while retaining the shared
-BuildKit cache. The complete inner deadline is 42 minutes 40 seconds; CI
+owned container and immutable built image, while retaining the engine's
+build cache. The complete inner deadline is 42 minutes 40 seconds; CI
 allows 43 minutes for the command so runner-owned cleanup and evidence
 finalization finish first.
 
 Multiple checkouts can run the suite simultaneously. Runs claim no host
 ports (the test container has no network), cleanup matches only the run's
 own nonce labels, and artifacts are written to per-run directories. Each
-run reserves 2 CPUs and 4 GB of memory inside the Docker VM, which is the
+run reserves 2 CPUs and 4 GB of memory inside the engine VM, which is the
 practical parallelism ceiling; `.wslconfig` is the knob when more
 parallelism is needed on Windows.
 
@@ -161,12 +165,13 @@ normal desktop app and confirm that the real native GTK folder chooser
 opens. Automated tests replace only the chooser result; the UI, backend,
 Git, and persistence behavior after selection remains real.
 
-For troubleshooting, check only that Docker (Engine on Linux, Docker
-Desktop with the WSL2 backend on Windows) and BuildKit/buildx are
-available, the fixture is an absolute self-contained Git path, and the
-files in the reported run artifact directory. Do not use privileged mode,
-host display sockets, writable fixture mounts, a networked test runtime,
-or global Docker pruning.
+For troubleshooting, check only that the selected engine is available
+(Docker with BuildKit/buildx: Engine on Linux, Docker Desktop with the
+WSL2 backend on Windows; or Podman with a running machine), the fixture
+is an absolute self-contained Git path, and the files in the reported run
+artifact directory. Do not use privileged mode, host display sockets,
+writable fixture mounts, a networked test runtime, or global
+container-store pruning.
 
 ## Releases
 
