@@ -1,11 +1,46 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { baseRefLabel, errorCodeOf, groupBaseRefs, errorMessage, isUnavailableProjectCode } from "./format.ts";
+import { baseRefLabel, bareBranchName, errorCodeOf, groupBaseRefs, errorMessage, isDefaultRow, isMainBranchRow, isUnavailableProjectCode } from "./format.ts";
 
 test("base picker labels local branches apart from their remote copies", () => {
   assert.equal(baseRefLabel("refs/heads/develop"), "local/develop");
   assert.equal(baseRefLabel("refs/heads/release/4.1"), "local/release/4.1");
   assert.equal(baseRefLabel("refs/remotes/origin/develop"), "origin/develop");
+});
+
+test("bare branch names compare across the refs hierarchy", () => {
+  assert.equal(bareBranchName("refs/heads/main"), "main");
+  assert.equal(bareBranchName("refs/remotes/origin/main"), "main");
+  assert.equal(bareBranchName("main"), "main");
+  assert.equal(bareBranchName("refs/remotes/upstream/release/4.1"), "release/4.1");
+  assert.equal(bareBranchName("refs/heads/release/4.1"), "release/4.1");
+});
+
+test("the default's own rows are the default and its local or remote twin", () => {
+  const remoteDefault = "refs/remotes/origin/main";
+  assert.equal(isDefaultRow(remoteDefault, remoteDefault), true);
+  assert.equal(isDefaultRow("refs/heads/main", remoteDefault), true);
+  // A same-named branch of another remote is an ordinary row.
+  assert.equal(isDefaultRow("refs/remotes/upstream/main", remoteDefault), false);
+  assert.equal(isDefaultRow("refs/heads/develop", remoteDefault), false);
+  // The same rule under a local default, and with no default at all.
+  assert.equal(isDefaultRow("refs/remotes/origin/main", "refs/heads/main"), true);
+  assert.equal(isDefaultRow("refs/heads/main", "refs/heads/main"), true);
+  assert.equal(isDefaultRow("refs/heads/main", undefined), false);
+  assert.equal(isDefaultRow("refs/heads/main", null), false);
+});
+
+test("the main badge sits on the default row and on the local branch behind a remote default", () => {
+  const remoteDefault = "refs/remotes/origin/main";
+  assert.equal(isMainBranchRow(remoteDefault, remoteDefault), true);
+  assert.equal(isMainBranchRow("refs/heads/main", remoteDefault), true);
+  // Remote rows of other remotes never carry the badge.
+  assert.equal(isMainBranchRow("refs/remotes/upstream/main", remoteDefault), false);
+  // Under a local default only that local row carries it.
+  assert.equal(isMainBranchRow("refs/heads/main", "refs/heads/main"), true);
+  assert.equal(isMainBranchRow("refs/remotes/origin/main", "refs/heads/main"), false);
+  assert.equal(isMainBranchRow("refs/heads/main", undefined), false);
+  assert.equal(isMainBranchRow("refs/heads/main", null), false);
 });
 
 const pickerRefs = [

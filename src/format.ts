@@ -57,6 +57,29 @@ export function shortToken(token: string) {
   return /^[0-9a-f]{40}$/i.test(refname) ? refname.slice(0, 7) : refname;
 }
 
+// The branch name alone: the refs/ hierarchy and, for remote-tracking
+// refs, the remote segment come off, so a local branch and its remote
+// twin compare equal.
+export function bareBranchName(refname: string) {
+  if (refname.startsWith("refs/remotes/")) return refname.slice("refs/remotes/".length).split("/").slice(1).join("/");
+  return refname.startsWith("refs/heads/") ? refname.slice("refs/heads/".length) : refname;
+}
+
+// One of the default's own rows: the default itself, or the local branch
+// behind a remote-tracking default and vice versa. A same-named branch of
+// another remote stays an ordinary row.
+export function isDefaultRow(refName: string, defaultBranch: string | null | undefined) {
+  if (!defaultBranch || !refName) return false;
+  if (refName === defaultBranch) return true;
+  return bareBranchName(refName) === bareBranchName(defaultBranch) && refName.startsWith("refs/heads/") !== defaultBranch.startsWith("refs/heads/");
+}
+
+// The row that wears the main badge: the default itself, or the local
+// branch behind a remote-tracking default.
+export function isMainBranchRow(refName: string, defaultBranch: string | null | undefined) {
+  return refName === defaultBranch || (refName.startsWith("refs/heads/") && isDefaultRow(refName, defaultBranch));
+}
+
 // "local/" keeps a stale local branch apart from its origin/ copy.
 export function baseRefLabel(ref: string) {
   return ref.startsWith("refs/heads/") ? `local/${ref.slice("refs/heads/".length)}` : shortToken(ref);

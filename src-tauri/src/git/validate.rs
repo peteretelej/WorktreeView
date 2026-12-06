@@ -201,6 +201,26 @@ pub(crate) fn primary_branch_preferring<'a>(
     stored.map(String::as_str).or_else(|| primary_branch(branches))
 }
 
+// The branch name alone: the refs/ hierarchy and, for remote-tracking refs,
+// the remote segment come off, so a local branch and its remote-tracking
+// twin compare equal.
+pub(crate) fn bare_branch_name(refname: &str) -> &str {
+    if let Some(rest) = refname.strip_prefix("refs/remotes/") {
+        rest.split_once('/').map_or(rest, |(_, name)| name)
+    } else {
+        refname.strip_prefix("refs/heads/").unwrap_or(refname)
+    }
+}
+
+// Whether a ref is one of the default's own rows: the default itself, or
+// the local branch behind a remote-tracking default and vice versa. A
+// same-named branch of another remote stays an ordinary row.
+pub(crate) fn is_default_row(refname: &str, default: &str) -> bool {
+    refname == default
+        || (bare_branch_name(refname) == bare_branch_name(default)
+            && refname.starts_with("refs/heads/") != default.starts_with("refs/heads/"))
+}
+
 pub(crate) fn primary_branch(branches: &[String]) -> Option<&str> {
     if branches.iter().any(|branch| branch == "refs/heads/main") {
         Some("refs/heads/main")
@@ -329,6 +349,28 @@ mod tests {
         assert!(validate_file("-file.txt").is_err());
         assert!(validate_file("../file.txt").is_err());
         assert!(validate_file("src/file.txt").is_ok());
+    }
+
+    #[test]
+    fn bare_names_match_a_local_branch_with_its_remote_tracking_twin() {
+        assert_eq!(bare_branch_name("refs/heads/main"), "main");
+        assert_eq!(bare_branch_name("refs/remotes/origin/main"), "main");
+        assert_eq!(bare_branch_name("refs/remotes/upstream/release/4.1"), "release/4.1");
+        assert_eq!(bare_branch_name("main"), "main");
+    }
+
+    #[test]
+    fn default_rows_are_the_default_and_its_local_or_remote_twin() {
+        let remote_default = "refs/remotes/origin/main";
+        assert!(is_default_row(remote_default, remote_default));
+        assert!(is_default_row("refs/heads/main", remote_default));
+        // A same-named branch of another remote is an ordinary row.
+        assert!(!is_default_row("refs/remotes/upstream/main", remote_default));
+        // The same rule mirrored under a local default.
+        assert!(is_default_row("refs/heads/main", "refs/heads/main"));
+        assert!(is_default_row("refs/remotes/origin/main", "refs/heads/main"));
+        assert!(!is_default_row("refs/heads/develop", "refs/heads/main"));
+        assert!(!is_default_row("refs/heads/main", "refs/heads/master"));
     }
 
     #[test]
