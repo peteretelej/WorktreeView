@@ -454,7 +454,10 @@ function RequestForm({ identityKey, headSha, source, onCreated }: { identityKey:
   </form>;
 }
 
-export function BaseBranchSelect({ branches, value, onChange }: { branches: string[]; value: string | null; onChange: (branch: string | null) => void }) {
+// onChange resolves once the pick is saved; a rejected save must not leave
+// its pick on the chip, because the base decides what every review diffs
+// against.
+export function BaseBranchSelect({ branches, value, onChange }: { branches: string[]; value: string | null; onChange: (branch: string | null) => Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -473,7 +476,13 @@ export function BaseBranchSelect({ branches, value, onChange }: { branches: stri
   const [picked, setPicked] = useState<string | null>(null);
   useEffect(() => setPicked(null), [value]);
   const shown = picked ?? value;
-  const pick = (next: string | null) => { setOpen(false); if (next === shown) return; setPicked(next); onChange(next); };
+  const pick = (next: string | null) => {
+    setOpen(false);
+    if (next === shown) return;
+    setPicked(next);
+    // A newer pick stays; only the rejected one falls back to the stored base.
+    void onChange(next).then((saved) => { if (!saved) setPicked((current) => (current === next ? null : current)); });
+  };
   return <div className="compare-wrap base-select-wrap" ref={rootRef}><button className="base-select" type="button" aria-haspopup="true" aria-expanded={open} title="Project base branch: the default review base for its worktrees" onClick={() => setOpen((current) => !current)}><GitBranch size={12} /><span className="base-select-label">base</span><code>{shown ? baseRefLabel(shown) : "none"}</code><ChevronDown size={11} /></button>{shown && <CopyButton value={shortToken(shown)} label="Copy branch name" />}{open && <div className="compare-pop" role="group" aria-label="Project base branch"><BaseBranchTree branches={branches} value={shown} onPick={pick} /></div>}</div>;
 }
 
@@ -492,14 +501,14 @@ function BaseBranchTree({ branches, value, onPick }: { branches: string[]; value
     {/* Rows pick on mousedown and keep focus in the search box: once it holds
         text, its blur swallowed the first click in the macOS webview. */}
     <div className="base-tree-list" onMouseDown={(event) => event.preventDefault()}>
-      {!searching && <button className="base-tree-ref" type="button" title="Forget the stored base: origin's default branch, else main, then master" onMouseDown={() => onPick(null)} onClick={() => onPick(null)}>Built-in default</button>}
+      {!searching && <button className="base-tree-ref" type="button" title="Forget the stored base: origin's default branch, else main, then master" onMouseDown={(event) => { if (event.button === 0) onPick(null); }} onClick={() => onPick(null)}>Built-in default</button>}
       {groups.map((group) => {
         const expanded = isOpen(group);
         const pageCount = Math.max(1, Math.ceil(group.refs.length / BRANCH_PAGE_SIZE));
         const page = Math.min(pages[group.label] ?? 0, pageCount - 1);
         return <div key={group.label}>
           <button className="base-tree-group" type="button" aria-expanded={expanded} onClick={() => setFolded((current) => ({ ...current, [group.label]: expanded }))}><ChevronRight size={12} className="chev" />{group.label}<span className="base-tree-count">{group.refs.length}</span></button>
-          {expanded && group.refs.slice(page * BRANCH_PAGE_SIZE, (page + 1) * BRANCH_PAGE_SIZE).map((item) => <button key={item.ref} className="base-tree-ref" type="button" aria-pressed={item.ref === value} title={item.ref} onMouseDown={() => onPick(item.ref)} onClick={() => onPick(item.ref)}>{item.name}</button>)}
+          {expanded && group.refs.slice(page * BRANCH_PAGE_SIZE, (page + 1) * BRANCH_PAGE_SIZE).map((item) => <button key={item.ref} className="base-tree-ref" type="button" aria-pressed={item.ref === value} title={item.ref} onMouseDown={(event) => { if (event.button === 0) onPick(item.ref); }} onClick={() => onPick(item.ref)}>{item.name}</button>)}
           {expanded && pageCount > 1 && <Pager label={`${group.label} branch pages`} page={page} pages={pageCount} total={group.refs.length} size={BRANCH_PAGE_SIZE} onPage={(next) => setPages((current) => ({ ...current, [group.label]: next }))} />}
         </div>;
       })}

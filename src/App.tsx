@@ -1166,11 +1166,13 @@ function App() {
     void refreshSurfaces(repoPath);
     setStatusNonce((nonce) => nonce + 1);
   }
-  async function changeBaseBranch(repoPath: string, branch: string | null) {
+  // Resolves false when the save was rejected, so the base chip drops the pick.
+  async function changeBaseBranch(repoPath: string, branch: string | null): Promise<boolean> {
     try {
       await invoke("set_repo_default_base", { path: repoPath, branch });
-    } catch (error) { setOperationError(errorMessage(error)); return; }
+    } catch (error) { setOperationError(errorMessage(error)); return false; }
     setStatusNonce((nonce) => nonce + 1);
+    return true;
   }
 
   async function refreshProject() {
@@ -1779,7 +1781,7 @@ function App() {
 </span>{activeInventory?.origin_url && <span className="meta-chip" title={activeInventory.origin_url}>
 <span className="meta-chip-label">{originSlug(activeInventory.origin_url)}</span>
 <CopyButton value={activeInventory.origin_url} label="Copy clone URL" />
-</span>}{activeInventory && !activeRepoRemote && activeInventory.branches.length > 0 ? <BaseBranchSelect branches={[...activeInventory.branches, ...activeInventory.remote_branches].map((branch) => branch.ref_name)} value={activeInventory.default_branch} onChange={(branch) => void changeBaseBranch(activeRepo.path, branch)} /> : activeInventory?.default_branch && <span className="meta-chip" title="Default branch">
+</span>}{activeInventory && !activeRepoRemote && (activeInventory.branches.length > 0 || activeInventory.remote_branches.length > 0) ? <BaseBranchSelect key={activeRepo.path} branches={[...activeInventory.branches, ...activeInventory.remote_branches].map((branch) => branch.ref_name)} value={activeInventory.default_branch} onChange={(branch) => changeBaseBranch(activeRepo.path, branch)} /> : activeInventory?.default_branch && <span className="meta-chip" title="Default branch">
 <span className="meta-chip-label">default {shortToken(activeInventory.default_branch)}</span>
 <CopyButton value={shortToken(activeInventory.default_branch)} label="Copy branch name" />
 </span>}</div>}</div>{activeRepo && <div className="heading-actions" ref={menuAnchorRef}>
