@@ -542,6 +542,15 @@ if (( msys_host )); then
     --env GIT_CONFIG_VALUE_0=/fixtures/worktreeview
   )
 fi
+if [[ "$engine" == podman ]]; then
+  if [[ $(run_with_container_deadline "$engine" info --format '{{.Host.Security.Rootless}}') == true ]]; then
+    # Rootless Podman remaps the explicit non-root user to subordinate host
+    # IDs that own nothing on the bind mounts; keep-id pins the container
+    # user to the invoking IDs so the fixture and artifacts paths stay
+    # usable. Rootful engines have no such remap and keep today's command.
+    create_cmd+=(--userns=keep-id)
+  fi
+fi
 create_cmd+=("$image_id")
 if (( msys_host )); then
   # Blanket MSYS argument-conversion exclusion for exactly this invocation:
