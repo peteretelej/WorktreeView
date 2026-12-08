@@ -42,7 +42,9 @@ pub(crate) fn validate_fetch_name(value: &str, name: &str) -> Result<(), Command
 
 // A stored branch name must be one git would accept under refs/heads/: no
 // empty component, none starting with a dot or ending in .lock, and none of
-// the characters or sequences git forbids in a ref name.
+// the characters or sequences git forbids in a ref name. Git's forbidden
+// character set is ASCII only (space, control bytes 0x00-0x1F and 0x7F), so
+// Unicode whitespace or control characters stay legal.
 pub(crate) fn validate_branch_name(value: &str, name: &str) -> Result<(), CommandError> {
     validate_ref(value, name)?;
     let invalid_component =
@@ -53,7 +55,7 @@ pub(crate) fn validate_branch_name(value: &str, name: &str) -> Result<(), Comman
         || value.split('/').any(invalid_component)
         || value
             .chars()
-            .any(|character| character.is_whitespace() || character.is_control() || "~^:?*[\\".contains(character));
+            .any(|character| character.is_ascii_control() || character == ' ' || "~^:?*[\\".contains(character));
     if invalid {
         return Err(CommandError::new(
             "invalid_path",
@@ -372,6 +374,17 @@ mod tests {
         assert!(validate_file("-file.txt").is_err());
         assert!(validate_file("../file.txt").is_err());
         assert!(validate_file("src/file.txt").is_ok());
+    }
+
+    #[test]
+    fn branch_names_follow_git_ascii_character_rules() {
+        // Git only forbids ASCII space and control bytes, so Unicode
+        // whitespace such as NBSP stays legal under refs/heads/.
+        assert!(validate_branch_name("feature\u{00A0}flag", "base").is_ok());
+        assert!(validate_branch_name("feature flag", "base").is_err());
+        assert!(validate_branch_name("feature\u{01}flag", "base").is_err());
+        assert!(validate_branch_name("feature\u{7F}flag", "base").is_err());
+        assert!(validate_branch_name("feature.lock", "base").is_err());
     }
 
     #[test]

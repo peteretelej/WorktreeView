@@ -424,10 +424,12 @@ fn base_branch_ref(branch: &str) -> Result<String, CommandError> {
     if let Some(remote_branch) = branch.strip_prefix("refs/remotes/") {
         return match remote_branch.split_once('/') {
             Some((remote, name)) if !remote.is_empty() && !name.is_empty() && name != "HEAD" => {
-                // Both segments are components of one ref name, so the
-                // remote is held to the same rules as the branch.
-                crate::git::validate_branch_name(remote, "remote")?;
-                crate::git::validate_branch_name(name, "branch")?;
+                // The remote name is a slash-separated component, not the
+                // whole ref, so validating the complete ref applies the
+                // component rules to every segment while the terminal-dot
+                // rule stays scoped to the ref as a whole (git accepts
+                // `refs/remotes/origin./main`).
+                crate::git::validate_branch_name(branch, "base branch")?;
                 Ok(branch.to_string())
             }
             _ => Err(CommandError::new(
@@ -437,7 +439,7 @@ fn base_branch_ref(branch: &str) -> Result<String, CommandError> {
         };
     }
     let name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-    crate::git::validate_branch_name(name, "branch")?;
+    crate::git::validate_branch_name(name, "base branch")?;
     Ok(format!("refs/heads/{name}"))
 }
 
@@ -1062,6 +1064,26 @@ mod tests {
         assert_eq!(repo_default_base_in_pool(&pool, "/based").await, None);
     }
 
+    #[test]
+    fn base_branch_ref_scopes_the_terminal_dot_to_the_whole_ref() {
+        // A remote whose name carries a trailing dot names a git-legal ref:
+        // the terminal-dot rule binds the ref as a whole, not a component.
+        assert_eq!(
+            base_branch_ref("refs/remotes/origin./main").unwrap(),
+            "refs/remotes/origin./main"
+        );
+        assert_eq!(
+            base_branch_ref("refs/remotes/team/origin/main").unwrap(),
+            "refs/remotes/team/origin/main"
+        );
+        // The dash guard only covers option-shaped positionals, so a
+        // dash-leading remote component inside a full ref stays legal.
+        assert!(base_branch_ref("refs/remotes/-origin/develop").is_ok());
+        assert!(base_branch_ref("refs/heads/foo.").is_err());
+        assert!(base_branch_ref("refs/remotes/origin/HEAD").is_err());
+        assert!(base_branch_ref("refs/remotes//main").is_err());
+    }
+
     #[tokio::test]
     async fn repo_default_base_rejects_unknown_repos_and_bad_refs() {
         let pool = test_pool().await;
@@ -1078,7 +1100,6 @@ mod tests {
             "-bad",
             "refs/remotes/origin/HEAD",
             "refs/remotes/origin",
-            "refs/remotes/-origin/develop",
             "refs/remotes/origin/release/v1.lock",
             "refs/remotes/orig~in/develop",
             "main..develop",
