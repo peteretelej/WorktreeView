@@ -412,11 +412,29 @@ pub fn run() {
     });
 }
 
-// Every show bumps this counter, and the delayed hide acts only while no
-// show happened since it was scheduled: a reopen inside the fullscreen exit
-// span stays open. A second close does not bump, so every close still ends
-// hidden.
+// Every show bumps this counter, and a delayed hide acts only while no show
+// happened since it was scheduled: a reopen inside the fullscreen exit span
+// stays open. A fullscreen-exit close bumps too, superseding any earlier
+// close's callback, so a close after that reopen still ends hidden once the
+// exit animation finishes.
 static SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+// True from a fullscreen-exit close until its callback runs. AppKit ignores
+// hide() during the exit animation (is_fullscreen() is already false by
+// then), so a second close in that span must take the delayed path instead
+// of the immediate one a plain visible window takes.
+#[cfg(target_os = "macos")]
+static FULLSCREEN_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn fullscreen_exit_pending() -> bool {
+    FULLSCREEN_EXIT.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fullscreen_exit_pending() -> bool {
+    false
+}
 
 // On macOS a fullscreen window hidden in place leaves its Space behind as an
 // empty black screen, and show() cannot bring it back. Leave fullscreen first
@@ -424,14 +442,17 @@ static SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 // hide during the animation is ignored, so the wait is a fixed span. The
 // window stays transparent meanwhile; show_main_window restores it.
 fn hide_main_window(window: &tauri::Window) {
-    if !window.is_fullscreen().unwrap_or(false) {
+    if !window.is_fullscreen().unwrap_or(false) && !fullscreen_exit_pending() {
         let _ = window.hide();
         return;
     }
     #[cfg(target_os = "macos")]
-    set_window_alpha(window.ns_window().ok(), 0.0);
+    {
+        set_window_alpha(window.ns_window().ok(), 0.0);
+        FULLSCREEN_EXIT.store(true, Ordering::Relaxed);
+    }
     let _ = window.set_fullscreen(false);
-    let scheduled_at = SHOW_GENERATION.load(Ordering::Relaxed);
+    let scheduled_at = SHOW_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     let window = window.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
@@ -439,6 +460,10 @@ fn hide_main_window(window: &tauri::Window) {
         let _ = window.run_on_main_thread(move || {
             if SHOW_GENERATION.load(Ordering::Relaxed) == scheduled_at {
                 let _ = target.hide();
+                // A superseded callback clears nothing: the close that took
+                // over the schedule clears the flag when it hides.
+                #[cfg(target_os = "macos")]
+                FULLSCREEN_EXIT.store(false, Ordering::Relaxed);
             }
         });
     });
