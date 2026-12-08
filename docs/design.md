@@ -29,7 +29,7 @@ the main branch.
 
 ## The project overview
 
-Opening a project lands on its overview, not a bare history surface. The header answers "what is this project": copyable chips for the project path and origin remote (or local-only), and the **base** chip, a default-branch picker over local and remote-tracking branches that stores its choice per project (a remote project has no picker and shows the default branch as a chip). A filter row with tabs (Worktrees, Branches, Remote, Archived) carrying per-tab counts, plus a search input, scopes the inventory directly on the page.
+Opening a project lands on its overview, not a bare history surface. The header answers "what is this project": copyable chips for the project path and origin remote (or local-only), and the **base** chip, a default-branch picker over local and remote-tracking branches that stores its choice per project (a server-backed project has no picker and shows the default branch as a chip). A filter row with tabs (Worktrees, Branches, Remote, Archived) carrying per-tab counts, plus a search input, scopes the inventory directly on the page.
 
 The worktree tab (main worktree first) shows each worktree's branch,
 path, last commit (subject, author, age), and status chips: the changed
@@ -54,7 +54,7 @@ Any ref is a review target: a worktree, a local or remote-tracking
 branch, a tag, or an individual commit, none of which require a
 checkout.
 
-A review's default base is the branch's fork point, not a branch tip. The base is the project's default branch: a stored base (the base chip) while it still exists, else `origin/HEAD`, else the local primary. A worktree or local branch review merge-bases against it directly. A remote-tracking branch merge-bases against remote state instead: a remote-tracking base on the same remote, or the remote's copy of a stored local base when the remote has one, else the remote's own default (`origin/HEAD`, else its main/master/develop), because the local primary checkout is often weeks stale on machines that review remote branches without checking them out, and a stale tip inflates the change list with everything that already landed.
+A review's default base is the branch's fork point, not a branch tip. The base is the project's default branch: a stored base (the base chip) while it still exists, else `origin/HEAD` on a local project (a remote SSH project does not consult `origin/HEAD`), else the local primary. A worktree or local branch review merge-bases against it directly. A remote-tracking branch merge-bases against remote state instead: a remote-tracking base on the same remote, or the remote's copy of a stored local base when the remote has one, else the remote's own default (`origin/HEAD`, else its main/master/develop), because the local primary checkout is often weeks stale on machines that review remote branches without checking them out, and a stale tip inflates the change list with everything that already landed.
 
 ### Presets
 
