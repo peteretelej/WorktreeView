@@ -543,11 +543,15 @@ if (( msys_host )); then
   )
 fi
 if [[ "$engine" == podman ]]; then
-  # Podman adds its own passwd entry for the numeric runtime user by default,
-  # with the image workdir as home. It would shadow the entry the image
-  # synthesizes for the suite's ssh profile, so keep the image's passwd as
-  # Docker sees it.
-  create_cmd+=(--passwd=false)
+  # Podman writes a real passwd entry for the numeric runtime user on every
+  # version, shadowing the entry the image's NSS module synthesizes for the
+  # suite's ssh profile, but its --passwd opt-out is only accepted on
+  # container create since 6.2. Shape the written entry to match what the
+  # module synthesizes; podman substitutes $UID/$GID, so bash must not
+  # expand them. Docker writes no entry and the module alone provides it.
+  create_cmd+=(
+    --passwd-entry 'e2e:x:$UID:$GID:worktreeview e2e runtime user:/tmp/worktreeview-e2e-home:/bin/sh'
+  )
   if [[ $(run_with_container_deadline "$engine" info --format '{{.Host.Security.Rootless}}') == true ]]; then
     # Rootless Podman remaps the explicit non-root user to subordinate host
     # IDs that own nothing on the bind mounts; keep-id pins the container
