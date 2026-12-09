@@ -145,14 +145,22 @@ finalize_evidence() {
   if (( run_dir_owned )) && [[ -d "$run_dir" ]]; then
     printf '{"build_ms":%s,"runtime_ms":%s,"cleanup_ms":%s}\n' \
       "$build_ms" "$runtime_ms" "$cleanup_ms" >"$run_dir/timings.json" || status=1
+    # The container writes the transcript until cleanup stops it, so the
+    # transcript is bounded here, on every exit path, not only after a
+    # passing suite.
+    file="$run_dir/wdio-run.log"
+    if [[ -e "$file" ]] && (( $(stat -c %s -- "$file") > 3145728 )); then
+      tail -c 3145728 -- "$file" >"$file.tmp" && mv -- "$file.tmp" "$file" || status=1
+    fi
     for name in runner.log wdio-run.log backend.log timings.json container-inspect.json worktreeview.png; do
       file="$run_dir/$name"
       if [[ -e "$file" ]]; then
         if size=$(stat -c %s -- "$file"); then
           case "$name" in
             # The runner log carries the build output and the suite's own
-            # markers; wdio-run.log carries the webdriver transcript. Both
-            # grow with the suite, so both are bounded at 3 MiB.
+            # markers; wdio-run.log carries the webdriver transcript, trimmed
+            # to its bound just above. Both grow with the suite, so both stay
+            # bounded at 3 MiB.
             runner.log) (( size <= 3145728 )) || status=1 ;;
             wdio-run.log) (( size <= 3145728 )) || status=1 ;;
             backend.log) (( size <= 1048576 )) || status=1 ;;
@@ -666,10 +674,4 @@ runtime_ms=$(($(now_ms) - runtime_start))
 if [[ "$suite_exit" != "0" ]]; then
   printf 'desktop suite failed or exceeded its log/deadline bound\n' >&2
   exit 1
-fi
-# The in-container transcript replaces the streamed one; keep it bounded the
-# same way the streamed log was.
-suite_log="$run_dir/wdio-run.log"
-if [[ -e "$suite_log" ]] && (( $(stat -c %s -- "$suite_log") > 3145728 )); then
-  tail -c 3145728 -- "$suite_log" >"$suite_log.tmp" && mv -- "$suite_log.tmp" "$suite_log"
 fi
