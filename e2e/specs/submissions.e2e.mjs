@@ -43,7 +43,12 @@ function select(directory) {
 }
 
 async function openSelectedRepository(expectedPath) {
-  await $('button[aria-label="Open repository"]').click();
+  const button = await $('button[aria-label="Open repository"]');
+  await button.click();
+  // The app lands on the inbox when its open finishes, and after a restart
+  // the project already reads as active before that: a review opened in
+  // between is replaced by the landing. The button is disabled until then.
+  await button.waitForEnabled();
   if (!expectedPath) return;
   await browser.waitUntil(async () => {
     const active = await $('nav.project-list button[aria-current="true"]');
