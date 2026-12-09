@@ -663,13 +663,11 @@ runtime_start=$(now_ms)
 # unreliable exit code. Run detached and read the code back from the
 # engine's own state instead.
 if ! run_with_container_deadline "$engine" container start "$container_id" >/dev/null; then
+  runtime_ms=$(($(now_ms) - runtime_start))
   printf 'failed to start the desktop suite container\n' >&2
   exit 1
 fi
-suite_exit=$(run_with_container_deadline "$engine" container wait "$container_id") || {
-  printf 'desktop suite failed or exceeded its log/deadline bound\n' >&2
-  exit 1
-}
+suite_exit=$(run_with_container_deadline "$engine" container wait "$container_id") || suite_exit=$?
 runtime_ms=$(($(now_ms) - runtime_start))
 if [[ "$suite_exit" != "0" ]]; then
   printf 'desktop suite failed or exceeded its log/deadline bound\n' >&2
