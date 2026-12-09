@@ -145,14 +145,16 @@ finalize_evidence() {
   if (( run_dir_owned )) && [[ -d "$run_dir" ]]; then
     printf '{"build_ms":%s,"runtime_ms":%s,"cleanup_ms":%s}\n' \
       "$build_ms" "$runtime_ms" "$cleanup_ms" >"$run_dir/timings.json" || status=1
-    for name in runner.log backend.log timings.json container-inspect.json worktreeview.png; do
+    for name in runner.log wdio-run.log backend.log timings.json container-inspect.json worktreeview.png; do
       file="$run_dir/$name"
       if [[ -e "$file" ]]; then
         if size=$(stat -c %s -- "$file"); then
           case "$name" in
-            # The runner log carries the webdriver protocol transcript; it
-            # grows with the suite, so it is bounded at 3 MiB.
+            # The runner log carries the build output and the suite's own
+            # markers; wdio-run.log carries the webdriver transcript. Both
+            # grow with the suite, so both are bounded at 3 MiB.
             runner.log) (( size <= 3145728 )) || status=1 ;;
+            wdio-run.log) (( size <= 3145728 )) || status=1 ;;
             backend.log) (( size <= 1048576 )) || status=1 ;;
             timings.json|container-inspect.json) (( size <= 262144 )) || status=1 ;;
             worktreeview.png) (( size > 0 && size <= 5242880 )) || status=1 ;;
@@ -165,7 +167,7 @@ finalize_evidence() {
     for file in "$run_dir"/*; do
       [[ -e "$file" || -L "$file" ]] || continue
       case ${file##*/} in
-        runner.log|backend.log|timings.json|container-inspect.json|worktreeview.png) ;;
+        runner.log|wdio-run.log|backend.log|timings.json|container-inspect.json|worktreeview.png) ;;
         *) status=1; rm -rf -- "$file" || status=1 ;;
       esac
     done
@@ -647,13 +649,27 @@ NODE
 rm -f -- "$iidfile"
 iidfile=
 runtime_start=$(now_ms)
-start_cmd=("$engine" container start --attach "$container_id")
-set +e
-run_with_container_deadline "${start_cmd[@]}" 2>&1 | bounded_stream
-runtime_status=("${PIPESTATUS[@]}")
-set -e
-runtime_ms=$(($(now_ms) - runtime_start))
-if (( runtime_status[0] != 0 || runtime_status[1] != 0 )); then
+# The suite logs inside the container (see the image CMD): the engine's
+# attached stdout relay has been observed to stall mid-run on Windows
+# podman, wedging the suite when its output blocks and reporting an
+# unreliable exit code. Run detached and read the code back from the
+# engine's own state instead.
+if ! run_with_container_deadline "$engine" container start "$container_id" >/dev/null; then
+  printf 'failed to start the desktop suite container\n' >&2
+  exit 1
+fi
+suite_exit=$(run_with_container_deadline "$engine" container wait "$container_id") || {
   printf 'desktop suite failed or exceeded its log/deadline bound\n' >&2
   exit 1
+}
+runtime_ms=$(($(now_ms) - runtime_start))
+if [[ "$suite_exit" != "0" ]]; then
+  printf 'desktop suite failed or exceeded its log/deadline bound\n' >&2
+  exit 1
+fi
+# The in-container transcript replaces the streamed one; keep it bounded the
+# same way the streamed log was.
+suite_log="$run_dir/wdio-run.log"
+if [[ -e "$suite_log" ]] && (( $(stat -c %s -- "$suite_log") > 3145728 )); then
+  tail -c 3145728 -- "$suite_log" >"$suite_log.tmp" && mv -- "$suite_log.tmp" "$suite_log"
 fi

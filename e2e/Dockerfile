@@ -133,4 +133,7 @@ ENV HOME=/tmp/worktreeview-e2e-home \
     GIT_CONFIG_NOSYSTEM=1 \
     GIT_CONFIG_GLOBAL=/dev/null
 
-CMD ["sh", "-c", "mkdir -m 700 \"$HOME\" \"$XDG_RUNTIME_DIR\" && exec dbus-run-session -- xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24 -nolisten tcp' node node_modules/@wdio/cli/bin/wdio.js run e2e/wdio.conf.mjs"]
+# The suite's transcript is captured to the artifacts file inside the
+# container: attached engine streams can stall mid-run (observed on podman
+# over WSL), wedging the suite on a blocked stdout and losing the exit code.
+CMD ["sh", "-c", "mkdir -m 700 \"$HOME\" \"$XDG_RUNTIME_DIR\" && exec dbus-run-session -- xvfb-run --auto-servernum --server-args='-screen 0 1280x800x24 -nolisten tcp' node node_modules/@wdio/cli/bin/wdio.js run e2e/wdio.conf.mjs > /artifacts/wdio-run.log 2>&1"]
