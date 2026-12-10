@@ -1277,7 +1277,7 @@ function App() {
     }
   }
   // Mark all seen advances the stored watermark to the current event
-  // cursor: the Activity divider clears and the Recent comments category
+  // cursor: the Activity divider clears and the Recent bucket
   // drains on the queue refresh that follows.
   async function markActivitySeen() {
     setMarkingSeen(true);
