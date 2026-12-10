@@ -5,6 +5,14 @@ import { shortToken } from "./format.ts";
 // derived webview-side from the event payload.
 
 export type ArrivalMoment = "delivery" | "announce";
+export type SettingsLoadState = "pending" | "loaded" | "failed";
+
+// Arrivals wait for persisted settings before firing cues or OS toasts,
+// and fail closed while settings are pending, after a load failure, or when
+// notifications are disabled.
+export function canDeliverArrival(loadState: SettingsLoadState, notificationsEnabled: boolean): boolean {
+  return loadState === "loaded" && notificationsEnabled;
+}
 
 // Mirrors the backend's identity_change_label fallback: heads shorten to
 // their token, worktree paths to their basename.

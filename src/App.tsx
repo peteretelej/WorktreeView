@@ -7,7 +7,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 import { Blocks, ChevronsLeft, Clock, Download, FileCheck, FolderGit2, MessageSquare, ChevronDown, ChevronRight, CircleDot, Copy, CornerUpLeft, GitBranch, GitCommitHorizontal, HardDrive, Inbox, LoaderCircle, MessagesSquare, MoreVertical, Pin, PinOff, Plus, Search, Server, Settings as SettingsIcon, Trash2, X } from "lucide-react";
 import { createNavigationHistory, DEFAULT_PORTAL_FILTERS, sameReviewTarget, type AppLocation, type BranchInventory, type BranchSummary, type ChangedFile, type CommitInfo, type GoneSurface, type RecordedKey, type RefInventory, type ReviewIdentity, type ReviewScope, type ReviewTarget, type ReviewsStateFilter, type SurfaceListing, type ThreadsStateFilter, type ThreadsVoiceFilter, type Worktree } from "./navigation";
 import { autoReviewBase, workingChangesBase, type WorktreeReviewPreset } from "./reviewPresets";
-import { arrivalChangeLabel, arrivalProjectLabel, arrivalSentenceBody, olderArrivalsSuffix } from "./arrivals";
+import { arrivalChangeLabel, arrivalProjectLabel, arrivalSentenceBody, canDeliverArrival, olderArrivalsSuffix, type SettingsLoadState } from "./arrivals";
 import { call, connectEventStream, connectionLabel, connectionSources, mergeAttention, mergePortalActivity, mergePortalReviews, mergePortalThreadGroups, mergeSearchMatches, repoNameFromPath, resolveSource, sourceForConnection, type RemoteSource, type ServerConnectionRow, type SourceResolver } from "./remote";
 import { SettingsPage, addServerProject, applyTextScale, applyTheme, defaultSettings, getSettings, installSkillTarget, listServerConnections, listSkillTargets, persistSettings, removeServerProject, setServerProjectPinned, setSkillPrompt, MAX_PANE_WIDTH, MIN_PANE_WIDTH, type ChangedFilesView, type Settings } from "./settings";
 import { skillPromptOf, type SkillTarget } from "./skillTargets";
@@ -141,6 +141,11 @@ function App() {
   // writes landing inside one persistence round-trip cannot revert each
   // other (the webview is the only settings writer).
   const settingsRef = useRef<Settings>(defaultSettings);
+  // Arrivals wait for startup settings to settle before reading the master
+  // toggle, and fail closed if the initial load fails until a save succeeds.
+  const settingsLoadStateRef = useRef<SettingsLoadState>("pending");
+  const settingsReadyRef = useRef<Promise<void>>(Promise.resolve());
+  const mountedRef = useRef(true);
   const [skillTargets, setSkillTargets] = useState<SkillTarget[]>([]);
   const [skillInstalling, setSkillInstalling] = useState(false);
   const [skillInstallError, setSkillInstallError] = useState(false);
@@ -321,7 +326,48 @@ function App() {
   // through refs, so they subscribe once and never hold stale closures.
   const commentsRef = useRef(comments); const activeRepoPathRef = useRef(activeRepoPath); const reposRef = useRef(repos);
 
-  useEffect(() => { let mounted = true; async function load() { try { const loaded = await invoke<Repo[]>("list_repos"); if (!mounted) return; setRepos(loaded); setActiveRepoPath((current) => loaded.some((repo) => repo.path === current) ? current : loaded[0]?.path ?? ""); setHydratingRepos(Object.fromEntries(loaded.map((repo) => [repo.path, 1]))); let nextSettings = defaultSettings; try { nextSettings = await getSettings(); } catch (error) { if (mounted) setOperationError(errorMessage(error)); } if (!mounted) return; nextSettings.zoom = snapZoom(nextSettings.zoom); nextSettings.text_scale = snapTextScale(nextSettings.text_scale); nextSettings.reading_pane_scale = snapTextScale(nextSettings.reading_pane_scale); applyTheme(nextSettings.theme); settingsRef.current = nextSettings; setSettings(nextSettings); try { const loadedConnections = await listServerConnections(); if (mounted) setConnections(loadedConnections); } catch { /* the app stays local; the Servers page surfaces the failure */ } setLoading(false); for (let start = 0; start < loaded.length; start += 4) await Promise.all(loaded.slice(start, start + 4).map(async (repo) => { try { const load = adoptLoad(repo.path, await invoke<Worktree[] | RemoteLoad<Worktree[]>>("list_worktrees", { path: repo.path })); if (mounted) setRepos((current) => current.map((item) => item.path === repo.path ? { ...item, worktrees: load.data ?? [] } : item)); let listing: SurfaceListing = { gone: [], pinned: [] }; try { listing = adoptLoad(repo.path, await invoke<SurfaceListing | RemoteLoad<SurfaceListing>>("list_surfaces", { path: repo.path })).data ?? listing; } catch { listing = { gone: [], pinned: [] }; } if (mounted) setSurfaces((current) => ({ ...current, [repo.path]: listing })); } catch (error) { if (mounted) setRepoErrors((current) => ({ ...current, [repo.path]: { message: errorMessage(error), code: errorCodeOf(error) } })); } finally { if (mounted) setHydratingRepos((current) => { const count = current[repo.path] ?? 0; if (count > 1) return { ...current, [repo.path]: count - 1 }; const next = { ...current }; delete next[repo.path]; return next; }); } })); } catch (error) { if (mounted) { setLoadError(errorMessage(error)); setLoading(false); } } } void load(); return () => { mounted = false; }; }, []);
+  useEffect(() => {
+    let mounted = true;
+    mountedRef.current = true;
+    let settleSettings!: () => void;
+    settingsReadyRef.current = new Promise<void>((resolve) => { settleSettings = resolve; });
+    const settingsPromise = (async () => {
+      try {
+        const nextSettings = await getSettings();
+        if (!mounted) return;
+        nextSettings.zoom = snapZoom(nextSettings.zoom);
+        nextSettings.text_scale = snapTextScale(nextSettings.text_scale);
+        nextSettings.reading_pane_scale = snapTextScale(nextSettings.reading_pane_scale);
+        applyTheme(nextSettings.theme);
+        settingsRef.current = nextSettings;
+        settingsLoadStateRef.current = "loaded";
+        setSettings(nextSettings);
+      } catch (error) {
+        if (!mounted) return;
+        if (settingsLoadStateRef.current === "pending") settingsLoadStateRef.current = "failed";
+        setOperationError(errorMessage(error));
+      } finally {
+        settleSettings();
+      }
+    })();
+    async function load() {
+      try {
+        const [loaded] = await Promise.all([invoke<Repo[]>("list_repos"), settingsPromise]);
+        if (!mounted) return;
+        setRepos(loaded);
+        setActiveRepoPath((current) => loaded.some((repo) => repo.path === current) ? current : loaded[0]?.path ?? "");
+        setHydratingRepos(Object.fromEntries(loaded.map((repo) => [repo.path, 1])));
+        try { const loadedConnections = await listServerConnections(); if (mounted) setConnections(loadedConnections); } catch { /* the app stays local; the Servers page surfaces the failure */ }
+        setLoading(false);
+        for (let start = 0; start < loaded.length; start += 4) await Promise.all(loaded.slice(start, start + 4).map(async (repo) => { try { const load = adoptLoad(repo.path, await invoke<Worktree[] | RemoteLoad<Worktree[]>>("list_worktrees", { path: repo.path })); if (mounted) setRepos((current) => current.map((item) => item.path === repo.path ? { ...item, worktrees: load.data ?? [] } : item)); let listing: SurfaceListing = { gone: [], pinned: [] }; try { listing = adoptLoad(repo.path, await invoke<SurfaceListing | RemoteLoad<SurfaceListing>>("list_surfaces", { path: repo.path })).data ?? listing; } catch { listing = { gone: [], pinned: [] }; } if (mounted) setSurfaces((current) => ({ ...current, [repo.path]: listing })); } catch (error) { if (mounted) setRepoErrors((current) => ({ ...current, [repo.path]: { message: errorMessage(error), code: errorCodeOf(error) } })); } finally { if (mounted) setHydratingRepos((current) => { const count = current[repo.path] ?? 0; if (count > 1) return { ...current, [repo.path]: count - 1 }; const next = { ...current }; delete next[repo.path]; return next; }); } }));
+      } catch (error) {
+        await settingsPromise;
+        if (mounted) { setLoadError(errorMessage(error)); setLoading(false); }
+      }
+    }
+    void load();
+    return () => { mounted = false; mountedRef.current = false; settleSettings(); };
+  }, []);
   useEffect(() => {
     if (connections.length === 0) return;
     let cancelled = false;
@@ -1293,13 +1339,14 @@ function App() {
   // additionally gets an OS toast. A denied permission or failed send
   // never loses the arrival; the cue already holds it.
   async function arrive(entry: ArrivalEntry) {
-    if (!settingsRef.current.notifications_enabled) return;
+    await settingsReadyRef.current;
+    if (!mountedRef.current || !canDeliverArrival(settingsLoadStateRef.current, settingsRef.current.notifications_enabled)) return;
     setArrivals((current) => [...current, entry]);
     if (document.hasFocus()) return;
     try {
       let granted = await isPermissionGranted();
       if (!granted) granted = (await requestPermission()) === "granted";
-      if (!granted) return;
+      if (!granted || !mountedRef.current) return;
       const project = arrivalProjectLabel(reposRef.current, entry.repo_path);
       const change = arrivalChangeLabel(entry.target_kind, entry.target_key);
       sendNotification({ title: entry.actor, body: `${entry.actor} ${arrivalSentenceBody(entry.moment, change, project)}` });
@@ -1360,6 +1407,7 @@ function App() {
     try {
       const persisted = await persistSettings(next);
       settingsRef.current = persisted;
+      settingsLoadStateRef.current = "loaded";
       setSettings(persisted);
     } catch (error) {
       // Only the write that still owns the ref may roll it back: an older
