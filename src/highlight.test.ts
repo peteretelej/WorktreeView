@@ -116,7 +116,10 @@ test("hunks past the line cap tokenize to nothing instead of burning the engine"
   assert.equal(result, null);
 });
 
-function withStubWorker(run: (harness: { posted: TokenizeRequest[]; reply: (response: TokenizeResponse) => void }) => Promise<void>) {
+function withStubWorker(
+  run: (harness: { posted: TokenizeRequest[]; reply: (response: TokenizeResponse) => void }) => Promise<void>,
+  onPost?: (message: TokenizeRequest) => void,
+) {
   const originalWorker = globalThis.Worker;
   const posted: TokenizeRequest[] = [];
   let onmessage: ((event: MessageEvent<TokenizeResponse>) => void) | null = null;
@@ -124,7 +127,10 @@ function withStubWorker(run: (harness: { posted: TokenizeRequest[]; reply: (resp
     set onmessage(handler: ((event: MessageEvent<TokenizeResponse>) => void) | null) { onmessage = handler; }
     get onmessage() { return onmessage; }
     onerror: ((event: Event) => void) | null = null;
-    postMessage(message: TokenizeRequest) { posted.push(message); }
+    postMessage(message: TokenizeRequest) {
+      onPost?.(message);
+      posted.push(message);
+    }
   }
   resetHighlightForTest();
   globalThis.Worker = StubWorker as unknown as typeof Worker;
@@ -179,4 +185,28 @@ test("a pre-cancelled caller never inserts a null entry that blocks a same-tick 
     assert.equal(await pA, null);
     assert.deepEqual(await pB, expected);
   });
+});
+
+test("a synchronous postMessage throw resolves null, evicts the cache entry, and allows a retry", async () => {
+  let shouldThrow = true;
+  await withStubWorker(
+    async ({ posted, reply }) => {
+      const hunk = [line("+const z = 3;")];
+      const expected: HighlightHunk = {
+        old: [],
+        new: [[{ content: "const z = 3;", italic: false, bold: false, underline: false }]],
+      };
+      assert.equal(await tokenizeHunk(hunk, "typescript"), null);
+      assert.equal(posted.length, 0);
+
+      shouldThrow = false;
+      const retry = tokenizeHunk(hunk, "typescript");
+      assert.equal(posted.length, 1);
+      reply({ id: posted[0].id, result: expected });
+      assert.deepEqual(await retry, expected);
+    },
+    () => {
+      if (shouldThrow) throw new Error("postMessage failed");
+    },
+  );
 });

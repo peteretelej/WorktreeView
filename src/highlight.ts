@@ -215,12 +215,22 @@ export function tokenizeHunk(lines: Array<{ text: string }>, lang: string, isCan
   const promise = new Promise<HighlightHunk | null>((resolve) => {
     const id = nextRequestId++;
     pendingRequests.set(id, { resolve });
-    activeWorker.postMessage({ id, kind: "tokenize", lines: lines.map((line) => line.text), lang } satisfies TokenizeRequest);
+    try {
+      activeWorker.postMessage({ id, kind: "tokenize", lines: lines.map((line) => line.text), lang } satisfies TokenizeRequest);
+    } catch {
+      pendingRequests.delete(id);
+      resolve(null);
+    }
   });
   tokenCache.set(key, promise);
-  void promise.then((result) => {
-    if (result === null && tokenCache.get(key) === promise) tokenCache.delete(key);
-  });
+  void promise.then(
+    (result) => {
+      if (result === null && tokenCache.get(key) === promise) tokenCache.delete(key);
+    },
+    () => {
+      if (tokenCache.get(key) === promise) tokenCache.delete(key);
+    },
+  );
   if (tokenCache.size > TOKEN_CACHE_LIMIT) {
     for (const oldest of tokenCache.keys()) {
       tokenCache.delete(oldest);
