@@ -258,7 +258,7 @@ describe("bundled desktop lifecycle", () => {
     }
 
     appendFileSync("/artifacts/runner.log", "screenshot-state-proven\n");
-    const screenshot = spawnSync("scrot", ["/artifacts/worktreeview.png"], { stdio: "inherit" });
+    const screenshot = spawnSync("scrot", ["--overwrite", "/artifacts/worktreeview.png"], { stdio: "inherit" });
     expect(screenshot.status).toBe(0);
     expect(lstatSync("/artifacts/worktreeview.png").isFile()).toBe(true);
     expect(readlinkSync(selector)).toBe(large);
