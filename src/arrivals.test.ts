@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrivalChangeLabel, arrivalProjectLabel, arrivalSentenceBody, olderArrivalsSuffix } from "./arrivals.ts";
+import { arrivalChangeLabel, arrivalProjectLabel, arrivalSentenceBody, canDeliverArrival, olderArrivalsSuffix } from "./arrivals.ts";
 
 test("head arrivals shorten to their token", () => {
   assert.equal(arrivalChangeLabel("head", "9d0f16e4a7b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5"), "9d0f16e");
@@ -30,4 +30,13 @@ test("sentences name the moment with the change and project", () => {
 test("the stacking suffix counts only the older entries", () => {
   assert.equal(olderArrivalsSuffix(0), "");
   assert.equal(olderArrivalsSuffix(3), " (+3 older)");
+});
+
+test("arrival gate fails closed until settings load with notifications enabled", () => {
+  assert.equal(canDeliverArrival("pending", true), false);
+  assert.equal(canDeliverArrival("pending", false), false);
+  assert.equal(canDeliverArrival("failed", true), false);
+  assert.equal(canDeliverArrival("failed", false), false);
+  assert.equal(canDeliverArrival("loaded", false), false);
+  assert.equal(canDeliverArrival("loaded", true), true);
 });
