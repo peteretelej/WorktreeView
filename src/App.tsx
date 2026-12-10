@@ -334,7 +334,7 @@ function App() {
     const settingsPromise = (async () => {
       try {
         const nextSettings = await getSettings();
-        if (!mounted) return;
+        if (!mounted || settingsLoadStateRef.current !== "pending") return;
         nextSettings.zoom = snapZoom(nextSettings.zoom);
         nextSettings.text_scale = snapTextScale(nextSettings.text_scale);
         nextSettings.reading_pane_scale = snapTextScale(nextSettings.reading_pane_scale);
