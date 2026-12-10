@@ -657,7 +657,7 @@ pub(crate) async fn set_server_project_pinned(
 }
 
 // Marks everything currently in the event log seen and returns the new
-// watermark (the cursor the Activity divider and Recent comments read).
+// watermark (the cursor the Activity divider and Recent bucket read).
 #[tauri::command]
 pub(crate) async fn mark_activity_seen(
     state: tauri::State<'_, AppState>,

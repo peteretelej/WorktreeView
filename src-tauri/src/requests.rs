@@ -1414,7 +1414,7 @@ async fn identity_activity_in_pool(pool: &SqlitePool) -> Result<ActivityMap, sql
 // or the epoch for the not-yet-marked cursor (0), which is the intended
 // first-run flood. Events are append-only with no pruning, so a marked id
 // always resolves; a miss falls back to the epoch, which only ever
-// over-fires Recent comments.
+// over-fires the Recent bucket.
 async fn activity_watermark_time(pool: &SqlitePool) -> Result<i64, CommandError> {
     let seen_id = crate::store::get_settings_in_pool(pool).await?.activity_seen_id;
     if seen_id <= 0 {

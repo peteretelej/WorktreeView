@@ -128,7 +128,7 @@ pub struct Settings {
     // The user's Activity seen cursor (an events.id). Deliberately absent
     // from set_settings_in_pool's write set: only mark_activity_seen
     // advances it, so an unrelated settings save cannot round-trip a stale
-    // value and re-fire Recent comments after a mark.
+    // value and re-fire the Recent bucket after a mark.
     pub activity_seen_id: i64,
     // The dismissed state of the skill-install prompt: the detected
     // targets' path:status key at dismiss time. Deliberately absent from
