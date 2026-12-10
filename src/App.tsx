@@ -1394,10 +1394,26 @@ function App() {
     const current = paneScaleLiveRef.current;
     const target = stepTextScale(current, direction);
     if (target === current) return;
-    // Same live-advance contract as changeZoom so rapid A-button clicks
-    // chain instead of reading stale state; a failed save rolls back.
+    const previous = settingsRef.current;
+    const next = { ...previous, reading_pane_scale: target };
+    // Same optimistic ref ownership contract as updateSettings so rapid
+    // A-button clicks chain cleanly and a stale write cannot clobber a newer one.
     paneScaleLiveRef.current = target;
-    try { const persisted = await persistSettings({ ...settingsRef.current, reading_pane_scale: target }); settingsRef.current = persisted; setSettings(persisted); } catch { paneScaleLiveRef.current = current; }
+    settingsRef.current = next;
+    setSettings(next);
+    try {
+      const persisted = await persistSettings(next);
+      if (settingsRef.current === next) {
+        settingsRef.current = persisted;
+        setSettings(persisted);
+      }
+    } catch {
+      if (settingsRef.current === next) {
+        paneScaleLiveRef.current = current;
+        settingsRef.current = previous;
+        setSettings(previous);
+      }
+    }
   }
   async function updateSettings(next: Settings) {
     const previous = settingsRef.current;
