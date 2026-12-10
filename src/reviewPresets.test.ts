@@ -77,6 +77,23 @@ test("worktree reviews fall back to bareBranchName when remote_names are omitted
   assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), withExact), "refs/remotes/origin/feature");
 });
 
+test("worktree reviews exclude bare HEAD while matching nested foo/HEAD in both paths", () => {
+  const withRemotes = refs({
+    remotes: ["refs/remotes/origin/HEAD", "refs/remotes/origin/foo/HEAD"],
+    remote_names: ["origin"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/HEAD"), withRemotes), "refs/heads/main");
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/foo/HEAD"), withRemotes), "refs/remotes/origin/foo/HEAD");
+
+  const withoutRemotes = refs({
+    remotes: ["refs/remotes/origin/HEAD", "refs/remotes/origin/foo/HEAD"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/HEAD"), withoutRemotes), "refs/heads/main");
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/foo/HEAD"), withoutRemotes), "refs/remotes/origin/foo/HEAD");
+});
+
 test("detached worktrees have no automatic base and pin working changes to HEAD", () => {
   const inventory = refs({
     remotes: ["refs/remotes/origin/detached"],

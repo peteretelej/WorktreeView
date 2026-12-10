@@ -11,10 +11,11 @@ export function autoReviewBase(target: ReviewTarget, refs: RefInventory): string
     const checkedOut = target.worktree.branch;
     if (!checkedOut.startsWith("refs/heads/")) return refs.default_base ?? "";
     const branch = checkedOut.slice("refs/heads/".length);
+    if (branch === "HEAD") return refs.default_base ?? "";
     const remoteNames = refs.remote_names;
     const remoteBases = remoteNames && remoteNames.length > 0
       ? refs.remotes.filter((ref) => remoteNames.some((remote) => ref === `refs/remotes/${remote}/${branch}`))
-      : refs.remotes.filter((ref) => ref.startsWith("refs/remotes/") && !ref.endsWith("/HEAD") && bareBranchName(ref) === branch);
+      : refs.remotes.filter((ref) => ref.startsWith("refs/remotes/") && bareBranchName(ref) === branch);
     return remoteBases.length === 1 ? remoteBases[0] : refs.default_base ?? "";
   }
   if (target.kind === "ref") return refs.default_base === target.name ? "" : refs.default_base ?? "";
