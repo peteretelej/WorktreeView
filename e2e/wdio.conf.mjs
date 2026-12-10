@@ -60,7 +60,7 @@ function signalDriver(pgid, signal) {
 
 function captureScreenshot() {
   if (process.env.DISPLAY) {
-    spawnSync("scrot", ["/artifacts/worktreeview.png"], {
+    spawnSync("scrot", ["--overwrite", "/artifacts/worktreeview.png"], {
       stdio: "inherit",
       timeout: 2_000,
       killSignal: "SIGKILL",
