@@ -2621,7 +2621,8 @@ button:disabled {
    rather than wrapping; the model chip absorbs the remaining squeeze. */
 .comment-author { flex: 0 1 auto; max-width: 60%; min-width: 0; overflow: hidden; color: var(--foreground); font-weight: 600; font-size: calc(11px * var(--reading-scale)); text-overflow: ellipsis; white-space: nowrap; }
 .comment-model { flex: 0 1 auto; min-width: 0; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: calc(10px * var(--reading-scale)); }
-.comment-badge { padding: 1px 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: calc(9px * var(--reading-scale)); text-transform: uppercase; letter-spacing: 0.04em; }
+.comment-badge { padding: 1px 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: 0.04em; }
+.comment-card .comment-badge { font-size: calc(9px * var(--reading-scale)); }
 .comment-badge.severity-P0 { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
 .comment-badge.severity-P1 { border-color: var(--danger); color: var(--danger); }
 .comment-state-badge { border-color: var(--warn); color: var(--warn); }
@@ -2728,9 +2729,9 @@ button.comment-anchor:hover code { text-decoration: underline; text-underline-of
 .severity-select:hover, .severity-select.set { color: var(--foreground); }
 .comment-composer-actions .primary-button kbd { padding: 0 4px; border-color: color-mix(in oklch, currentColor 40%, transparent); background: transparent; color: inherit; opacity: 0.75; }
 .comment-composer-panel { display: flex; flex-direction: column; gap: 4px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--foreground); font: 12px/1.55 var(--font-sans); box-shadow: var(--shadow-dropdown); }
-.comment-composer-panel.inline { max-width: 640px; margin: 4px 0 8px 93px; }
+.comment-composer-panel.inline { max-width: 640px; margin: 4px 0 8px calc(var(--gutter-w, 42px) * 2 + 9px); }
 .comment-composer-panel .eyebrow { margin: 0; }
-.inline-comment { max-width: 640px; margin: 2px 0 6px 93px; }
+.inline-comment { max-width: 640px; margin: 2px 0 6px calc(var(--gutter-w, 42px) * 2 + 9px); }
 
 /* Selection affordances on diff rows: comments start only from explicit
    intent (clicking a line number, or the chip after a text selection);
@@ -2741,7 +2742,7 @@ button.comment-anchor:hover code { text-decoration: underline; text-underline-of
 .diff-line.comment-selected { outline: 1px solid var(--primary); outline-offset: -1px; }
 /* The row an opened comment anchor lands on flashes once. */
 .diff-line.anchor-flash { outline: 2px solid var(--primary); outline-offset: -1px; background: var(--primary-soft); }
-.selection-comment-chip { position: absolute; top: 100%; left: 93px; z-index: 5; padding: 2px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--elevated); color: var(--foreground); cursor: pointer; font: 11px/1.4 var(--font-sans); user-select: none; -webkit-user-select: none; box-shadow: var(--shadow-dropdown); }
+.selection-comment-chip { position: absolute; top: 100%; left: calc(var(--gutter-w, 42px) * 2 + 9px); z-index: 5; padding: 2px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--elevated); color: var(--foreground); cursor: pointer; font: 11px/1.4 var(--font-sans); user-select: none; -webkit-user-select: none; box-shadow: var(--shadow-dropdown); }
 .selection-comment-chip:hover { border-color: var(--primary); color: var(--primary); }
 .patch-heading-meta { display: inline-flex; align-items: center; gap: 8px; }
 .patch-open-error { margin: 8px 14px 0; padding: 6px 8px; border: 1px solid var(--danger); border-radius: 5px; background: var(--danger-soft); color: var(--foreground); font-size: 11px; }
