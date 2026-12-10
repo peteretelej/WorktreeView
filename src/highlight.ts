@@ -148,7 +148,7 @@ export function splitWhitespace(content: string, atLineEnd: boolean, column: num
   return { parts, endColumn };
 }
 
-type PendingRequest = { resolve: (result: HighlightHunk | null) => void; isCancelled?: () => boolean };
+type PendingRequest = { resolve: (result: HighlightHunk | null) => void };
 
 // Wire contract with highlight.worker.ts, shared so both sides stay checked.
 export type TokenizeRequest = { id: number; kind: "tokenize"; lines: string[]; lang: string };
@@ -160,6 +160,14 @@ let nextRequestId = 1;
 const pendingRequests = new Map<number, PendingRequest>();
 const tokenCache = new Map<string, Promise<HighlightHunk | null>>();
 
+export function resetHighlightForTest() {
+  worker = null;
+  workerFailed = false;
+  nextRequestId = 1;
+  pendingRequests.clear();
+  tokenCache.clear();
+}
+
 function getWorker(): Worker | null {
   if (workerFailed) return null;
   if (!worker) {
@@ -170,7 +178,7 @@ function getWorker(): Worker | null {
         const request = pendingRequests.get(id);
         if (!request) return;
         pendingRequests.delete(id);
-        request.resolve(request.isCancelled?.() ? null : result);
+        request.resolve(result);
       };
       worker.onerror = () => {
         for (const request of pendingRequests.values()) request.resolve(null);
@@ -188,24 +196,26 @@ function getWorker(): Worker | null {
 // Tokenizes both sides of one whole hunk in the worker so grammar state
 // stays coherent across patch pages; resolves null when the language cannot
 // tokenize (oversized hunk, engine or grammar failure) or when isCancelled
-// reports the requester went away, so callers render plain text. Cancelled
-// attempts are dropped from the cache so a later view retries. Cached per
-// content key; results are keyed back onto the original line objects by the
-// caller via hunkSideSources.
+// reports the requester went away, so callers render plain text. Caller
+// cancellation is applied outside the shared cache promise so a cancelled
+// requester never poisons co-requesters or future cache hits, while null
+// worker results are evicted so a later view retries. Cached per content
+// key; results are keyed back onto the original line objects by the caller
+// via hunkSideSources.
 export function tokenizeHunk(lines: Array<{ text: string }>, lang: string, isCancelled?: () => boolean): Promise<HighlightHunk | null> {
+  if (isCancelled?.()) return Promise.resolve(null);
   // The key is the real content, not a hash: a hash collision would render
   // one hunk's tokens (and text) over another's lines, and the bounded cache
   // makes full-content keys affordable.
   const key = `${lang}\0${lines.map((line) => line.text).join("\n")}`;
   const cached = tokenCache.get(key);
-  if (cached) return cached;
+  if (cached) return isCancelled ? cached.then((result) => (isCancelled() ? null : result)) : cached;
+  const activeWorker = getWorker();
+  if (!activeWorker) return Promise.resolve(null);
   const promise = new Promise<HighlightHunk | null>((resolve) => {
-    if (isCancelled?.()) return resolve(null);
-    const worker = getWorker();
-    if (!worker) return resolve(null);
     const id = nextRequestId++;
-    pendingRequests.set(id, { resolve, isCancelled });
-    worker.postMessage({ id, kind: "tokenize", lines: lines.map((line) => line.text), lang } satisfies TokenizeRequest);
+    pendingRequests.set(id, { resolve });
+    activeWorker.postMessage({ id, kind: "tokenize", lines: lines.map((line) => line.text), lang } satisfies TokenizeRequest);
   });
   tokenCache.set(key, promise);
   void promise.then((result) => {
@@ -217,5 +227,5 @@ export function tokenizeHunk(lines: Array<{ text: string }>, lang: string, isCan
       if (tokenCache.size <= TOKEN_CACHE_LIMIT) break;
     }
   }
-  return promise;
+  return isCancelled ? promise.then((result) => (isCancelled() ? null : result)) : promise;
 }

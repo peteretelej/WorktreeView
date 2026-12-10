@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { hunkSideSources, languageForPath, sideContent, splitWhitespace, tokenizeHunk } from "./highlight.ts";
+import {
+  hunkSideSources,
+  languageForPath,
+  resetHighlightForTest,
+  sideContent,
+  splitWhitespace,
+  tokenizeHunk,
+  type HighlightHunk,
+  type TokenizeRequest,
+  type TokenizeResponse,
+} from "./highlight.ts";
 
 function line(text: string) {
   return { text, oldLine: null, newLine: null };
@@ -104,4 +114,69 @@ test("hunks past the line cap tokenize to nothing instead of burning the engine"
   for (let i = 0; i < 10_001; i++) oversized.push(line(`+line ${i}`));
   const result = await tokenizeHunk(oversized, "typescript");
   assert.equal(result, null);
+});
+
+function withStubWorker(run: (harness: { posted: TokenizeRequest[]; reply: (response: TokenizeResponse) => void }) => Promise<void>) {
+  const originalWorker = globalThis.Worker;
+  const posted: TokenizeRequest[] = [];
+  let onmessage: ((event: MessageEvent<TokenizeResponse>) => void) | null = null;
+  class StubWorker {
+    set onmessage(handler: ((event: MessageEvent<TokenizeResponse>) => void) | null) { onmessage = handler; }
+    get onmessage() { return onmessage; }
+    onerror: ((event: Event) => void) | null = null;
+    postMessage(message: TokenizeRequest) { posted.push(message); }
+  }
+  resetHighlightForTest();
+  globalThis.Worker = StubWorker as unknown as typeof Worker;
+  return run({
+    posted,
+    reply(response) {
+      onmessage?.({ data: response } as MessageEvent<TokenizeResponse>);
+    },
+  }).finally(() => {
+    globalThis.Worker = originalWorker;
+    resetHighlightForTest();
+  });
+}
+
+test("cancelling the first requester does not poison co-requesters or future cache hits", async () => {
+  await withStubWorker(async ({ posted, reply }) => {
+    const hunk = [line("+const x = 1;")];
+    const expected: HighlightHunk = {
+      old: [],
+      new: [[{ content: "const x = 1;", italic: false, bold: false, underline: false }]],
+    };
+    let aCancelled = false;
+    const pA = tokenizeHunk(hunk, "typescript", () => aCancelled);
+    const pB = tokenizeHunk(hunk, "typescript", () => false);
+    assert.equal(posted.length, 1);
+
+    aCancelled = true;
+    reply({ id: posted[0].id, result: expected });
+
+    assert.equal(await pA, null);
+    assert.deepEqual(await pB, expected);
+
+    const pC = tokenizeHunk(hunk, "typescript");
+    assert.equal(posted.length, 1);
+    assert.deepEqual(await pC, expected);
+  });
+});
+
+test("a pre-cancelled caller never inserts a null entry that blocks a same-tick caller", async () => {
+  await withStubWorker(async ({ posted, reply }) => {
+    const hunk = [line("+const y = 2;")];
+    const expected: HighlightHunk = {
+      old: [],
+      new: [[{ content: "const y = 2;", italic: false, bold: false, underline: false }]],
+    };
+    const pA = tokenizeHunk(hunk, "typescript", () => true);
+    const pB = tokenizeHunk(hunk, "typescript", () => false);
+    assert.equal(posted.length, 1);
+
+    reply({ id: posted[0].id, result: expected });
+
+    assert.equal(await pA, null);
+    assert.deepEqual(await pB, expected);
+  });
 });
