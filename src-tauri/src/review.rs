@@ -185,6 +185,20 @@ fn open_untracked_file(root: &Path, file: &str) -> Result<Vec<u8>, CommandError>
     }
 }
 
+fn remote_name_of<'a>(reference: &'a str, remote_names: &[String]) -> Option<&'a str> {
+    let rest = reference.strip_prefix("refs/remotes/")?;
+    if !remote_names.is_empty() {
+        if let Some(matched) = remote_names
+            .iter()
+            .filter(|name| rest.starts_with(name.as_str()) && rest[name.len()..].starts_with('/'))
+            .max_by_key(|name| name.len())
+        {
+            return Some(&rest[..matched.len()]);
+        }
+    }
+    rest.split_once('/').map(|(remote, _)| remote)
+}
+
 // The remote-tracking ref a remote branch's review defaults against: the
 // project base when it is a branch of the same remote, or the remote-tracking
 // twin of a stored local base, else the remote's own HEAD when the clone
@@ -194,15 +208,14 @@ fn open_untracked_file(root: &Path, file: &str) -> Result<Vec<u8>, CommandError>
 // the fork point that shows only the branch's changes.
 fn remote_default_ref<'a>(
     remotes: &'a [String],
+    remote_names: &[String],
     target_ref: &str,
     project_base: Option<&'a str>,
     stored: Option<&'a str>,
 ) -> Option<&'a str> {
-    let (remote, _) = target_ref.strip_prefix("refs/remotes/")?.split_once('/')?;
+    let remote = remote_name_of(target_ref, remote_names)?;
     let same_remote = project_base.filter(|base| {
-        base.strip_prefix("refs/remotes/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(base_remote, _)| base_remote == remote)
+        remote_name_of(base, remote_names).is_some_and(|base_remote| base_remote == remote)
     });
     if same_remote.is_some() {
         return same_remote;
@@ -347,9 +360,9 @@ async fn refs_inventory_local(
     };
     let preferred = preferred_base(&path, &heads, &remotes, stored.as_deref()).await;
     let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
-    let remote_base = target_ref
-        .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference, primary, stored.as_deref()));
+    let remote_base = target_ref.as_deref().and_then(|reference| {
+        remote_default_ref(&remotes, &remote_names, reference, primary, stored.as_deref())
+    });
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let Some(worktree_branch) = worktree_branch {
@@ -449,9 +462,9 @@ async fn refs_inventory_remote_with(
         .map(|fragment| parse_remote_names(&fragment.stdout))
         .unwrap_or_default();
     let primary = primary_branch_preferring(&heads, &remotes, stored.as_deref());
-    let remote_base = target_ref
-        .as_deref()
-        .and_then(|reference| remote_default_ref(&remotes, reference, primary, stored.as_deref()));
+    let remote_base = target_ref.as_deref().and_then(|reference| {
+        remote_default_ref(&remotes, &remote_names, reference, primary, stored.as_deref())
+    });
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let (Some(worktree_branch), Some(primary)) = (&worktree_branch, primary) {
@@ -3879,36 +3892,37 @@ repo.to_str().unwrap().into(),
             "refs/remotes/origin/develop".to_string(),
             "refs/remotes/azure/develop".to_string(),
         ];
+        let names: Vec<String> = Vec::new();
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/origin/feature", None, None),
+            remote_default_ref(&remotes, &names, "refs/remotes/origin/feature", None, None),
             Some("refs/remotes/origin/HEAD")
         );
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/azure/feature", None, None),
+            remote_default_ref(&remotes, &names, "refs/remotes/azure/feature", None, None),
             Some("refs/remotes/azure/develop")
         );
         // No candidate on the target's remote and no cross-remote pickup.
-        assert_eq!(remote_default_ref(&remotes, "refs/remotes/upstream/main", None, None), None);
-        assert_eq!(remote_default_ref(&remotes, "refs/heads/main", None, None), None);
-        assert_eq!(remote_default_ref(&remotes, "HEAD", None, None), None);
+        assert_eq!(remote_default_ref(&remotes, &names, "refs/remotes/upstream/main", None, None), None);
+        assert_eq!(remote_default_ref(&remotes, &names, "refs/heads/main", None, None), None);
+        assert_eq!(remote_default_ref(&remotes, &names, "HEAD", None, None), None);
         // A project base on the target's remote wins; one elsewhere does not.
         let base = Some("refs/remotes/origin/develop");
-        assert_eq!(remote_default_ref(&remotes, "refs/remotes/origin/feature", base, base), base);
+        assert_eq!(remote_default_ref(&remotes, &names, "refs/remotes/origin/feature", base, base), base);
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/azure/feature", base, base),
+            remote_default_ref(&remotes, &names, "refs/remotes/azure/feature", base, base),
             Some("refs/remotes/azure/develop")
         );
         // A stored local base reaches a remote branch through its
         // remote-tracking twin, ahead of the remote's own default.
         let local = Some("refs/heads/develop");
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/origin/feature", local, local),
+            remote_default_ref(&remotes, &names, "refs/remotes/origin/feature", local, local),
             Some("refs/remotes/origin/develop")
         );
         // No twin on that remote: the remote's own default stands.
         let untwinned = Some("refs/heads/release");
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/origin/feature", untwinned, untwinned),
+            remote_default_ref(&remotes, &names, "refs/remotes/origin/feature", untwinned, untwinned),
             Some("refs/remotes/origin/HEAD")
         );
         // A deleted pick is no longer the project base, so it does not reach
@@ -3916,6 +3930,7 @@ repo.to_str().unwrap().into(),
         assert_eq!(
             remote_default_ref(
                 &remotes,
+                &names,
                 "refs/remotes/origin/feature",
                 Some("refs/heads/main"),
                 local
@@ -3924,8 +3939,52 @@ repo.to_str().unwrap().into(),
         );
         // The built-in local primary is not a stored pick.
         assert_eq!(
-            remote_default_ref(&remotes, "refs/remotes/origin/feature", Some("refs/heads/main"), None),
+            remote_default_ref(&remotes, &names, "refs/remotes/origin/feature", Some("refs/heads/main"), None),
             Some("refs/remotes/origin/HEAD")
+        );
+    }
+
+    #[test]
+    fn remote_default_ref_resolves_slashed_remote_names() {
+        let remotes = vec![
+            "refs/remotes/team/main".to_string(),
+            "refs/remotes/team/origin/main".to_string(),
+            "refs/remotes/team/origin/develop".to_string(),
+            "refs/remotes/team/origin/feature".to_string(),
+        ];
+        let remote_names = vec!["team".to_string(), "team/origin".to_string()];
+        // Longest configured remote name wins, so team/origin/feature uses
+        // team/origin/main rather than team/main.
+        assert_eq!(
+            remote_default_ref(
+                &remotes,
+                &remote_names,
+                "refs/remotes/team/origin/feature",
+                None,
+                None,
+            ),
+            Some("refs/remotes/team/origin/main")
+        );
+        // Same-remote project base matching uses the full slashed remote name.
+        assert_eq!(
+            remote_default_ref(
+                &remotes,
+                &remote_names,
+                "refs/remotes/team/origin/feature",
+                Some("refs/remotes/team/origin/develop"),
+                Some("refs/remotes/team/origin/develop"),
+            ),
+            Some("refs/remotes/team/origin/develop")
+        );
+        assert_eq!(
+            remote_default_ref(
+                &remotes,
+                &remote_names,
+                "refs/remotes/team/origin/feature",
+                Some("refs/remotes/team/main"),
+                Some("refs/remotes/team/main"),
+            ),
+            Some("refs/remotes/team/origin/main")
         );
     }
 
