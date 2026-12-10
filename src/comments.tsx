@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { call, type RemoteSource, type SourceResolver } from "./remote.ts";
-import { Check, Copy, PanelRightClose, Trash2 } from "lucide-react";
+import { AArrowDown, AArrowUp, Check, Copy, PanelRightClose, Trash2 } from "lucide-react";
+import { TEXT_SCALE_LEVELS } from "./textScale.ts";
 import type { DiffLine } from "./diff.ts";
 import type { ReviewIdentity } from "./navigation.ts";
 import { copyText } from "./clipboard.ts";
@@ -358,19 +359,24 @@ function CanvasPane({ canvas, reversed }: { canvas: CanvasPaneContext; reversed:
   </div>;
 }
 
-export function CommentStream({ comments, reversed = false, strip, onCollapse, onReset, onOpenAnchor, paneTab, onPaneTab, canvas }: { comments: CommentsApi; reversed?: boolean; strip?: ReactNode; onCollapse?: () => void; onReset?: () => void; onOpenAnchor?: (comment: ReviewComment) => void; paneTab?: PaneTab; onPaneTab?: (tab: PaneTab) => void; canvas?: CanvasPaneContext }) {
+export function CommentStream({ comments, reversed = false, strip, onCollapse, onReset, onOpenAnchor, paneTab, onPaneTab, readingPaneScale, onReadingPaneScale, canvas }: { comments: CommentsApi; reversed?: boolean; strip?: ReactNode; onCollapse?: () => void; onReset?: () => void; onOpenAnchor?: (comment: ReviewComment) => void; paneTab?: PaneTab; onPaneTab?: (tab: PaneTab) => void; readingPaneScale?: number; onReadingPaneScale?: (direction: 1 | -1) => void; canvas?: CanvasPaneContext }) {
   const { copied, copy } = useCopied();
   if (!comments.key) return null;
   const docs = canvas?.docs ?? [];
   const showTabs = Boolean(docs.length > 0 && onPaneTab);
   const activeTab: PaneTab = showTabs ? paneTab ?? "comments" : "comments";
-  return <aside className="comment-stream" aria-label="Review panel">
+  const readingScale = readingPaneScale ?? 1;
+  return <aside className="comment-stream" aria-label="Review panel" style={{ "--pane-text-scale": String(readingScale) } as React.CSSProperties}>
     <div className="pane-tabs" role="tablist" aria-label="Panel tabs">
       {showTabs ? <>
         <button className={`pane-tab ${activeTab === "comments" ? "active" : ""}`} role="tab" aria-selected={activeTab === "comments"} type="button" onClick={() => onPaneTab?.("comments")}>Comments <span className="tab-count">{comments.threads.length}</span></button>
         <button className={`pane-tab ${activeTab === "canvas" ? "active" : ""}`} role="tab" aria-selected={activeTab === "canvas"} type="button" onClick={() => onPaneTab?.("canvas")}>Canvas <span className="tab-count">{docs.length}</span></button>
       </> : <span className="pane-tab pane-tab-static">Comments <span className="tab-count">{comments.threads.length}</span></span>}
       <span className="pane-tools">
+        {onReadingPaneScale && <>
+          <button className="icon-btn" type="button" aria-label="Smaller panel text" title={`Smaller panel text (${Math.round(readingScale * 100)}%)`} disabled={readingScale <= TEXT_SCALE_LEVELS[0]} onClick={() => onReadingPaneScale(-1)}><AArrowDown size={12} /></button>
+          <button className="icon-btn" type="button" aria-label="Larger panel text" title={`Larger panel text (${Math.round(readingScale * 100)}%)`} disabled={readingScale >= TEXT_SCALE_LEVELS[TEXT_SCALE_LEVELS.length - 1]} onClick={() => onReadingPaneScale(1)}><AArrowUp size={12} /></button>
+        </>}
         {(activeTab === "comments" || !showTabs) && <button className="comment-copy" type="button" aria-label="Copy all comments as markdown" title="Copy all comments as markdown" disabled={comments.visibleThreads.length === 0} onClick={() => copy(exportThreadsMarkdown(comments.visibleThreads, reversed))}>{<CopyMark copied={copied} />}</button>}
         {onCollapse && <button className="icon-btn" type="button" aria-label="Hide Comments" title="Hide Comments" onClick={onCollapse}><PanelRightClose size={12} /></button>}
         {onReset && <button className="icon-btn" type="button" aria-label="Reset pane width" title="Reset pane width" onClick={onReset}>⟲</button>}

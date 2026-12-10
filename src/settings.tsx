@@ -4,6 +4,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft } from "lucide-react";
 import { ZOOM_LEVELS, snapZoom } from "./zoom.ts";
+import { TEXT_SCALE_LEVELS, snapTextScale } from "./textScale.ts";
 import { connectionLabel, call, probeConnection, type RemoteSource, type ServerConnectionRow } from "./remote.ts";
 import { type SkillTarget } from "./skillTargets.ts";
 import { diagramThemeChanged } from "./markdown.tsx";
@@ -15,14 +16,14 @@ export type ChangedFilesView = "tree" | "list" | "details";
 // clamps stored values to the same range, and src/panes.ts caps the
 // display widths against the window.
 export { MAX_PANE_WIDTH, MIN_PANE_WIDTH } from "./panes.ts";
-export type Settings = { theme: Theme; diff_layout: DiffLayout; whitespace_visible: boolean; line_wrap: boolean; syntax_visible: boolean; inline_comments_visible: boolean; files_pane_visible: boolean; comments_pane_visible: boolean; comments_pane_width: number; canvas_pane_width: number; files_pane_width: number; changed_files_view: ChangedFilesView; zoom: number; mcp_enabled: boolean; notifications_enabled: boolean; mcp_listen_address: string; mcp_port: number; activity_seen_id: number; skill_prompt_key: string };
+export type Settings = { theme: Theme; diff_layout: DiffLayout; whitespace_visible: boolean; line_wrap: boolean; syntax_visible: boolean; inline_comments_visible: boolean; files_pane_visible: boolean; comments_pane_visible: boolean; comments_pane_width: number; canvas_pane_width: number; files_pane_width: number; changed_files_view: ChangedFilesView; zoom: number; text_scale: number; reading_pane_scale: number; mcp_enabled: boolean; notifications_enabled: boolean; mcp_listen_address: string; mcp_port: number; activity_seen_id: number; skill_prompt_key: string };
 
 // Mirrors the server's identity rows; the secret exists only in the
 // create response and is shown once.
 export type ServerUser = { id: number; name: string; is_admin: boolean; created_at: number };
 export type CreatedServerUser = { user: ServerUser; secret: string };
 
-export const defaultSettings: Settings = { theme: "system", diff_layout: "unified", whitespace_visible: false, line_wrap: false, syntax_visible: true, inline_comments_visible: true, files_pane_visible: true, comments_pane_visible: true, comments_pane_width: 300, canvas_pane_width: 560, files_pane_width: 300, changed_files_view: "tree", zoom: 1, mcp_enabled: true, notifications_enabled: true, mcp_listen_address: "127.0.0.1", mcp_port: 9888, activity_seen_id: 0, skill_prompt_key: "" };
+export const defaultSettings: Settings = { theme: "system", diff_layout: "unified", whitespace_visible: false, line_wrap: false, syntax_visible: true, inline_comments_visible: true, files_pane_visible: true, comments_pane_visible: true, comments_pane_width: 300, canvas_pane_width: 560, files_pane_width: 300, changed_files_view: "tree", zoom: 1, text_scale: 1, reading_pane_scale: 1, mcp_enabled: true, notifications_enabled: true, mcp_listen_address: "127.0.0.1", mcp_port: 9888, activity_seen_id: 0, skill_prompt_key: "" };
 
 export function getSettings() { return invoke<Settings>("get_settings"); }
 export function persistSettings(settings: Settings) { return invoke<Settings>("set_settings", { settings }); }
@@ -87,6 +88,13 @@ export function resolveTheme(theme: Theme): "light" | "dark" {
 export function applyTheme(theme: Theme) {
   document.documentElement.dataset.theme = resolveTheme(theme);
   diagramThemeChanged();
+}
+
+// Applies the global reading-text scale to the document root; the
+// stylesheet multiplies reading text sizes by it (--text-scale in
+// App.css), while the reading pane's A buttons add the per-pane bumper.
+export function applyTextScale(scale: number) {
+  document.documentElement.style.setProperty("--text-scale", String(snapTextScale(scale)));
 }
 
 const THEME_OPTIONS: { value: Theme; label: string }[] = [
@@ -663,6 +671,12 @@ export function SettingsPage({ settings, saveError, skillTargets, onInstallSkill
             <div className="settings-row-copy"><strong>Zoom</strong><span>Interface scale; Ctrl +, Ctrl -, and Ctrl 0 also work.</span></div>
             <select className="settings-select" aria-label="Interface zoom" value={String(snapZoom(settings.zoom))} onChange={(event) => onChange({ ...settings, zoom: Number(event.currentTarget.value) })}>
               {ZOOM_LEVELS.map((level) => <option key={level} value={String(level)}>{zoomLabel(level)}</option>)}
+            </select>
+          </div>
+          <div className="settings-row">
+            <div className="settings-row-copy"><strong>Text size</strong><span>Reading text in comments, canvas documents, and diffs, independent of zoom. The A buttons in a review panel's header resize that panel alone.</span></div>
+            <select className="settings-select" aria-label="Reading text size" value={String(snapTextScale(settings.text_scale))} onChange={(event) => onChange({ ...settings, text_scale: Number(event.currentTarget.value) })}>
+              {TEXT_SCALE_LEVELS.map((level) => <option key={level} value={String(level)}>{zoomLabel(level)}</option>)}
             </select>
           </div>
         </section>
