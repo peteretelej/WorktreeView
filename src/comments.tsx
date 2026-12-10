@@ -18,6 +18,7 @@ import {
   inlinePlacement,
   quoteExcerpt,
   reviewKeyOf,
+  runCommentAction,
   toPatchLines,
   type AnchorStatus,
   type AuthorFilter,
@@ -213,7 +214,7 @@ function CommentCard({ comment, status, reversed = false, actions, onCodeRef }: 
 function MiniComposer({ placeholder, submitLabel, busy, initialBody = "", footerExtra, onSubmit, onCancel }: { placeholder: string; submitLabel: string; busy: boolean; initialBody?: string; footerExtra?: ReactNode; onSubmit: (body: string) => void; onCancel: () => void }) {
   const [body, setBody] = useState(initialBody);
   return <div className="comment-composer">
-    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus onSubmit={() => { if (body.trim() !== "") onSubmit(body); }} onCancel={onCancel} />
+    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus onSubmit={() => { if (!busy && body.trim() !== "") onSubmit(body); }} onCancel={onCancel} />
     <div className="comment-composer-actions">
       {footerExtra}
       <button className="secondary-button" type="button" onClick={onCancel}>Cancel</button>
@@ -226,17 +227,27 @@ function severityOptions(): Array<CommentSeverity | ""> {
   return ["", "P0", "P1", "P2", "P3"] as Array<CommentSeverity | "">;
 }
 
-export function DraftComposer({ placeholder, submitLabel, initialBody = "", onSubmit, onCancel }: { placeholder: string; submitLabel: string; initialBody?: string; onSubmit: (draft: { body: string; severity: CommentSeverity | null }) => void; onCancel: () => void }) {
+export function DraftComposer({ placeholder, submitLabel, initialBody = "", onSubmit, onCancel }: { placeholder: string; submitLabel: string; initialBody?: string; onSubmit: (draft: { body: string; severity: CommentSeverity | null }) => Promise<void> | void; onCancel: () => void }) {
   const [body, setBody] = useState(initialBody);
   const [severity, setSeverity] = useState<CommentSeverity | "">("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  function submit() {
+    if (busy || body.trim() === "") return;
+    void runCommentAction(
+      async () => { await onSubmit({ body, severity: severity === "" ? null : severity }); },
+      { setBusy, setError },
+    );
+  }
   return <div className="comment-composer">
-    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus onSubmit={() => { if (body.trim() !== "") onSubmit({ body, severity: severity === "" ? null : severity }); }} onCancel={onCancel} />
+    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus onSubmit={submit} onCancel={onCancel} />
+    {error && <p className="comment-error" role="status">{error}</p>}
     <div className="comment-composer-actions">
-      <select className={`severity-select ${severity === "" ? "" : "set"}`} aria-label="Comment priority" title="Priority" value={severity} onChange={(event) => setSeverity(event.currentTarget.value as CommentSeverity | "")}>
+      <select className={`severity-select ${severity === "" ? "" : "set"}`} aria-label="Comment priority" title="Priority" disabled={busy} value={severity} onChange={(event) => setSeverity(event.currentTarget.value as CommentSeverity | "")}>
         {severityOptions().map((option) => <option key={option || "none"} value={option}>{option === "" ? "Priority" : option}</option>)}
       </select>
       <button className="secondary-button" type="button" onClick={onCancel}>Cancel</button>
-      <button className="primary-button" type="button" title={`${submitLabel} (Ctrl+Enter)`} aria-label={submitLabel} aria-keyshortcuts="Control+Enter Meta+Enter" disabled={body.trim() === ""} onClick={() => onSubmit({ body, severity: severity === "" ? null : severity })}><kbd>Ctrl</kbd><kbd>↵</kbd></button>
+      <button className="primary-button" type="button" title={`${submitLabel} (Ctrl+Enter)`} aria-label={submitLabel} aria-keyshortcuts="Control+Enter Meta+Enter" disabled={busy || body.trim() === ""} onClick={submit}><kbd>Ctrl</kbd><kbd>↵</kbd></button>
     </div>
   </div>;
 }
@@ -249,20 +260,26 @@ export function DraftComposer({ placeholder, submitLabel, initialBody = "", onSu
 export function CommentThreadView({ thread, status, comments, reversed = false, onOpenAnchor, onCodeRef }: { thread: CommentThread; status: AnchorStatus | null; comments: CommentsApi; reversed?: boolean; onOpenAnchor?: (comment: ReviewComment) => void; onCodeRef?: (ref: CodeRef, raw: string) => void }) {
   const [replying, setReplying] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const root = thread.comment;
   const resolved = root.resolved_at !== null;
+  function run(action: () => Promise<void>, onSuccess?: () => void) {
+    if (busy) return;
+    void runCommentAction(action, { setBusy, setError, onSuccess });
+  }
   const editControls = (comment: ReviewComment) => editing === comment.id
     ? <MiniComposer
       placeholder="Edit comment"
       submitLabel="Save"
-      busy={false}
+      busy={busy}
       initialBody={comment.body}
-      footerExtra={<button className="danger-button" type="button" onClick={() => { setEditing(null); void comments.remove(comment.id); }}><Trash2 size={12} /> Delete</button>}
-      onSubmit={(body) => { setEditing(null); void comments.edit(comment.id, body); }}
-      onCancel={() => setEditing(null)}
+      footerExtra={<button className="danger-button" type="button" disabled={busy} onClick={() => run(() => comments.remove(comment.id), () => setEditing(null))}><Trash2 size={12} /> Delete</button>}
+      onSubmit={(body) => run(() => comments.edit(comment.id, body), () => setEditing(null))}
+      onCancel={() => { setError(""); setEditing(null); }}
     />
     : <div className="comment-actions">
-      <button type="button" onClick={() => setEditing(comment.id)}>Edit</button>
+      <button type="button" onClick={() => { setError(""); setEditing(comment.id); }}>Edit</button>
     </div>;
   const anchor = <code>{anchorLabel(root, reversed)}</code>;
   return <div className="comment-thread" data-comment-id={root.id}>
@@ -271,15 +288,16 @@ export function CommentThreadView({ thread, status, comments, reversed = false, 
         {root.file_path !== null && (onOpenAnchor
           ? <button className="comment-anchor" type="button" title={`Open ${anchorLabel(root, reversed)} in the diff`} onClick={() => onOpenAnchor(root)}>{anchor}</button>
           : <span className="comment-anchor" title={`${root.side === "LEFT" ? "Old" : "New"} side of ${root.file_path}`}>{anchor}</span>)}
-        <button type="button" onClick={() => void comments.setResolved(root.id, !resolved)}>{resolved ? "Reopen" : "Resolve"}</button>
-        <button type="button" onClick={() => setReplying(!replying)}>{replying ? "Cancel" : "Reply"}</button>
+        <button type="button" disabled={busy} onClick={() => run(() => comments.setResolved(root.id, !resolved))}>{resolved ? "Reopen" : "Resolve"}</button>
+        <button type="button" onClick={() => { setError(""); setReplying(!replying); }}>{replying ? "Cancel" : "Reply"}</button>
       </div>
       {editControls(root)}
     </>} onCodeRef={onCodeRef} />
     {thread.replies.length > 0 && <div className="reply-block">
       {thread.replies.map((reply) => <CommentCard key={reply.id} comment={reply} status={null} reversed={reversed} actions={editControls(reply)} onCodeRef={onCodeRef} />)}
     </div>}
-    {replying && <MiniComposer placeholder="Reply" submitLabel="Reply" busy={false} onSubmit={(body) => { setReplying(false); void comments.reply(root.id, body); }} onCancel={() => setReplying(false)} />}
+    {replying && <MiniComposer placeholder="Reply" submitLabel="Reply" busy={busy} onSubmit={(body) => run(() => comments.reply(root.id, body), () => setReplying(false))} onCancel={() => { setError(""); setReplying(false); }} />}
+    {error && <p className="comment-error" role="status">{error}</p>}
   </div>;
 }
 
@@ -391,7 +409,7 @@ export function CommentStream({ comments, reversed = false, strip, onCollapse, o
           </div>
           {comments.composer?.kind === "review" && <div className="comment-composer-panel">
             <p className="eyebrow">New review comment</p>
-            <DraftComposer placeholder="Summary, question, or finding…" submitLabel="Comment" onSubmit={({ body, severity }) => { void comments.create({ body, severity, file_path: null, side: null, start_line: null, end_line: null, lines: [] }).then(comments.closeComposer); }} onCancel={comments.closeComposer} />
+            <DraftComposer placeholder="Summary, question, or finding…" submitLabel="Comment" onSubmit={async ({ body, severity }) => { await comments.create({ body, severity, file_path: null, side: null, start_line: null, end_line: null, lines: [] }); comments.closeComposer(); }} onCancel={comments.closeComposer} />
           </div>}
           {comments.visibleThreads.length === 0
             ? <div className="comment-empty">No comments{comments.author === "all" ? " yet" : ` from ${comments.author} authors`}. Click a diff line to comment; shift-click or drag the line numbers for a range.</div>
@@ -412,10 +430,12 @@ export function InlineCommentComposer({ selection, filePath, lines, reversed, co
       placeholder="Add comment"
       submitLabel="Comment"
       initialBody={quoteExcerpt(selection.excerpt ?? "")}
-      onSubmit={({ body, severity }) => {
+      onSubmit={async ({ body, severity }) => {
         const draft = draftFromSelection(selection, lines, reversed, filePath);
         if (!draft) return;
-        void comments.create({ ...draft, body, severity }).then(() => { comments.closeComposer(); onDone(); });
+        await comments.create({ ...draft, body, severity });
+        comments.closeComposer();
+        onDone();
       }}
       onCancel={() => { comments.closeComposer(); onDone(); }}
     />

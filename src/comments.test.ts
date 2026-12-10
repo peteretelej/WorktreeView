@@ -18,6 +18,7 @@ import {
   logicalSide,
   quoteExcerpt,
   reviewKeyOf,
+  runCommentAction,
   toPatchLines,
   type ReviewComment,
 } from "./comments.ts";
@@ -272,4 +273,37 @@ test("export numbers threads and counts open ones", () => {
   assert.ok(text.includes("### 1. a.ts R2, open, P0"));
   assert.ok(text.includes("### 2. review, resolved"));
   assert.equal(exportThreadsMarkdown([]), "No comments.\n");
+});
+
+test("runCommentAction toggles busy, clears errors, and runs onSuccess on resolve", async () => {
+  const busyStates: boolean[] = [];
+  const errors: string[] = [];
+  let succeeded = 0;
+  const ok = await runCommentAction(async () => {}, {
+    setBusy: (busy) => busyStates.push(busy),
+    setError: (message) => errors.push(message),
+    onSuccess: () => { succeeded += 1; },
+  });
+  assert.equal(ok, true);
+  assert.equal(succeeded, 1);
+  assert.deepEqual(busyStates, [true, false]);
+  assert.deepEqual(errors, [""]);
+});
+
+test("runCommentAction surfaces formatted errors and skips onSuccess on rejection", async () => {
+  const busyStates: boolean[] = [];
+  const errors: string[] = [];
+  let succeeded = 0;
+  const ok = await runCommentAction(
+    async () => { throw { code: "persistence", message: "db locked" }; },
+    {
+      setBusy: (busy) => busyStates.push(busy),
+      setError: (message) => errors.push(message),
+      onSuccess: () => { succeeded += 1; },
+    },
+  );
+  assert.equal(ok, false);
+  assert.equal(succeeded, 0);
+  assert.deepEqual(busyStates, [true, false]);
+  assert.deepEqual(errors, ["", "Repository storage is unavailable."]);
 });

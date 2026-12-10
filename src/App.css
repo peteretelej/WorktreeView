@@ -2699,6 +2699,7 @@ button.comment-anchor:hover code { text-decoration: underline; text-underline-of
 
 /* Composer: toolbar, autosizing editor, preview, and actions. */
 .comment-composer { display: flex; flex-direction: column; gap: 7px; margin-top: 6px; }
+.comment-error { margin: 0; color: var(--danger); font-size: 11px; }
 .composer { display: flex; flex-direction: column; gap: 6px; }
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .composer-tools { display: flex; align-items: center; gap: 1px; }

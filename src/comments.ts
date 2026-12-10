@@ -1,4 +1,5 @@
 import type { DiffLine } from "./diff.ts";
+import { errorMessage } from "./format.ts";
 import type { ReviewIdentity } from "./navigation.ts";
 
 // Mirrors of the serde types behind the comment IPC commands. Anchors are
@@ -238,4 +239,29 @@ export function commentJumpTarget(comment: ReviewComment, status: AnchorStatus |
   const placed = inlinePlacement(comment, status, reversed);
   if (placed) return { side: placed.side, line: placed.line };
   return { side: logicalSide(comment.side, reversed), line: comment.end_line ?? comment.start_line };
+}
+
+// Runs an async comment mutation with inline feedback: clears any prior
+// error before starting, runs onSuccess only when the promise resolves, and
+// surfaces the formatted error on rejection so open drafts stay intact.
+export async function runCommentAction(
+  action: () => Promise<void>,
+  hooks: {
+    setBusy: (busy: boolean) => void;
+    setError: (message: string) => void;
+    onSuccess?: () => void;
+  },
+): Promise<boolean> {
+  hooks.setBusy(true);
+  hooks.setError("");
+  try {
+    await action();
+    hooks.onSuccess?.();
+    return true;
+  } catch (caught) {
+    hooks.setError(errorMessage(caught));
+    return false;
+  } finally {
+    hooks.setBusy(false);
+  }
 }
