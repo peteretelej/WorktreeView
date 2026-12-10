@@ -1,3 +1,4 @@
+import { bareBranchName } from "./format.ts";
 import type { RefInventory, ReviewTarget, Worktree } from "./navigation";
 
 // The base a new review starts from before the user picks one: a worktree
@@ -8,8 +9,13 @@ import type { RefInventory, ReviewTarget, Worktree } from "./navigation";
 export function autoReviewBase(target: ReviewTarget, refs: RefInventory): string {
   if (target.kind === "worktree") {
     const checkedOut = target.worktree.branch;
-    const remoteBases = refs.remotes.filter((ref) => ref.endsWith(`/${checkedOut.replace(/^refs\/heads\//, "")}`));
-    return checkedOut.startsWith("refs/heads/") && remoteBases.length === 1 ? remoteBases[0] : refs.default_base ?? "";
+    if (!checkedOut.startsWith("refs/heads/")) return refs.default_base ?? "";
+    const branch = checkedOut.slice("refs/heads/".length);
+    const remoteNames = refs.remote_names;
+    const remoteBases = remoteNames && remoteNames.length > 0
+      ? refs.remotes.filter((ref) => remoteNames.some((remote) => ref === `refs/remotes/${remote}/${branch}`))
+      : refs.remotes.filter((ref) => ref.startsWith("refs/remotes/") && !ref.endsWith("/HEAD") && bareBranchName(ref) === branch);
+    return remoteBases.length === 1 ? remoteBases[0] : refs.default_base ?? "";
   }
   if (target.kind === "ref") return refs.default_base === target.name ? "" : refs.default_base ?? "";
   return refs.default_base && !target.defaultBaseAncestor ? refs.default_base : target.parents[0] ?? "empty-tree";

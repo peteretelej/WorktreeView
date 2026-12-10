@@ -5,7 +5,7 @@ export type GoneSurface = { kind: "worktree" | "branch"; identity_key: string; l
 export type SurfacePinRef = { kind: "worktree" | "branch"; identity_key: string; pinned_at: number };
 export type SurfaceListing = { gone: GoneSurface[]; pinned: SurfacePinRef[] };
 export type ChangedFile = { path: string; status: string; untracked: boolean };
-export type RefInventory = { heads: string[]; remotes: string[]; tags: string[]; default_base: string | null };
+export type RefInventory = { heads: string[]; remotes: string[]; tags: string[]; remote_names?: string[]; default_base: string | null };
 // One for-each-ref record for the project page: ahead/behind are null when
 // unknown (no upstream, no fallback base, or a gone upstream); merged is
 // whether the default branch already contains the branch tip.

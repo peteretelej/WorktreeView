@@ -28,6 +28,7 @@ pub struct RefInventory {
     heads: Vec<String>,
     remotes: Vec<String>,
     tags: Vec<String>,
+    pub remote_names: Vec<String>,
     default_base: Option<String>,
 }
 
@@ -302,6 +303,19 @@ fn split_ref_classes(stdout: &[u8]) -> Result<(Vec<String>, Vec<String>, Vec<Str
     Ok((heads, remotes, tags))
 }
 
+fn parse_remote_names(stdout: &[u8]) -> Vec<String> {
+    std::str::from_utf8(stdout)
+        .ok()
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn refs_inventory_local(
     path: std::path::PathBuf,
     worktree_branch: Option<String>,
@@ -323,6 +337,14 @@ async fn refs_inventory_local(
         return Err(git_execution_error(&stderr));
     }
     let (heads, remotes, tags) = split_ref_classes(&stdout)?;
+    let remote_names = if remotes.is_empty() {
+        Vec::new()
+    } else {
+        match run_git(&path, &["remote"]).await {
+            Ok((0, stdout, _)) => parse_remote_names(&stdout),
+            _ => Vec::new(),
+        }
+    };
     let preferred = preferred_base(&path, &heads, &remotes, stored.as_deref()).await;
     let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref
@@ -375,6 +397,7 @@ async fn refs_inventory_local(
         heads,
         remotes,
         tags,
+        remote_names,
         default_base,
     })
 }
@@ -388,18 +411,43 @@ async fn refs_inventory_remote(
     target_ref: Option<String>,
     stored: Option<String>,
 ) -> Result<RefInventory, CommandError> {
-    let first = run_remote_batch(
+    refs_inventory_remote_with(
+        &crate::git::process_spawner(),
         target,
-        &[batch_fragment(vec![
-            "for-each-ref".into(),
-            "refs/heads".into(),
-            "refs/remotes".into(),
-            "refs/tags".into(),
-            "--format=%(refname)".into(),
-        ])],
+        worktree_branch,
+        target_ref,
+        stored,
+    )
+    .await
+}
+
+async fn refs_inventory_remote_with(
+    spawner: &crate::git::Spawner,
+    target: &RemoteTarget,
+    worktree_branch: Option<String>,
+    target_ref: Option<String>,
+    stored: Option<String>,
+) -> Result<RefInventory, CommandError> {
+    let first = run_remote_batch_with(
+        spawner,
+        target,
+        &[
+            batch_fragment(vec![
+                "for-each-ref".into(),
+                "refs/heads".into(),
+                "refs/remotes".into(),
+                "refs/tags".into(),
+                "--format=%(refname)".into(),
+            ]),
+            batch_fragment(vec!["remote".into()]),
+        ],
     )
     .await?;
     let (heads, remotes, tags) = split_ref_classes(&first.ok(0)?.stdout)?;
+    let remote_names = first
+        .ok(1)
+        .map(|fragment| parse_remote_names(&fragment.stdout))
+        .unwrap_or_default();
     let primary = primary_branch_preferring(&heads, &remotes, stored.as_deref());
     let remote_base = target_ref
         .as_deref()
@@ -407,7 +455,8 @@ async fn refs_inventory_remote(
     let default_base = if worktree_branch.as_deref() == Some("detached") {
         None
     } else if let (Some(worktree_branch), Some(primary)) = (&worktree_branch, primary) {
-        let second = run_remote_batch(
+        let second = run_remote_batch_with(
+            spawner,
             target,
             &[
                 batch_fragment(vec![
@@ -440,7 +489,8 @@ async fn refs_inventory_remote(
         // against its base ref on the remote's own state, so the primary's
         // staleness cannot inflate the change list. Unrelated histories fall back to
         // the plain primary-branch base.
-        let second = run_remote_batch(
+        let second = run_remote_batch_with(
+            spawner,
             target,
             &[batch_fragment(vec![
                 "merge-base".into(),
@@ -463,6 +513,7 @@ async fn refs_inventory_remote(
         heads,
         remotes,
         tags,
+        remote_names,
         default_base,
     })
 }
@@ -4342,5 +4393,53 @@ repo.to_str().unwrap().into(),
         .await
         .unwrap_err();
         assert_eq!(error.code, "invalid_path");
+    }
+
+    #[tokio::test]
+    async fn refs_inventory_lists_remote_names_including_slashed_and_clears_base_when_detached() {
+        let pool = test_pool().await;
+        let repo = test_repo("refs-inventory-remote-names");
+        test_git(&repo, &["remote", "add", "origin", "https://example.invalid/origin.git"]);
+        test_git(&repo, &["remote", "add", "team/origin", "https://example.invalid/team.git"]);
+        test_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        test_git(&repo, &["update-ref", "refs/remotes/team/origin/feature", "HEAD"]);
+
+        let inventory = refs_inventory(
+            &pool,
+            repo.to_str().unwrap().into(),
+            Some("detached".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inventory.default_base, None);
+        assert!(inventory.remote_names.iter().any(|name| name == "origin"));
+        assert!(inventory.remote_names.iter().any(|name| name == "team/origin"));
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refs_inventory_remote_batches_remote_names_in_first_invocation() {
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (
+                0,
+                b"refs/heads/main\nrefs/remotes/team/origin/feature\n".to_vec(),
+            ),
+            (0, b"origin\nteam/origin\n".to_vec()),
+        ]]);
+        let target = remote_target("/srv/repo");
+        let inventory = refs_inventory_remote_with(
+            &spawner,
+            &target,
+            Some("detached".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inventory.remote_names, vec!["origin", "team/origin"]);
+        assert_eq!(inventory.default_base, None);
+        assert_eq!(scripts.lock().unwrap().len(), 1);
     }
 }

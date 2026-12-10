@@ -29,6 +29,64 @@ test("worktree reviews fall back to the default base without a unique upstream",
   assert.equal(autoReviewBase(worktreeTarget("refs/heads/main"), refs()), "");
 });
 
+test("worktree reviews require an exact remote-tracking branch match, not a suffix match", () => {
+  const suffixOnly = refs({
+    remotes: ["refs/remotes/origin/team/feature"],
+    remote_names: ["origin"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), suffixOnly), "refs/heads/main");
+
+  const withExact = refs({
+    remotes: ["refs/remotes/origin/feature", "refs/remotes/origin/team/feature"],
+    remote_names: ["origin"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), withExact), "refs/remotes/origin/feature");
+
+  const slashedBranch = refs({
+    remotes: ["refs/remotes/origin/team/feature", "refs/remotes/origin/org/team/feature"],
+    remote_names: ["origin"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/team/feature"), slashedBranch), "refs/remotes/origin/team/feature");
+});
+
+test("worktree reviews match slashed remote names when remote_names are present", () => {
+  const inventory = refs({
+    remotes: ["refs/remotes/team/origin/feature"],
+    remote_names: ["team/origin"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), inventory), "refs/remotes/team/origin/feature");
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/origin/feature"), inventory), "refs/heads/main");
+});
+
+test("worktree reviews fall back to bareBranchName when remote_names are omitted", () => {
+  const suffixOnly = refs({
+    remotes: ["refs/remotes/origin/team/feature", "refs/remotes/origin/HEAD"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), suffixOnly), "refs/heads/main");
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/HEAD"), suffixOnly), "refs/heads/main");
+
+  const withExact = refs({
+    remotes: ["refs/remotes/origin/feature", "refs/remotes/origin/team/feature"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), withExact), "refs/remotes/origin/feature");
+});
+
+test("detached worktrees have no automatic base and pin working changes to HEAD", () => {
+  const inventory = refs({
+    remotes: ["refs/remotes/origin/detached"],
+    remote_names: ["origin"],
+    default_base: null,
+  });
+  assert.equal(autoReviewBase(worktreeTarget("detached"), inventory), "");
+  assert.equal(workingChangesBase({ path: "/tmp/wt", branch: "detached", head: "abc1234567890" }), "abc1234567890");
+});
+
 test("ref targets skip the default base when it is the target itself", () => {
   const inventory = refs({ default_base: "refs/heads/main" });
   assert.equal(autoReviewBase({ kind: "ref", name: "refs/heads/main" }, inventory), "");
