@@ -43,6 +43,12 @@
   --diff-deletion-foreground: oklch(0.48 0.16 22);
   --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
   --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* Reading-text scale: the global Text size setting lands on the root
+     via applyTextScale; reading-text rules multiply their base sizes by
+     --reading-scale, and the reading pane multiplies its A-button bumper
+     on top locally. */
+  --text-scale: 1;
+  --reading-scale: var(--text-scale);
 }
 
 [data-theme="dark"] {
@@ -2277,7 +2283,7 @@ button:disabled {
 .request-note-toggle .chev { flex: none; color: var(--muted); transition: transform 0.15s ease; }
 .request-note-toggle[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .request-note-detail { min-width: 0; padding-top: 2px; }
-.request-note-detail .comment-body { font-size: 11px; }
+.request-note-detail .comment-body { font-size: calc(11px * var(--reading-scale)); }
 .request-note-display { overflow: hidden; min-width: 0; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .request-actions { display: flex; flex: none; align-items: center; gap: 4px; }
 .request-note-input { width: 150px; height: 24px; padding: 0 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--background); color: var(--foreground); font-size: 11px; }
@@ -2384,7 +2390,7 @@ button:disabled {
    scrollbar-gutter keeps the vertical bar's appearance from resizing the
    viewport mid-scroll; native scroll anchoring stays enabled. */
 .patch-scroll { flex: 1; min-width: 0; overflow: auto; scrollbar-gutter: stable; }
-.hunk-list { position: relative; min-width: max-content; padding: 12px; font: 13px/1.5 var(--font-mono); }
+.hunk-list { position: relative; min-width: max-content; padding: 12px; font-family: var(--font-mono); font-size: calc(13px * var(--reading-scale)); line-height: 1.5; --gutter-w: calc(42px * var(--reading-scale)); }
 /* The diff is one continuous stream: slim hunk dividers and inline expand
    rows, so expanded context joins the hunks around it without seams. */
 .hunk-header { padding: 2px 10px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--muted); font-size: 11px; }
@@ -2410,9 +2416,9 @@ button:disabled {
 .patch-view-toggle { display: flex; height: 22px; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
 .patch-view-toggle button { padding: 0 8px; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 10px; }
 .patch-view-toggle button.active { background: var(--primary-soft); color: var(--foreground); }
-.file-view.hunk-list .diff-line { grid-template-columns: 42px max-content; }
-.file-view.hunk-list.wrap-lines .diff-line { grid-template-columns: 42px minmax(0, 1fr); white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff-line { display: grid; grid-template-columns: 42px 42px max-content; min-height: 20px; padding-right: 12px; white-space: pre; -webkit-tab-size: 4; tab-size: 4; }
+.file-view.hunk-list .diff-line { grid-template-columns: var(--gutter-w) max-content; }
+.file-view.hunk-list.wrap-lines .diff-line { grid-template-columns: var(--gutter-w) minmax(0, 1fr); white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-line { display: grid; grid-template-columns: var(--gutter-w) var(--gutter-w) max-content; min-height: 20px; padding-right: 12px; white-space: pre; -webkit-tab-size: 4; tab-size: 4; }
 .diff-line code { color: var(--foreground); }
 .line-number { padding-right: 9px; color: var(--line-number); text-align: right; user-select: none; }
 .patch-metadata { margin: 12px; padding: 10px 12px; overflow: auto; border: 1px solid var(--border); background: var(--code-surface); color: var(--muted); font: 12px/1.5 var(--font-mono); white-space: pre; }
@@ -2436,14 +2442,14 @@ button:disabled {
 .diff-toggles .icon-button.active { color: var(--primary); background: var(--primary-soft); }
 .whitespace-glyph { color: var(--muted); }
 .hunk-list.wrap-lines { min-width: 0; }
-.hunk-list.wrap-lines .diff-line { grid-template-columns: 42px 42px minmax(0, 1fr); white-space: pre-wrap; overflow-wrap: anywhere; }
-.hunk-list.wrap-lines .diff-line.half { grid-template-columns: 42px minmax(0, 1fr); }
+.hunk-list.wrap-lines .diff-line { grid-template-columns: var(--gutter-w) var(--gutter-w) minmax(0, 1fr); white-space: pre-wrap; overflow-wrap: anywhere; }
+.hunk-list.wrap-lines .diff-line.half { grid-template-columns: var(--gutter-w) minmax(0, 1fr); }
 .image-preview-body { padding: 12px; }
 .image-preview { display: block; max-width: min(100%, 900px); max-height: 70vh; margin: 0 auto; border: 1px solid var(--border); background: var(--code-surface); }
 .cap-actions { display: flex; gap: 8px; justify-content: center; margin-top: 10px; }
 .cap-actions .secondary-button { display: inline-flex; gap: 6px; align-items: center; }
-.stream-row.split { display: grid; grid-template-columns: 42px minmax(0, 1fr) 42px minmax(0, 1fr); }
-.diff-line.half { grid-template-columns: 42px minmax(0, 1fr); }
+.stream-row.split { display: grid; grid-template-columns: var(--gutter-w) minmax(0, 1fr) var(--gutter-w) minmax(0, 1fr); }
+.diff-line.half { grid-template-columns: var(--gutter-w) minmax(0, 1fr); }
 .diff-line.half-left { grid-column: 1 / 3; }
 .diff-line.half-right { grid-column: 3 / 5; border-left: 1px solid var(--border); }
 .stream-row.split > .inline-comment, .stream-row.split > .comment-composer-panel.inline { grid-column: 1 / -1; }
@@ -2592,6 +2598,7 @@ button:disabled {
 .pane-tools { display: flex; flex: none; align-items: center; gap: 3px; margin-left: auto; padding-bottom: 4px; }
 .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 20px; border: 1px solid var(--border); border-radius: 4px; background: var(--elevated, var(--background)); color: var(--muted); cursor: pointer; font-size: 11px; }
 .icon-btn:hover { border-color: var(--surface-3); color: var(--foreground); }
+.icon-btn:disabled { opacity: .35; cursor: default; }
 .pane-heading-actions { display: flex; align-items: center; gap: 6px; }
 .pane-heading-tools { display: flex; align-items: center; gap: 2px; }
 .comment-filter { display: flex; height: 26px; flex: none; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
@@ -2605,16 +2612,16 @@ button:disabled {
    however deep the flat conversation runs (storage stays one root plus
    flat replies). */
 .reply-block { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 2px 0 0 14px; padding-left: 10px; border-left: 2px solid var(--surface-3); }
-.comment-card { padding: 9px 11px; border: 1px solid var(--border); border-radius: 6px; background: var(--elevated, var(--background)); color: var(--foreground); font: 12px/1.55 var(--font-sans); }
+.comment-card { padding: 9px 11px; border: 1px solid var(--border); border-radius: 6px; background: var(--elevated, var(--background)); color: var(--foreground); font-family: var(--font-sans); font-size: calc(12px * var(--reading-scale)); line-height: 1.55; }
 .comment-card:hover { border-color: var(--surface-3); }
 .comment-card.comment-state-outdated { border-color: var(--danger); }
 .comment-card.comment-resolved { opacity: 0.72; }
-.comment-head { display: flex; align-items: center; gap: 6px; min-height: 20px; margin-bottom: 5px; color: var(--muted); font-size: 10px; }
+.comment-head { display: flex; align-items: center; gap: 6px; min-height: 20px; margin-bottom: 5px; color: var(--muted); font-size: calc(10px * var(--reading-scale)); }
 /* One-line heads: the name takes up to 60% of the row and ellipsizes
    rather than wrapping; the model chip absorbs the remaining squeeze. */
-.comment-author { flex: 0 1 auto; max-width: 60%; min-width: 0; overflow: hidden; color: var(--foreground); font-weight: 600; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.comment-model { flex: 0 1 auto; min-width: 0; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10px var(--font-mono); }
-.comment-badge { padding: 1px 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: 0.04em; }
+.comment-author { flex: 0 1 auto; max-width: 60%; min-width: 0; overflow: hidden; color: var(--foreground); font-weight: 600; font-size: calc(11px * var(--reading-scale)); text-overflow: ellipsis; white-space: nowrap; }
+.comment-model { flex: 0 1 auto; min-width: 0; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: calc(10px * var(--reading-scale)); }
+.comment-badge { padding: 1px 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: calc(9px * var(--reading-scale)); text-transform: uppercase; letter-spacing: 0.04em; }
 .comment-badge.severity-P0 { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
 .comment-badge.severity-P1 { border-color: var(--danger); color: var(--danger); }
 .comment-state-badge { border-color: var(--warn); color: var(--warn); }
@@ -2625,26 +2632,32 @@ button:disabled {
 .comment-copy:hover { background: var(--surface-2); color: var(--foreground); }
 .comment-copy.copied { color: var(--ok); }
 
+/* The reading pane multiplies its own bumper (the header's A buttons)
+   onto the global text scale, so its cards read together; comment text
+   elsewhere (inline diff cards, inbox previews) follows the global
+   scale alone. */
+.comment-stream { --reading-scale: calc(var(--text-scale) * var(--pane-text-scale, 1)); }
+
 /* Markdown bodies: comments and agent submissions share the renderer.
    Reading text uses the system UI stack at 13px with roomier leading and
    full contrast (D10): the readability fix was family and measure, not
-   more Inter at a smaller size. */
-.comment-body { overflow-wrap: anywhere; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; line-height: 1.6; }
+   more Inter at a smaller size. Sizes multiply by --reading-scale. */
+.comment-body { overflow-wrap: anywhere; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: calc(13px * var(--reading-scale)); line-height: 1.6; }
 .comment-body p { margin: 0 0 6px; }
 .comment-body p:last-child { margin-bottom: 0; }
-.comment-body h1, .comment-body h2, .comment-body h3, .comment-body h4, .comment-body h5, .comment-body h6 { margin: 10px 0 4px; font-size: 13px; font-weight: 650; line-height: 1.35; }
+.comment-body h1, .comment-body h2, .comment-body h3, .comment-body h4, .comment-body h5, .comment-body h6 { margin: 10px 0 4px; font-size: calc(13px * var(--reading-scale)); font-weight: 650; line-height: 1.35; }
 .comment-body h1:first-child, .comment-body h2:first-child, .comment-body h3:first-child { margin-top: 0; }
-.comment-body h1 { font-size: 14px; }
+.comment-body h1 { font-size: calc(14px * var(--reading-scale)); }
 .comment-body ul, .comment-body ol { margin: 0 0 6px; padding-left: 18px; }
 .comment-body li { margin: 2px 0; }
 .comment-body li > input[type="checkbox"] { width: 12px; height: 12px; margin-right: 5px; vertical-align: -1px; accent-color: var(--primary); }
 .comment-body blockquote { margin: 0 0 6px; padding: 2px 0 2px 9px; border-left: 2px solid var(--primary); color: var(--muted); }
 .comment-body blockquote p:last-child { margin-bottom: 0; }
-.comment-body code { padding: 0 3px; border: 1px solid var(--border); border-radius: 3px; background: var(--code-surface); font: 11px var(--font-mono); overflow-wrap: anywhere; }
+.comment-body code { padding: 0 3px; border: 1px solid var(--border); border-radius: 3px; background: var(--code-surface); font-family: var(--font-mono); font-size: calc(11px * var(--reading-scale)); overflow-wrap: anywhere; }
 .comment-body pre { overflow-x: auto; margin: 0 0 6px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 4px; background: var(--code-surface); }
 .comment-body pre code { border: 0; padding: 0; background: transparent; overflow-wrap: normal; }
 /* Jump chips: `path:line` code spans that resolve to a file revision. */
-.comment-body .code-ref { padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; background: var(--code-surface); color: var(--primary); cursor: pointer; font: 11px var(--font-mono); }
+.comment-body .code-ref { padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; background: var(--code-surface); color: var(--primary); cursor: pointer; font-family: var(--font-mono); font-size: calc(11px * var(--reading-scale)); }
 .comment-body .code-ref:hover { border-color: var(--primary); }
 
 /* Canvas documents: kind-marked threads the app renders in the wide
@@ -2659,28 +2672,28 @@ button:disabled {
 .canvas-doc-meta { flex: none; margin-left: auto; color: var(--muted); font: 10px var(--font-mono); }
 .mermaid-figure { display: flex; justify-content: center; margin: 6px 0; padding: 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--code-surface); }
 .mermaid-figure svg { max-width: 100%; height: auto; }
-.mermaid-loading { margin: 6px 0; color: var(--muted); font-size: 11px; }
+.mermaid-loading { margin: 6px 0; color: var(--muted); font-size: calc(11px * var(--reading-scale)); }
 .mermaid-fallback { overflow-x: auto; }
 .comment-body pre:last-child { margin-bottom: 0; }
-.comment-body pre code { padding: 0; border: 0; background: transparent; font: 10.5px/1.55 var(--font-mono); }
-.comment-body table { display: block; max-width: 100%; margin: 0 0 5px; overflow-x: auto; border-collapse: collapse; font-size: 11px; }
+.comment-body pre code { padding: 0; border: 0; background: transparent; font-family: var(--font-mono); font-size: calc(10.5px * var(--reading-scale)); line-height: 1.55; }
+.comment-body table { display: block; max-width: 100%; margin: 0 0 5px; overflow-x: auto; border-collapse: collapse; font-size: calc(11px * var(--reading-scale)); }
 .comment-body th, .comment-body td { padding: 3px 7px; border: 1px solid var(--border); text-align: left; }
 .comment-body th { background: var(--surface-2); font-weight: 600; }
 .comment-body img { max-width: 100%; border-radius: 4px; }
 .comment-body hr { margin: 8px 0; border: 0; border-top: 1px solid var(--border); }
 .comment-body a { color: var(--primary); }
-.comment-snippet { margin: 7px 0 0; padding: 6px 8px; overflow-x: auto; border: 1px dashed var(--border); border-radius: 4px; background: var(--code-surface); color: var(--muted); font: 11px/1.5 var(--font-mono); }
+.comment-snippet { margin: 7px 0 0; padding: 6px 8px; overflow-x: auto; border: 1px dashed var(--border); border-radius: 4px; background: var(--code-surface); color: var(--muted); font-family: var(--font-mono); font-size: calc(11px * var(--reading-scale)); line-height: 1.5; }
 .comment-actions { display: flex; align-items: center; gap: 10px; margin-top: 7px; }
 .comment-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 7px; }
 .comment-foot .comment-actions { margin-top: 0; min-width: 0; }
 .comment-foot .comment-time { margin-left: auto; }
-.comment-actions button { padding: 2px 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 10.5px; }
+.comment-actions button { padding: 2px 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: calc(10.5px * var(--reading-scale)); }
 .comment-actions button:hover { color: var(--foreground); }
-.comment-anchor { display: inline-flex; gap: 6px; margin-right: auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: 10px; }
+.comment-anchor { display: inline-flex; gap: 6px; margin-right: auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: calc(10px * var(--reading-scale)); }
 .comment-anchor code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Stream anchors open the anchored row in the patch; inline cards keep the
    plain span because they already sit in the diff. */
-button.comment-anchor { padding: 2px 0; border: 0; background: transparent; cursor: pointer; font-size: 10px; }
+button.comment-anchor { padding: 2px 0; border: 0; background: transparent; cursor: pointer; font-size: calc(10px * var(--reading-scale)); }
 button.comment-anchor:hover { color: var(--foreground); }
 button.comment-anchor:hover code { text-decoration: underline; text-underline-offset: 2px; }
 
@@ -2734,17 +2747,17 @@ button.comment-anchor:hover code { text-decoration: underline; text-underline-of
 
 .reviews-strip { display: flex; flex-direction: column; gap: 6px; flex: none; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .reviews-strip-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; font-size: 10px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
-.submission-card { position: relative; border: 1px solid var(--border); border-radius: 6px; background: var(--elevated, var(--background)); font-size: 12px; }
+.submission-card { position: relative; border: 1px solid var(--border); border-radius: 6px; background: var(--elevated, var(--background)); font-size: calc(12px * var(--reading-scale)); }
 .submission-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 30px 6px 8px; border: 0; background: transparent; color: var(--foreground); cursor: pointer; font: inherit; text-align: left; }
 .submission-copy { position: absolute; top: 4px; right: 4px; }
 .submission-agent { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.submission-model { color: var(--muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.submission-model { color: var(--muted); font-size: calc(10px * var(--reading-scale)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .submission-toggle .comment-time { flex: none; }
 .submission-sections { display: flex; flex-direction: column; gap: 6px; padding: 0 8px 8px; }
-.submission-context { margin: 0; color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
-.section-card { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); font-size: 12px; }
+.submission-context { margin: 0; color: var(--muted); font-size: calc(10px * var(--reading-scale)); overflow-wrap: anywhere; }
+.section-card { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); font-size: calc(12px * var(--reading-scale)); }
 .section-card-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; min-width: 0; }
-.section-kind { flex: none; padding: 1px 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 9px; text-transform: uppercase; }
+.section-kind { flex: none; padding: 1px 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: calc(9px * var(--reading-scale)); text-transform: uppercase; }
 .section-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .section-card-fallback .section-kind { border-style: dashed; }
 .section-card-html .section-kind { border-color: var(--warning, var(--border)); color: var(--warning, var(--muted)); }

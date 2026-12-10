@@ -114,6 +114,11 @@ pub struct Settings {
     pub files_pane_width: u32,
     pub changed_files_view: ChangedFilesView,
     pub zoom: f64,
+    // Reading-text scales: the global text size and the reading-pane
+    // bumper (A-/A+ in the pane header). Both multiply the stylesheet's
+    // base text sizes and are clamped like zoom.
+    pub text_scale: f64,
+    pub reading_pane_scale: f64,
     pub mcp_enabled: bool,
     // Master gate for arrival notifications: the webview's arrival handler
     // suppresses both the cue and OS toasts while it is off.
@@ -132,13 +137,21 @@ pub struct Settings {
     pub skill_prompt_key: String,
 }
 
-// Bounds cover the zoom level set (src/zoom.ts) and the pane width drag
-// handles; stored values outside them are clamped on both read and write.
+// Bounds cover the zoom level set (src/zoom.ts), the text-scale level set
+// (src/textScale.ts), and the pane width drag handles; stored values
+// outside them are clamped on both read and write.
 const MIN_ZOOM: f64 = 0.5;
 const MAX_ZOOM: f64 = 2.0;
 
 fn clamp_zoom(zoom: f64) -> f64 {
     if zoom.is_finite() { zoom.clamp(MIN_ZOOM, MAX_ZOOM) } else { Settings::default().zoom }
+}
+
+const MIN_TEXT_SCALE: f64 = 0.75;
+const MAX_TEXT_SCALE: f64 = 2.0;
+
+fn clamp_text_scale(scale: f64) -> f64 {
+    if scale.is_finite() { scale.clamp(MIN_TEXT_SCALE, MAX_TEXT_SCALE) } else { Settings::default().text_scale }
 }
 
 const MIN_PANE_WIDTH: u32 = 240;
@@ -164,6 +177,8 @@ impl Default for Settings {
             files_pane_width: 300,
             changed_files_view: ChangedFilesView::Tree,
             zoom: 1.0,
+            text_scale: 1.0,
+            reading_pane_scale: 1.0,
             mcp_enabled: true,
             notifications_enabled: true,
             mcp_listen_address: "127.0.0.1".into(),
@@ -573,6 +588,16 @@ pub(crate) async fn get_settings_in_pool(pool: &SqlitePool) -> Result<Settings, 
                     settings.zoom = clamp_zoom(zoom);
                 }
             }
+            "text_scale" => {
+                if let Ok(scale) = value.parse::<f64>() {
+                    settings.text_scale = clamp_text_scale(scale);
+                }
+            }
+            "reading_pane_scale" => {
+                if let Ok(scale) = value.parse::<f64>() {
+                    settings.reading_pane_scale = clamp_text_scale(scale);
+                }
+            }
             "mcp_enabled" => {
                 if let Some(flag) = settings_bool_from_value(&value) {
                     settings.mcp_enabled = flag;
@@ -612,6 +637,8 @@ pub(crate) async fn set_settings_in_pool(
     settings: &Settings,
 ) -> Result<Settings, CommandError> {
     let zoom = clamp_zoom(settings.zoom);
+    let text_scale = clamp_text_scale(settings.text_scale);
+    let reading_pane_scale = clamp_text_scale(settings.reading_pane_scale);
     let values = [
         ("theme", settings.theme.as_value().to_string()),
         ("diff_layout", settings.diff_layout.as_value().to_string()),
@@ -644,6 +671,8 @@ pub(crate) async fn set_settings_in_pool(
             settings.changed_files_view.as_value().to_string(),
         ),
         ("zoom", zoom.to_string()),
+        ("text_scale", text_scale.to_string()),
+        ("reading_pane_scale", reading_pane_scale.to_string()),
         (
             "mcp_enabled",
             settings_bool_value(settings.mcp_enabled).to_string(),
@@ -673,6 +702,8 @@ pub(crate) async fn set_settings_in_pool(
     transaction.commit().await?;
     let mut persisted = settings.clone();
     persisted.zoom = zoom;
+    persisted.text_scale = text_scale;
+    persisted.reading_pane_scale = reading_pane_scale;
     Ok(persisted)
 }
 
@@ -1159,6 +1190,8 @@ mod tests {
             files_pane_width: 310,
             changed_files_view: ChangedFilesView::List,
             zoom: 1.25,
+            text_scale: 1.1,
+            reading_pane_scale: 1.25,
             mcp_enabled: false,
             notifications_enabled: false,
             mcp_listen_address: "0.0.0.0".into(),
@@ -1225,10 +1258,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn out_of_range_text_scales_are_clamped_on_write() {
+        let pool = test_pool().await;
+        let settings = Settings {
+            text_scale: 9.0,
+            reading_pane_scale: -3.0,
+            ..Settings::default()
+        };
+        let persisted = set_settings_in_pool(&pool, &settings).await.unwrap();
+        assert_eq!(persisted.text_scale, MAX_TEXT_SCALE);
+        assert_eq!(persisted.reading_pane_scale, MIN_TEXT_SCALE);
+        let loaded = get_settings_in_pool(&pool).await.unwrap();
+        assert_eq!(loaded.text_scale, MAX_TEXT_SCALE);
+        assert_eq!(loaded.reading_pane_scale, MIN_TEXT_SCALE);
+    }
+
+    #[tokio::test]
     async fn corrupt_settings_rows_fall_back_to_defaults() {
         let pool = test_pool().await;
         sqlx::query(
-            "INSERT INTO settings (key, value) VALUES ('theme', 'neon'), ('diff_layout', 'fancy'), ('whitespace_visible', 'maybe'), ('line_wrap', 'sometimes'), ('changed_files_view', 'columns'), ('zoom', 'huge'), ('mcp_enabled', 'perhaps'), ('notifications_enabled', 'perhaps'), ('mcp_listen_address', ''), ('mcp_port', 'not-a-port')",
+            "INSERT INTO settings (key, value) VALUES ('theme', 'neon'), ('diff_layout', 'fancy'), ('whitespace_visible', 'maybe'), ('line_wrap', 'sometimes'), ('changed_files_view', 'columns'), ('zoom', 'huge'), ('text_scale', 'huge'), ('reading_pane_scale', 'huge'), ('mcp_enabled', 'perhaps'), ('notifications_enabled', 'perhaps'), ('mcp_listen_address', ''), ('mcp_port', 'not-a-port')",
         )
         .execute(&pool)
         .await
