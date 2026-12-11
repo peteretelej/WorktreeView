@@ -334,7 +334,7 @@ function App() {
     const settingsPromise = (async () => {
       try {
         const nextSettings = await getSettings();
-        if (!mounted || settingsLoadStateRef.current !== "pending") return;
+        if (!mounted || settingsLoadStateRef.current !== "pending" || settingsRef.current !== defaultSettings) return;
         nextSettings.zoom = snapZoom(nextSettings.zoom);
         nextSettings.text_scale = snapTextScale(nextSettings.text_scale);
         nextSettings.reading_pane_scale = snapTextScale(nextSettings.reading_pane_scale);
@@ -1403,6 +1403,7 @@ function App() {
     setSettings(next);
     try {
       const persisted = await persistSettings(next);
+      settingsLoadStateRef.current = "loaded";
       if (settingsRef.current === next) {
         settingsRef.current = persisted;
         setSettings(persisted);
@@ -1422,9 +1423,11 @@ function App() {
     applyTheme(next.theme);
     try {
       const persisted = await persistSettings(next);
-      settingsRef.current = persisted;
       settingsLoadStateRef.current = "loaded";
-      setSettings(persisted);
+      if (settingsRef.current === next) {
+        settingsRef.current = persisted;
+        setSettings(persisted);
+      }
     } catch (error) {
       // Only the write that still owns the ref may roll it back: an older
       // write failing late must not clobber a newer one that persisted.
