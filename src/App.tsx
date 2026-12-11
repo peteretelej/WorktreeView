@@ -75,6 +75,15 @@ const OVERVIEW_TABS: Array<{ id: OverviewTab; label: string; filter: string; pag
 // Cadence of the overview's quiet local re-read; focus reloads immediately.
 const OVERVIEW_RELOAD_INTERVAL_MS = 20000;
 
+function normalizeSettings(loaded: Settings): Settings {
+  return {
+    ...loaded,
+    zoom: snapZoom(loaded.zoom),
+    text_scale: snapTextScale(loaded.text_scale),
+    reading_pane_scale: snapTextScale(loaded.reading_pane_scale),
+  };
+}
+
 // Zoom is applied to the whole webview; a failure (browser preview, refused
 // call) keeps the current scale, so the call is best-effort.
 async function applyZoom(zoom: number) {
@@ -141,6 +150,8 @@ function App() {
   // writes landing inside one persistence round-trip cannot revert each
   // other (the webview is the only settings writer).
   const settingsRef = useRef<Settings>(defaultSettings);
+  const confirmedSettingsRef = useRef<Settings>(defaultSettings);
+  const settingsSaveTailRef = useRef<Promise<void>>(Promise.resolve());
   // Arrivals wait for startup settings to settle before reading the master
   // toggle, and fail closed if the initial load fails until a save succeeds.
   const settingsLoadStateRef = useRef<SettingsLoadState>("pending");
@@ -243,7 +254,7 @@ function App() {
   const [addingProject, setAddingProject] = useState(false);
   const paletteRef = useRef<HTMLDialogElement>(null); const paletteOpenerRef = useRef<HTMLElement | null>(null);
   const menuAnchorRef = useRef<HTMLDivElement | null>(null); const confirmRef = useRef<HTMLDialogElement>(null);
-  const indexGenerationRef = useRef(0); const patchGenerationRef = useRef(0); const reviewIdentityRef = useRef<ReviewIdentity | null>(null); const patchIdentityRef = useRef(""); const patchCacheRef = useRef(new Map<string, FilePatch>()); const contentCacheRef = useRef(new Map<string, FileContent>()); const contentGenerationRef = useRef(0); const contentIdentityRef = useRef(""); const contentInFlightRef = useRef(false); const historyGenerationRef = useRef(0); const lastBaseRef = useRef<{ repoPath: string; base: string } | null>(null); const refsIdentityRef = useRef<ReviewIdentity | null>(null); const navigateRef = useRef<(delta: number) => void>(() => undefined); const zoomActionsRef = useRef<{ step: (direction: 1 | -1) => void; reset: () => void }>({ step: () => undefined, reset: () => undefined }); const zoomLiveRef = useRef(DEFAULT_ZOOM); const paneScaleLiveRef = useRef(1);
+  const indexGenerationRef = useRef(0); const patchGenerationRef = useRef(0); const reviewIdentityRef = useRef<ReviewIdentity | null>(null); const patchIdentityRef = useRef(""); const patchCacheRef = useRef(new Map<string, FilePatch>()); const contentCacheRef = useRef(new Map<string, FileContent>()); const contentGenerationRef = useRef(0); const contentIdentityRef = useRef(""); const contentInFlightRef = useRef(false); const historyGenerationRef = useRef(0); const lastBaseRef = useRef<{ repoPath: string; base: string } | null>(null); const refsIdentityRef = useRef<ReviewIdentity | null>(null); const navigateRef = useRef<(delta: number) => void>(() => undefined); const zoomActionsRef = useRef<{ step: (direction: 1 | -1) => void; reset: () => void }>({ step: () => undefined, reset: () => undefined });
   const paneToggleRef = useRef<() => void>(() => undefined);
   const imageGenerationRef = useRef(0);
   const imageIdentityRef = useRef("");
@@ -333,15 +344,15 @@ function App() {
     settingsReadyRef.current = new Promise<void>((resolve) => { settleSettings = resolve; });
     const settingsPromise = (async () => {
       try {
-        const nextSettings = await getSettings();
-        if (!mounted || settingsLoadStateRef.current !== "pending" || settingsRef.current !== defaultSettings) return;
-        nextSettings.zoom = snapZoom(nextSettings.zoom);
-        nextSettings.text_scale = snapTextScale(nextSettings.text_scale);
-        nextSettings.reading_pane_scale = snapTextScale(nextSettings.reading_pane_scale);
-        applyTheme(nextSettings.theme);
-        settingsRef.current = nextSettings;
+        const nextSettings = normalizeSettings(await getSettings());
+        if (!mounted || settingsLoadStateRef.current !== "pending") return;
+        confirmedSettingsRef.current = nextSettings;
         settingsLoadStateRef.current = "loaded";
-        setSettings(nextSettings);
+        if (settingsRef.current === defaultSettings) {
+          applyTheme(nextSettings.theme);
+          settingsRef.current = nextSettings;
+          setSettings(nextSettings);
+        }
       } catch (error) {
         if (!mounted) return;
         if (settingsLoadStateRef.current === "pending") settingsLoadStateRef.current = "failed";
@@ -472,14 +483,13 @@ function App() {
   }, [menuOpen]);
   useEffect(() => { const dialog = confirmRef.current; if (removeTarget && dialog && !dialog.open) dialog.showModal(); }, [removeTarget]);
   useEffect(() => { const dialog = addRemoteRef.current; if (addRemoteOpen && dialog && !dialog.open) dialog.showModal(); }, [addRemoteOpen]);
-  useEffect(() => { navigateRef.current = navigate; zoomActionsRef.current = { step: (direction) => void changeZoom(stepZoom(zoomLiveRef.current, direction)), reset: () => void changeZoom(DEFAULT_ZOOM) }; });
-  // Applies the zoom whenever the persisted preference changes and keeps
-  // the live level in sync; startup application happens when the loaded
-  // settings replace the defaults.
-  useEffect(() => { zoomLiveRef.current = settings.zoom; void applyZoom(settings.zoom); }, [settings.zoom]);
+  useEffect(() => { navigateRef.current = navigate; zoomActionsRef.current = { step: (direction) => void changeZoom((current) => stepZoom(current, direction)), reset: () => void changeZoom(() => DEFAULT_ZOOM) }; });
+  // Applies the zoom whenever the persisted preference changes; startup
+  // application happens when the loaded settings replace the defaults.
+  useEffect(() => { void applyZoom(settings.zoom); }, [settings.zoom]);
   // The global reading-text scale rides the document root as a CSS custom
   // property; the reading pane multiplies its own bumper on top.
-  useEffect(() => { paneScaleLiveRef.current = settings.reading_pane_scale; applyTextScale(settings.text_scale); }, [settings.text_scale, settings.reading_pane_scale]);
+  useEffect(() => { applyTextScale(settings.text_scale); }, [settings.text_scale]);
   // Keeps the root palette on the persisted preference and, while the
   // preference is system, tracks live OS scheme changes. Forced themes
   // detach from the OS entirely.
@@ -1380,69 +1390,61 @@ function App() {
     setArrivals((current) => current.slice(1));
   }
   function dismissArrivals() { setArrivals([]); }
-  async function changeZoom(zoom: number) {
-    const current = zoomLiveRef.current;
-    const target = snapZoom(zoom);
-    if (target === current) return;
-    // The live level advances immediately so rapid steps chain instead of
-    // reading stale state; on a failed save the level and the webview both
-    // roll back so shortcuts keep working.
-    zoomLiveRef.current = target;
-    try { await applyZoom(target); const persisted = await persistSettings({ ...settingsRef.current, zoom: target }); settingsRef.current = persisted; setSettings(persisted); } catch { zoomLiveRef.current = current; void applyZoom(current); }
-  }
-  async function changeReadingPaneScale(direction: 1 | -1) {
-    const current = paneScaleLiveRef.current;
-    const target = stepTextScale(current, direction);
-    if (target === current) return;
-    const previous = settingsRef.current;
-    const next = { ...previous, reading_pane_scale: target };
-    // Same optimistic ref ownership contract as updateSettings so rapid
-    // A-button clicks chain cleanly and a stale write cannot clobber a newer one.
-    paneScaleLiveRef.current = target;
+  async function commitSettings(next: Settings, surfaceError: boolean) {
     settingsRef.current = next;
-    setSettings(next);
-    try {
-      const persisted = await persistSettings(next);
-      settingsLoadStateRef.current = "loaded";
-      if (settingsRef.current === next) {
-        settingsRef.current = persisted;
-        setSettings(persisted);
-      }
-    } catch {
-      if (settingsRef.current === next) {
-        paneScaleLiveRef.current = current;
-        settingsRef.current = previous;
-        setSettings(previous);
-      }
-    }
-  }
-  async function updateSettings(next: Settings) {
-    const previous = settingsRef.current;
-    settingsRef.current = next;
-    setSettingsSaveError("");
+    if (surfaceError) setSettingsSaveError("");
     applyTheme(next.theme);
+    setSettings(next);
+    const run = settingsSaveTailRef.current.then(() => persistSettings(next));
+    settingsSaveTailRef.current = run.then(() => undefined, () => undefined);
     try {
-      const persisted = await persistSettings(next);
+      const persisted = normalizeSettings(await run);
+      if (!mountedRef.current) return;
+      confirmedSettingsRef.current = persisted;
       settingsLoadStateRef.current = "loaded";
       if (settingsRef.current === next) {
         settingsRef.current = persisted;
         setSettings(persisted);
       }
     } catch (error) {
-      // Only the write that still owns the ref may roll it back: an older
-      // write failing late must not clobber a newer one that persisted.
+      // Only the write that still owns the ref may roll it back, and always
+      // to the last confirmed settings rather than an earlier failed write.
+      if (!mountedRef.current) return;
       if (settingsRef.current === next) {
-        settingsRef.current = previous;
-        applyTheme(previous.theme);
+        const confirmed = confirmedSettingsRef.current;
+        settingsRef.current = confirmed;
+        applyTheme(confirmed.theme);
+        setSettings(confirmed);
       }
-      setSettingsSaveError(errorMessage(error));
+      if (surfaceError) setSettingsSaveError(errorMessage(error));
     }
   }
-  // Field-scoped writes build on the latest settings via settingsRef;
-  // whole-object writes (the Settings form) keep the caller's object.
-  // The closures reach settings only through settingsRef, so their
-  // identities hold for the app's lifetime.
-  const updateSettingsPatch = useCallback((patch: Partial<Settings>) => updateSettings({ ...settingsRef.current, ...patch }), []);
+  async function changeZoom(resolve: (current: number) => number) {
+    if (settingsLoadStateRef.current === "pending") await settingsReadyRef.current;
+    if (!mountedRef.current || settingsLoadStateRef.current !== "loaded") return;
+    const target = snapZoom(resolve(settingsRef.current.zoom));
+    if (target === settingsRef.current.zoom) return;
+    await commitSettings({ ...settingsRef.current, zoom: target }, false);
+  }
+  async function changeReadingPaneScale(direction: 1 | -1) {
+    if (settingsLoadStateRef.current === "pending") await settingsReadyRef.current;
+    if (!mountedRef.current || settingsLoadStateRef.current !== "loaded") return;
+    const target = stepTextScale(settingsRef.current.reading_pane_scale, direction);
+    if (target === settingsRef.current.reading_pane_scale) return;
+    await commitSettings({ ...settingsRef.current, reading_pane_scale: target }, false);
+  }
+  function updateSettings(next: Settings) {
+    return commitSettings(next, true);
+  }
+  // Field-scoped writes build on the latest settings via settingsRef once
+  // startup settings have loaded; whole-object writes (the Settings form)
+  // keep the caller's object. The closures reach settings only through refs,
+  // so their identities hold for the app's lifetime.
+  const updateSettingsPatch = useCallback(async (patch: Partial<Settings>) => {
+    if (settingsLoadStateRef.current === "pending") await settingsReadyRef.current;
+    if (!mountedRef.current || settingsLoadStateRef.current !== "loaded") return;
+    await commitSettings({ ...settingsRef.current, ...patch }, true);
+  }, []);
   const changeFileView = useCallback((changed_files_view: ChangedFilesView) => { void updateSettingsPatch({ changed_files_view }); }, [updateSettingsPatch]);
   const changePaneVisibility = useCallback((next: { files: boolean; comments: boolean }) => { void updateSettingsPatch({ files_pane_visible: next.files, comments_pane_visible: next.comments }); }, [updateSettingsPatch]);
   function changePaneWidth(width: number) {
