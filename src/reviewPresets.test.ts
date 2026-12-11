@@ -60,6 +60,14 @@ test("worktree reviews match slashed remote names when remote_names are present"
   });
   assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), inventory), "refs/remotes/team/origin/feature");
   assert.equal(autoReviewBase(worktreeTarget("refs/heads/origin/feature"), inventory), "refs/heads/main");
+
+  const overlapping = refs({
+    remotes: ["refs/remotes/team/origin/feature", "refs/remotes/upstream/x/origin/feature"],
+    remote_names: ["team", "team/origin", "upstream"],
+    default_base: "refs/heads/main",
+  });
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/feature"), overlapping), "refs/remotes/team/origin/feature");
+  assert.equal(autoReviewBase(worktreeTarget("refs/heads/origin/feature"), overlapping), "refs/heads/main");
 });
 
 test("worktree reviews fall back to bareBranchName when remote_names are omitted", () => {
