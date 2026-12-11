@@ -215,7 +215,7 @@ function MiniComposer({ placeholder, submitLabel, busy, initialBody = "", footer
   const [body, setBody] = useState(initialBody);
   const cancel = () => { if (!busy) onCancel(); };
   return <div className="comment-composer">
-    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus onSubmit={() => { if (!busy && body.trim() !== "") onSubmit(body); }} onCancel={cancel} />
+    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus disabled={busy} onSubmit={() => { if (!busy && body.trim() !== "") onSubmit(body); }} onCancel={cancel} />
     <div className="comment-composer-actions">
       {footerExtra}
       <button className="secondary-button" type="button" disabled={busy} onClick={cancel}>Cancel</button>
@@ -250,7 +250,7 @@ export function DraftComposer({ placeholder, submitLabel, initialBody = "", onSu
     if (!busyRef.current) onCancel();
   }
   return <div className="comment-composer">
-    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus onSubmit={submit} onCancel={cancel} />
+    <MarkdownComposer value={body} onChange={setBody} placeholder={placeholder} autoFocus disabled={busy} onSubmit={submit} onCancel={cancel} />
     {error && <p className="comment-error" role="status">{error}</p>}
     <div className="comment-composer-actions">
       <select className={`severity-select ${severity === "" ? "" : "set"}`} aria-label="Comment priority" title="Priority" disabled={busy} value={severity} onChange={(event) => setSeverity(event.currentTarget.value as CommentSeverity | "")}>
