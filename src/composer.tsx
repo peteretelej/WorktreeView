@@ -7,7 +7,7 @@ import { insertLink, toggleLinePrefix, wrapSelection, type Edit, type TextState 
 // shortcuts, a preview tab rendering through the shared sanitized
 // renderer, and autosizing height. Formatting actions run on the textarea's
 // live selection and restore it after the controlled re-render.
-export function MarkdownComposer({ value, onChange, placeholder, onSubmit, onCancel, footer, autoFocus = true }: {
+export function MarkdownComposer({ value, onChange, placeholder, onSubmit, onCancel, footer, autoFocus = true, disabled = false }: {
   value: string;
   onChange(value: string): void;
   placeholder: string;
@@ -15,6 +15,7 @@ export function MarkdownComposer({ value, onChange, placeholder, onSubmit, onCan
   onCancel(): void;
   footer?: ReactNode;
   autoFocus?: boolean;
+  disabled?: boolean;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const pendingSelection = useRef<[number, number] | null>(null);
@@ -34,12 +35,25 @@ export function MarkdownComposer({ value, onChange, placeholder, onSubmit, onCan
   }, [value, tab]);
 
   function apply(edit: Edit) {
+    if (disabled) return;
     pendingSelection.current = [edit.start, edit.end];
     onChange(edit.value);
     setTab("write");
   }
   const state = (): TextState => ({ value, selectionStart: ref.current?.selectionStart ?? value.length, selectionEnd: ref.current?.selectionEnd ?? value.length });
   function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (disabled) {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        const key = event.key.toLowerCase();
+        if (key === "k" || key === "enter") {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      } else if (event.key === "Escape") {
+        event.stopPropagation();
+      }
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && !event.altKey) {
       const key = event.key.toLowerCase();
       const shortcuts: Record<string, Edit> = {
@@ -68,7 +82,7 @@ export function MarkdownComposer({ value, onChange, placeholder, onSubmit, onCan
     }
   }
   function tool(label: string, shortcut: string, icon: ReactNode, action: () => void) {
-    return <button type="button" className="composer-tool" aria-label={`${label} (${shortcut})`} title={`${label} (${shortcut})`} onMouseDown={(event) => event.preventDefault()} onClick={action}>{icon}</button>;
+    return <button type="button" className="composer-tool" aria-label={`${label} (${shortcut})`} title={`${label} (${shortcut})`} disabled={disabled} onMouseDown={(event) => event.preventDefault()} onClick={action}>{icon}</button>;
   }
   return <div className="composer">
     <div className="composer-bar">
@@ -86,7 +100,7 @@ export function MarkdownComposer({ value, onChange, placeholder, onSubmit, onCan
       <button type="button" className={`composer-tab${tab === "preview" ? " active" : ""}`} aria-pressed={tab === "preview"} aria-label={tab === "write" ? "Preview the rendered markdown" : "Back to editing"} title={tab === "write" ? "Preview the rendered markdown" : "Back to editing"} onClick={() => { const next = tab === "write" ? "preview" : "write"; setTab(next); if (next === "write") requestAnimationFrame(() => ref.current?.focus()); }}>{tab === "write" ? <Eye size={12} /> : <PenLine size={12} />}</button>
     </div>
     {tab === "write"
-      ? <textarea ref={ref} aria-label={placeholder} placeholder={placeholder} value={value} autoFocus={autoFocus} onKeyDown={onKeyDown} onChange={(event) => onChange(event.currentTarget.value)} />
+      ? <textarea ref={ref} aria-label={placeholder} placeholder={placeholder} value={value} autoFocus={autoFocus} readOnly={disabled} aria-disabled={disabled || undefined} onKeyDown={onKeyDown} onChange={(event) => { if (!disabled) onChange(event.currentTarget.value); }} />
       : value.trim() === ""
         ? <p className="composer-preview-empty">Nothing to preview yet.</p>
         : <div className="composer-preview" ><CommentBody text={value} /></div>}
