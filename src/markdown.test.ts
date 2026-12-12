@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { markdownSchema, markdownUrlTransform } from "./markdown-schema.ts";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
+import remarkRehype from "remark-rehype";
+import rehypeSanitize from "rehype-sanitize";
+import { markdownSchema, markdownUrlTransform, rehypeNormalizeDeepLinkScheme } from "./markdown-schema.ts";
 
 const tagNames = markdownSchema.tagNames ?? [];
 const allAttributes = Object.values(markdownSchema.attributes ?? {}).flat();
@@ -55,6 +59,49 @@ test("markdownUrlTransform preserves worktreeview links only on anchor hrefs", (
   assert.equal(markdownUrlTransform("file:///etc/passwd", "href", anchor), "");
   assert.equal(markdownUrlTransform("https://example.com/a", "href", anchor), "https://example.com/a");
   assert.equal(markdownUrlTransform("src/app.ts:12", "href", anchor), "src/app.ts:12");
+});
+
+test("rendered sanitize pipeline preserves lowercase and uppercase worktreeview schemes while stripping unsafe schemes", async () => {
+  type ElementNode = { type?: string; tagName?: string; properties?: Record<string, unknown>; children?: ElementNode[] };
+  async function runPipeline(markdown: string): Promise<ElementNode> {
+    const processor = unified()
+      .use(remarkParse)
+      .use(remarkRehype)
+      .use(rehypeNormalizeDeepLinkScheme)
+      .use(rehypeSanitize, markdownSchema);
+    const parsed = processor.parse(markdown);
+    return (await processor.run(parsed)) as ElementNode;
+  }
+  function firstAnchorHref(tree: ElementNode): unknown {
+    const paragraph = tree.children?.[0];
+    const anchor = paragraph?.children?.[0];
+    return anchor?.properties?.href;
+  }
+
+  assert.equal(
+    firstAnchorHref(await runPipeline("[lo](worktreeview://portal/reviews)")),
+    "worktreeview://portal/reviews",
+  );
+  assert.equal(
+    firstAnchorHref(await runPipeline("[hi](WORKTREEVIEW://portal/reviews)")),
+    "worktreeview://portal/reviews",
+  );
+  assert.equal(
+    firstAnchorHref(await runPipeline("[mixed](WorktreeView://thread/42)")),
+    "worktreeview://thread/42",
+  );
+  assert.equal(
+    firstAnchorHref(await runPipeline("[no-slashes](worktreeview:xxportal/reviews)")),
+    "worktreeview:xxportal/reviews",
+  );
+  assert.equal(
+    firstAnchorHref(await runPipeline("[bad](JAVASCRIPT:alert(1))")),
+    undefined,
+  );
+  assert.equal(
+    firstAnchorHref(await runPipeline("[file](FILE:///etc/passwd)")),
+    undefined,
+  );
 });
 
 test("code reference parsing accepts file-like path:line spans and rejects the rest", async () => {

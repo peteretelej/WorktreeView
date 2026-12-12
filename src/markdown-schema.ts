@@ -15,6 +15,29 @@ export const markdownSchema = {
   },
 };
 
+// rehype-sanitize compares href protocol names case-sensitively; normalize only
+// the `worktreeview://` scheme prefix on anchor hrefs before sanitization so
+// uppercase variants survive while every other protocol stays strict.
+type HastNode = { type?: string; tagName?: string; properties?: Record<string, unknown>; children?: HastNode[] };
+
+function normalizeDeepLinkHrefs(node: HastNode) {
+  if (node.type === "element" && node.tagName === "a" && node.properties && typeof node.properties.href === "string") {
+    const trimmed = node.properties.href.trim();
+    if (/^worktreeview:\/\//i.test(trimmed)) {
+      node.properties.href = `worktreeview://${trimmed.slice("worktreeview://".length)}`;
+    }
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) normalizeDeepLinkHrefs(child);
+  }
+}
+
+export function rehypeNormalizeDeepLinkScheme() {
+  return (tree: HastNode) => {
+    normalizeDeepLinkHrefs(tree);
+  };
+}
+
 // react-markdown runs defaultUrlTransform after rehype-sanitize and only
 // allows http(s)/irc(s)/mailto/xmpp; preserve `worktreeview:` strictly on
 // anchor hrefs and delegate every other URL and attribute to the default.

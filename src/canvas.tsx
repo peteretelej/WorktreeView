@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { call, type SourceResolver } from "./remote.ts";
+import { useEffect, useState } from "react";
+import { call, sourceKeyOf, type SourceResolver } from "./remote.ts";
 import { Check, ChevronDown, ChevronRight, Copy } from "lucide-react";
 import { CommentBody } from "./markdown.tsx";
 import { copyText } from "./clipboard.ts";
@@ -63,23 +63,24 @@ function SubmissionCard({ submission }: { submission: Submission }) {
 // (a live arrival for this identity) reloads the listing in place. The
 // listing reads from the review identity's source (local or server).
 export function ReviewsStrip({ reviewKey, refreshTick, resolve = () => ({ kind: "local" }) }: { reviewKey: ReviewKey | null; refreshTick: number; resolve?: SourceResolver }) {
-  const [submissions, setSubmissions] = useState<Submission[]>([]);
+  const [listing, setListing] = useState<{ key: string; items: Submission[] }>({ key: "", items: [] });
   const source = reviewKey ? resolve(reviewKey.repoPath) : null;
-  const sourceKey = source?.kind === "server" ? `server:${source.connectionId}` : "local";
+  const sourceKey = sourceKeyOf(source);
   const key = reviewKey ? `${sourceKey}\0${reviewKey.repoPath}\0${reviewKey.baseSha}\0${reviewKey.targetKey}\0${reviewKey.targetKind}` : "";
-  const resolveRef = useRef(resolve);
-  resolveRef.current = resolve;
   useEffect(() => {
-    if (!reviewKey) {
-      setSubmissions([]);
+    if (!reviewKey || !source) {
+      setListing({ key: "", items: [] });
       return;
     }
+    const targetKey = key;
+    const targetSource = source;
     let cancelled = false;
-    void call<Submission[]>("list_submissions", { repoPath: reviewKey.repoPath, baseSha: reviewKey.baseSha, targetKey: reviewKey.targetKey, targetKind: reviewKey.targetKind }, resolveRef.current(reviewKey.repoPath))
-      .then((loaded) => { if (!cancelled) setSubmissions(loaded); })
-      .catch(() => { if (!cancelled) setSubmissions([]); });
+    void call<Submission[]>("list_submissions", { repoPath: reviewKey.repoPath, baseSha: reviewKey.baseSha, targetKey: reviewKey.targetKey, targetKind: reviewKey.targetKind }, targetSource)
+      .then((loaded) => { if (!cancelled) setListing({ key: targetKey, items: loaded }); })
+      .catch(() => { if (!cancelled) setListing({ key: targetKey, items: [] }); });
     return () => { cancelled = true; };
   }, [key, refreshTick]);
+  const submissions = listing.key === key ? listing.items : [];
   if (!reviewKey || submissions.length === 0) return null;
   return <section className="reviews-strip" aria-label="Agent reviews">
     <div className="reviews-strip-heading"><strong>Reviews</strong><span>{submissions.length}</span></div>

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { call, type RemoteSource, type SourceResolver } from "./remote.ts";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { call, sourceKeyOf, type RemoteSource, type SourceResolver } from "./remote.ts";
 import { AArrowDown, AArrowUp, Check, Copy, PanelRightClose, Trash2 } from "lucide-react";
 import { TEXT_SCALE_LEVELS } from "./textScale.ts";
 import type { DiffLine } from "./diff.ts";
@@ -63,38 +63,48 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
   // never resolves), the identity's recorded refs key the stored
   // conversation, so a review stays readable after its Git surface is gone.
   const key = useMemo(() => (identity ? (index && reviewKeyOf(identity, index)) ?? degradedReviewKey(identity) : null), [identity, index]);
-  const [comments, setComments] = useState<ReviewComment[]>([]);
-  const [statuses, setStatuses] = useState<Record<number, AnchorStatus>>({});
+  const [commentsState, setCommentsState] = useState<{ identityKey: string; items: ReviewComment[] }>({ identityKey: "", items: [] });
+  const [statusesState, setStatusesState] = useState<{ identityKey: string; items: Record<number, AnchorStatus> }>({ identityKey: "", items: {} });
   const [author, setAuthor] = useState<AuthorFilter>("all");
   const [composer, setComposer] = useState<ComposerState>(null);
   const source = key ? resolve(key.repoPath) : null;
-  const sourceKey = source?.kind === "server" ? `server:${source.connectionId}` : "local";
+  const sourceKey = sourceKeyOf(source);
   const identityKey = key ? `${sourceKey}\0${key.repoPath}\0${key.baseSha}\0${key.targetKey}\0${key.targetKind}` : "";
-  // The resolver is held through a ref so the subscription effects keep
-  // their identity-key deps and never resubscribe on a new closure.
-  const resolveRef = useRef(resolve);
-  resolveRef.current = resolve;
+  const comments = commentsState.identityKey === identityKey ? commentsState.items : [];
+  const statuses = statusesState.identityKey === identityKey ? statusesState.items : {};
+  const activeIdentityKeyRef = useRef(identityKey);
+  const activeSourceRef = useRef<RemoteSource | null>(source);
+  const reloadSeqRef = useRef(0);
+  useLayoutEffect(() => {
+    activeIdentityKeyRef.current = identityKey;
+    activeSourceRef.current = source;
+  });
 
   useEffect(() => {
-    if (!key) {
-      setComments([]);
+    const expectedKey = identityKey;
+    const targetSource = source;
+    ++reloadSeqRef.current;
+    if (!key || !targetSource) {
+      setCommentsState({ identityKey: "", items: [] });
       setComposer(null);
       return;
     }
     let cancelled = false;
-    setComments([]);
+    setCommentsState({ identityKey: expectedKey, items: [] });
     setComposer(null);
-    void call<ReviewComment[]>("list_comments", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind }, resolveRef.current(key.repoPath))
-      .then((loaded) => { if (!cancelled) setComments(loaded); })
-      .catch(() => { if (!cancelled) setComments([]); });
+    void call<ReviewComment[]>("list_comments", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind }, targetSource)
+      .then((loaded) => { if (!cancelled) setCommentsState({ identityKey: expectedKey, items: loaded }); })
+      .catch(() => { if (!cancelled) setCommentsState({ identityKey: expectedKey, items: [] }); });
     return () => { cancelled = true; };
   }, [identityKey]);
 
   // One batched match per loaded file: the patch's parsed lines go to the
   // backend matcher, which returns every comment's status in a single call.
   useEffect(() => {
-    if (!key || !file || file.lines.length === 0) {
-      setStatuses({});
+    const expectedKey = identityKey;
+    const targetSource = source;
+    if (!key || !targetSource || !file || file.lines.length === 0) {
+      setStatusesState({ identityKey: expectedKey, items: {} });
       return;
     }
     let cancelled = false;
@@ -105,49 +115,65 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
       targetKind: key.targetKind,
       filePath: file.path,
       lines: toPatchLines(file.lines, reversed),
-    }, resolveRef.current(key.repoPath))
-      .then((matched) => { if (!cancelled) setStatuses(Object.fromEntries(matched.map((status) => [status.comment_id, status]))); })
-      .catch(() => { if (!cancelled) setStatuses({}); });
+    }, targetSource)
+      .then((matched) => { if (!cancelled) setStatusesState({ identityKey: expectedKey, items: Object.fromEntries(matched.map((status) => [status.comment_id, status])) }); })
+      .catch(() => { if (!cancelled) setStatusesState({ identityKey: expectedKey, items: {} }); });
     return () => { cancelled = true; };
   }, [identityKey, file?.path, file?.lines, reversed, comments]);
 
-  // The listing helper reads only refs and setters, so every API method
-  // keys on the review key and the returned object's identity holds while
-  // the hook's state is unchanged.
-  const reload = useCallback(async (current: ReviewKey) => {
+  const reload = useCallback(async (current: ReviewKey, targetSource: RemoteSource, expectedIdentityKey: string) => {
+    const seq = ++reloadSeqRef.current;
     try {
-      setComments(await call<ReviewComment[]>("list_comments", { repoPath: current.repoPath, baseSha: current.baseSha, targetKey: current.targetKey, targetKind: current.targetKind }, resolveRef.current(current.repoPath)));
+      const loaded = await call<ReviewComment[]>("list_comments", { repoPath: current.repoPath, baseSha: current.baseSha, targetKey: current.targetKey, targetKind: current.targetKind }, targetSource);
+      if (activeIdentityKeyRef.current === expectedIdentityKey && reloadSeqRef.current === seq) {
+        setCommentsState({ identityKey: expectedIdentityKey, items: loaded });
+      }
     } catch { /* keep the last listing; the next navigation reloads */ }
   }, []);
   const threads = useMemo(() => commentThreads(comments), [comments]);
   const openComposer = useCallback((kind: "review") => { setComposer({ kind }); }, []);
   const openFileComposer = useCallback((filePath: string) => { setComposer({ kind: "file", filePath }); }, []);
   const closeComposer = useCallback(() => setComposer(null), []);
-  const refresh = useCallback(async () => { if (key) await reload(key); }, [key, reload]);
+  const refresh = useCallback(async () => {
+    const targetSource = activeSourceRef.current;
+    const expectedKey = activeIdentityKeyRef.current;
+    if (!key || !targetSource) return;
+    await reload(key, targetSource, expectedKey);
+  }, [key, reload]);
   const create = useCallback(async (draft: CommentDraft) => {
-    if (!key) return;
-    await call("create_comment", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind, draft }, resolveRef.current(key.repoPath));
-    await reload(key);
+    const targetSource = activeSourceRef.current;
+    const expectedKey = activeIdentityKeyRef.current;
+    if (!key || !targetSource) return;
+    await call("create_comment", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind, draft }, targetSource);
+    await reload(key, targetSource, expectedKey);
   }, [key, reload]);
   const reply = useCallback(async (parentId: number, body: string) => {
-    if (!key) return;
-    await call("reply_comment", { parentId, body }, resolveRef.current(key.repoPath));
-    await reload(key);
+    const targetSource = activeSourceRef.current;
+    const expectedKey = activeIdentityKeyRef.current;
+    if (!key || !targetSource) return;
+    await call("reply_comment", { parentId, body }, targetSource);
+    await reload(key, targetSource, expectedKey);
   }, [key, reload]);
   const setResolved = useCallback(async (commentId: number, resolved: boolean) => {
-    if (!key) return;
-    await call("set_comment_resolved", { commentId, resolved }, resolveRef.current(key.repoPath));
-    await reload(key);
+    const targetSource = activeSourceRef.current;
+    const expectedKey = activeIdentityKeyRef.current;
+    if (!key || !targetSource) return;
+    await call("set_comment_resolved", { commentId, resolved }, targetSource);
+    await reload(key, targetSource, expectedKey);
   }, [key, reload]);
   const edit = useCallback(async (commentId: number, body: string) => {
-    if (!key) return;
-    await call("edit_comment", { commentId, body }, resolveRef.current(key.repoPath));
-    await reload(key);
+    const targetSource = activeSourceRef.current;
+    const expectedKey = activeIdentityKeyRef.current;
+    if (!key || !targetSource) return;
+    await call("edit_comment", { commentId, body }, targetSource);
+    await reload(key, targetSource, expectedKey);
   }, [key, reload]);
   const remove = useCallback(async (commentId: number) => {
-    if (!key) return;
-    await call("delete_comment", { commentId }, resolveRef.current(key.repoPath));
-    await reload(key);
+    const targetSource = activeSourceRef.current;
+    const expectedKey = activeIdentityKeyRef.current;
+    if (!key || !targetSource) return;
+    await call("delete_comment", { commentId }, targetSource);
+    await reload(key, targetSource, expectedKey);
   }, [key, reload]);
   return useMemo(() => ({
     key,

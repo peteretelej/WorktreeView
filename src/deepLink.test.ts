@@ -22,12 +22,22 @@ test("encodeDeepLinkValue matches Rust shared canonical encoding vectors", () =>
   assert.equal(encodeDeepLinkValue("a?b=c&d#e%f+g\"h<i"), "a%3Fb%3Dc%26d%23e%25f%2Bg%22h%3Ci");
 });
 
-test("serverQueryValue prefers trimmed label and falls back to full URL", () => {
+test("serverQueryValue prefers unique trimmed label and falls back to full URL", () => {
   assert.equal(serverQueryValue(null), null);
   assert.equal(serverQueryValue(undefined), null);
   assert.equal(serverQueryValue({ label: "  staging  ", url: "https://wt.example.com" }), "staging");
   assert.equal(serverQueryValue({ label: "   ", url: "https://wt.example.com:8443" }), "https://wt.example.com:8443");
   assert.equal(serverQueryValue({ label: null, url: "http://127.0.0.1:4100" }), "http://127.0.0.1:4100");
+  // Duplicate case-insensitive labels fall back to the unambiguous server URL.
+  const connA = { id: 1, label: "Staging", url: "https://a.example.com" };
+  const connB = { id: 2, label: "staging", url: "https://b.example.com" };
+  const connC = { id: 3, label: "Prod", url: "https://c.example.com" };
+  assert.equal(serverQueryValue(connA, [connA, connB, connC]), "https://a.example.com");
+  assert.equal(serverQueryValue(connB, [connA, connB, connC]), "https://b.example.com");
+  assert.equal(serverQueryValue(connC, [connA, connB, connC]), "Prod");
+  // A label colliding with another server's URL falls back to this server's URL.
+  const connD = { id: 4, label: "https://a.example.com", url: "https://d.example.com" };
+  assert.equal(serverQueryValue(connD, [connA, connD]), "https://d.example.com");
 });
 
 test("buildReviewDeepLink formats worktree, empty-tree, ref, commit, file, and server URLs", () => {

@@ -14,9 +14,19 @@ export type ServerProjectRow = { id: number; connection_id: number; repo_path: s
 // Mirrors the Rust `ServerConnection` row with its projects nested.
 export type ServerConnectionRow = { id: number; url: string; label: string | null; token: string; created_at: number; projects: ServerProjectRow[] };
 
-// Where a command runs: the local backend, or one server connection.
-export type RemoteSource = { kind: "local" } | { kind: "server"; connectionId: number; url: string; token: string };
+// Where a command runs: the local backend, one configured server connection,
+// or an explicitly selected server connection that is no longer registered.
+export type RemoteSource =
+  | { kind: "local" }
+  | { kind: "server"; connectionId: number; url: string; token: string }
+  | { kind: "unavailable"; connectionId: number; message: string };
 export type SourceResolver = (repoPath: string) => RemoteSource;
+
+export function sourceKeyOf(source: RemoteSource | null | undefined): string {
+  if (!source || source.kind === "local") return "local";
+  if (source.kind === "server") return `server:${source.connectionId}`;
+  return `unavailable:${source.connectionId}`;
+}
 
 const LOCAL: RemoteSource = { kind: "local" };
 
@@ -29,6 +39,9 @@ function serverSource(connection: ServerConnectionRow): RemoteSource {
 // invoke, whatever shape the transport answered with.
 export async function call<T>(command: string, args: Record<string, unknown> | undefined, source: RemoteSource): Promise<T> {
   if (source.kind === "local") return invoke<T>(command, args ?? {});
+  if (source.kind === "unavailable") {
+    throw { code: "server_unavailable", message: source.message } satisfies CommandError;
+  }
   const response = await fetch(`${source.url}/api/${command}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${source.token}` },
@@ -69,10 +82,27 @@ export function repoStateKey(repoPath: string, connectionId?: number | null): st
   return connectionId !== null && connectionId !== undefined ? `${connectionId}\0${repoPath}` : repoPath;
 }
 
+export function parseRepoStateKey(key: string): { connectionId: number | null; repoPath: string } {
+  const sep = key.indexOf("\0");
+  if (sep > 0) {
+    const id = Number(key.slice(0, sep));
+    if (Number.isInteger(id)) {
+      return { connectionId: id, repoPath: key.slice(sep + 1) };
+    }
+  }
+  return { connectionId: null, repoPath: key };
+}
+
 export function sourceForConnection(connectionId: number | null | undefined, connections: ServerConnectionRow[]): RemoteSource {
   if (connectionId === null || connectionId === undefined) return LOCAL;
   const connection = connections.find((candidate) => candidate.id === connectionId);
-  return connection ? serverSource(connection) : LOCAL;
+  return connection
+    ? serverSource(connection)
+    : {
+        kind: "unavailable",
+        connectionId,
+        message: "That server connection is no longer configured.",
+      };
 }
 
 // Every backend the app renders from: local first, then one source per
