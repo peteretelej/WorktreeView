@@ -29,7 +29,7 @@ export const STREAM_TOP_PADDING = 12;
 export const FILE_TOKEN_CHUNK_LINES = 1000;
 // A stream-card anchor click or a portal-thread focus lands the patch on
 // one row; the nonce lets repeated jumps to the same row retrigger.
-export type AnchorJump = { filePath: string; side: DisplaySide; line: number; nonce: number };
+export type AnchorJump = { filePath: string; side: DisplaySide; line: number; nonce: number; view?: "diff" | "file" };
 
 // Producer half of the anchor-jump protocol shared by the review and
 // history surfaces: selects the anchored file (preferring its row in the
@@ -517,7 +517,7 @@ function BaseBranchTree({ branches, value, onPick }: { branches: string[]; value
   </div>;
 }
 
-export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target, refs, base, scope, reversed, index, loading, selectedFile, patch, patchError, patchLoading, fileView, diffPrefs, diffToggles, comments, content, contentLoading, contentError, imageSrc, imageError, imageLoading, onEnsureContent, canBack, canForward, onHistoryBack, onHistoryForward, onBack, onBaseChange, onTargetChange, onPreset, onReverse, onFileView, onFile, panes, onPaneVisibility, branchAction, focusedCommentId, reviewRefreshTick, requestRefreshTick, paneWidth, onPaneWidthCommit, onPaneReset, filesWidth, onFilesWidthCommit, onFilesReset, paneTab, onPaneTab, readingPaneScale, onReadingPaneScale, canvas, externalJump, osOpenRepoKey, osOpenBlocked, onOsOpenFailure, resolveSource, readOnly }: { repoPath: string; repoName: string; liveWorktree?: Worktree; worktrees?: Worktree[]; target: ReviewTarget; refs: RefInventory; base: string; scope: ReviewScope; reversed: boolean; index: ReviewIndex | null; loading: boolean; selectedFile: ChangedFile | null; patch: FilePatch | null; patchError: string; patchLoading: boolean; fileView: ChangedFilesView; diffPrefs: DiffPreferences; diffToggles: React.ReactNode; comments: CommentsApi; content: FileContent | null; contentLoading: boolean; contentError: string; imageSrc: string | null; imageError: string; imageLoading: boolean; onEnsureContent: () => void; canBack: boolean; canForward: boolean; onHistoryBack: () => void; onHistoryForward: () => void; onBack: () => void; onBaseChange: (value: string) => void; onTargetChange: (target: ReviewTarget) => void; onPreset: (preset: WorktreeReviewPreset) => void; onReverse: () => void; onFileView: (view: ChangedFilesView) => void; onFile: (file: ChangedFile) => void; panes: { files: boolean; comments: boolean }; onPaneVisibility: (next: { files: boolean; comments: boolean }) => void; branchAction?: { ref: string; busy: boolean; run: () => void } | null; focusedCommentId: number | null; reviewRefreshTick: number; requestRefreshTick: number; paneWidth: number; onPaneWidthCommit: (width: number) => void; onPaneReset: () => void; filesWidth: number; onFilesWidthCommit: (width: number) => void; onFilesReset: () => void; paneTab: PaneTab; onPaneTab: (tab: PaneTab) => void; readingPaneScale: number; onReadingPaneScale: (direction: 1 | -1) => void; canvas?: CanvasPaneContext; externalJump?: { filePath: string; line: number; nonce: number } | null; osOpenRepoKey?: string | null; osOpenBlocked?: boolean; onOsOpenFailure?: () => void; resolveSource: SourceResolver; readOnly: boolean }) {
+export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target, refs, base, scope, reversed, index, loading, selectedFile, patch, patchError, patchLoading, fileView, diffPrefs, diffToggles, comments, content, contentLoading, contentError, imageSrc, imageError, imageLoading, onEnsureContent, canBack, canForward, onHistoryBack, onHistoryForward, onBack, onBaseChange, onTargetChange, onPreset, onReverse, onFileView, onFile, panes, onPaneVisibility, branchAction, focusedCommentId, reviewRefreshTick, requestRefreshTick, paneWidth, onPaneWidthCommit, onPaneReset, filesWidth, onFilesWidthCommit, onFilesReset, paneTab, onPaneTab, readingPaneScale, onReadingPaneScale, canvas, externalJump, deepLinkUrl, osOpenRepoKey, osOpenBlocked, onOsOpenFailure, resolveSource, readOnly }: { repoPath: string; repoName: string; liveWorktree?: Worktree; worktrees?: Worktree[]; target: ReviewTarget; refs: RefInventory; base: string; scope: ReviewScope; reversed: boolean; index: ReviewIndex | null; loading: boolean; selectedFile: ChangedFile | null; patch: FilePatch | null; patchError: string; patchLoading: boolean; fileView: ChangedFilesView; diffPrefs: DiffPreferences; diffToggles: React.ReactNode; comments: CommentsApi; content: FileContent | null; contentLoading: boolean; contentError: string; imageSrc: string | null; imageError: string; imageLoading: boolean; onEnsureContent: () => void; canBack: boolean; canForward: boolean; onHistoryBack: () => void; onHistoryForward: () => void; onBack: () => void; onBaseChange: (value: string) => void; onTargetChange: (target: ReviewTarget) => void; onPreset: (preset: WorktreeReviewPreset) => void; onReverse: () => void; onFileView: (view: ChangedFilesView) => void; onFile: (file: ChangedFile) => void; panes: { files: boolean; comments: boolean }; onPaneVisibility: (next: { files: boolean; comments: boolean }) => void; branchAction?: { ref: string; busy: boolean; run: () => void } | null; focusedCommentId: number | null; reviewRefreshTick: number; requestRefreshTick: number; paneWidth: number; onPaneWidthCommit: (width: number) => void; onPaneReset: () => void; filesWidth: number; onFilesWidthCommit: (width: number) => void; onFilesReset: () => void; paneTab: PaneTab; onPaneTab: (tab: PaneTab) => void; readingPaneScale: number; onReadingPaneScale: (direction: 1 | -1) => void; canvas?: CanvasPaneContext; externalJump?: { filePath: string; line: number; nonce: number; view?: "diff" | "file" } | null; deepLinkUrl?: string; osOpenRepoKey?: string | null; osOpenBlocked?: boolean; onOsOpenFailure?: () => void; resolveSource: SourceResolver; readOnly: boolean }) {
   // Side widths are display-capped against the measured body so both panes
   // plus a readable patch always fit; stored and dragged widths yield
   // proportionally instead of squeezing the diff pane out.
@@ -602,6 +602,7 @@ export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target
         {target.kind === "commit" ? <div className="scope-toggle" role="group" aria-label="Commit review preset"><button className={!target.defaultBaseAncestor && branchPreset && base === branchPreset && branchPreset !== commitPreset ? "active" : ""} type="button" disabled={target.defaultBaseAncestor || !branchPreset} onClick={() => onBaseChange(branchPreset)}>Branch so far</button><button className={base === commitPreset && commitPreset !== "empty-tree" ? "active" : ""} type="button" onClick={() => onBaseChange(commitPreset)}>This commit</button><button className={base === "empty-tree" ? "active" : ""} type="button" title="Every tracked file at this commit, with no diff" onClick={() => onBaseChange("empty-tree")}>All files</button></div> : target.kind === "worktree" ? <div className="scope-toggle" role="group" aria-label="Review scope"><button className={workingChangesActive ? "active" : ""} type="button" title="Only the uncommitted working-tree changes" onClick={() => onPreset("working")}>Working changes</button><button className={scope === "all" && !workingChangesActive ? "active" : ""} type="button" title="Everything against the base, uncommitted included" onClick={() => onPreset("all")}>All changes</button><button className={scope === "committed" && base !== workingBase ? "active" : ""} type="button" onClick={() => onPreset("committed")}>Committed only</button></div> : <span className="scope-fixed" aria-label="Review scope">Committed only</span>}
         <span className="bar-grow" />
         <span className="review-counts"><code>{index?.error ? "Review index unavailable" : index ? (base === "empty-tree" ? `${files.length} files` : `${files.length} files, +${index.additions} -${index.deletions}`) : "Loading review index..."}</code></span>
+        {deepLinkUrl && <CopyButton value={deepLinkUrl} label="Copy link to review" />}
         {comments.key && <button className="secondary-button" type="button" aria-label="Comment on review" title="Comment on review" onClick={() => comments.openComposer("review")}><MessageSquare size={13} /> Review</button>}
       </div>
       {comments.key && <ReviewRequestBar identityKey={comments.key} headSha={index && !index.error ? index.target_sha : ""} resolve={resolveSource} refreshTick={requestRefreshTick} />}
@@ -647,9 +648,9 @@ export function reviewBodyClass(panes: { files: boolean; comments: boolean }) {
 
 // A canvas document's reference lands like a comment anchor once its file
 // is selected: the jump shape is the same, so the patch pane consumes both.
-function externalJumpRefJump(externalJump: { filePath: string; line: number; nonce: number } | null | undefined, selectedFile: ChangedFile | null): AnchorJump | null {
+function externalJumpRefJump(externalJump: { filePath: string; line: number; nonce: number; view?: "diff" | "file" } | null | undefined, selectedFile: ChangedFile | null): AnchorJump | null {
   if (!externalJump || selectedFile?.path !== externalJump.filePath) return null;
-  return { filePath: externalJump.filePath, side: "RIGHT", line: externalJump.line, nonce: externalJump.nonce };
+  return { filePath: externalJump.filePath, side: "RIGHT", line: externalJump.line, nonce: externalJump.nonce, view: externalJump.view };
 }
 
 // A drag handle beside a pane: dragging updates the width live and
@@ -999,18 +1000,29 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
   const [pendingAnchor, setPendingAnchor] = useState<AnchorJump | null>(null);
   const consumedAnchorRef = useRef(0);
   const anchorFlashTimer = useRef(0);
+  const ensureContentRef = useRef(onEnsureContent);
+  ensureContentRef.current = onEnsureContent;
   useEffect(() => () => clearTimeout(anchorFlashTimer.current), []);
   useEffect(() => {
     if (!anchorJump || consumedAnchorRef.current === anchorJump.nonce) return;
     consumedAnchorRef.current = anchorJump.nonce;
     setPendingAnchor(anchorJump);
-    if (fileMode) setPatchView("diff");
+    if (anchorJump.view === "file") {
+      setPatchView("file");
+      ensureContentRef.current();
+    } else if (fileMode) {
+      setPatchView("diff");
+    }
   }, [anchorJump, fileMode]);
   useEffect(() => {
     if (!pendingAnchor || selectedFile?.path !== pendingAnchor.filePath) return;
+    if (pendingAnchor.view === "file" && (!fileMode || contentLoading || rows.length === 0)) return;
     const el = scrollRef.current;
     if (!el) return;
-    const row = el.querySelector(`.diff-line[data-side="${pendingAnchor.side}"][data-line="${pendingAnchor.line}"]`);
+    const selector = pendingAnchor.view === "file"
+      ? `.diff-line[data-file-line="${pendingAnchor.line}"]`
+      : `.diff-line[data-side="${pendingAnchor.side}"][data-line="${pendingAnchor.line}"]`;
+    const row = el.querySelector(selector);
     if (!(row instanceof HTMLElement)) return;
     const streamRow = row.closest(".stream-row");
     el.scrollTop = (streamRow instanceof HTMLElement ? streamRow : row).offsetTop - STREAM_TOP_PADDING;
@@ -1018,13 +1030,23 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
     clearTimeout(anchorFlashTimer.current);
     anchorFlashTimer.current = window.setTimeout(() => row.classList.remove("anchor-flash"), 1600);
     setPendingAnchor(null);
-  }, [pendingAnchor, rows, selectedFile?.path]);
+  }, [pendingAnchor, rows, selectedFile?.path, fileMode, contentLoading]);
 
   function expandGap(gap: PatchGap) {
     onEnsureContent();
     setExpandedGaps((current) => { const next = new Set(current); next.add(gap.id); return next; });
   }
-  useEffect(() => { setSelection(null); setTextSelection(null); setGutterChip(null); setComposeTarget(null); setPatchView("diff"); setExpandedGaps(new Set()); if (scrollRef.current) scrollRef.current.scrollTop = 0; }, [selectedFile?.path]);
+  useEffect(() => {
+    setSelection(null);
+    setTextSelection(null);
+    setGutterChip(null);
+    setComposeTarget(null);
+    if (!(anchorJump && anchorJump.filePath === selectedFile?.path && anchorJump.view === "file")) {
+      setPatchView("diff");
+    }
+    setExpandedGaps(new Set());
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [selectedFile?.path]);
   useEffect(() => {
     function read() {
       const next = textSelectionRange(paneRef.current);
@@ -1199,7 +1221,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
       target ? " commentable" : "",
       anchor ? selectedClass(anchor.side, anchor.number) : ""].join(" ");
     return <div key={`l${index}`} className="stream-row" data-index={index}>
-      <div className={lineClasses} data-side={target?.side} data-line={target?.number} onClick={target ? (event) => rowClick(target.side, target.number, event.shiftKey) : undefined} onMouseEnter={target ? () => extendDrag(target.side, target.number) : undefined}>
+      <div className={lineClasses} data-side={target?.side} data-line={target?.number} data-file-line={fileMode && line.newLine !== null ? line.newLine : undefined} onClick={target ? (event) => rowClick(target.side, target.number, event.shiftKey) : undefined} onMouseEnter={target ? () => extendDrag(target.side, target.number) : undefined}>
         {/* The file view shows one gutter; a second span would auto-flow the
             code into the grid's next row, under the number. */}
         {fileMode ? <span className="line-number">{line.newLine ?? ""}</span> : <>
@@ -1219,12 +1241,14 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
   // pane declines and points at the open/reveal actions instead.
   const capBody = rows.length > MAX_RENDERED_ROWS ? <Empty icon={<FileWarning size={24} />} title="File too large to render" detail={`This file has about ${rows.length.toLocaleString()} lines, past what WorktreeView renders so the app stays fast. Open it externally instead.`} action={onDiskWorktree && !osOpenBlocked ? <div className="cap-actions"><button className="secondary-button" type="button" onClick={() => openOnDisk(false)}><ExternalLink size={13} />Open in default app</button><button className="secondary-button" type="button" onClick={() => openOnDisk(true)}><FolderOpen size={13} />Reveal in file explorer</button></div> : undefined} /> : null;
   const streamPane = <div ref={scrollRef} className="patch-scroll"><div className={`hunk-list ${fileMode ? "file-view" : ""} ${split ? "split-layout" : ""} ${diffPrefs.lineWrap ? "wrap-lines" : ""}`}>{rows.map((row, index) => renderRow(row, index))}</div></div>;
-  return <section ref={paneRef} className="patch-pane" aria-label="File patch">{selectedFile && <div className="patch-heading"><code title={selectedFile.path}>{selectedFile.path}</code><span className="patch-heading-meta"><span>{selectedFile.status}</span><div className="patch-view-toggle" role="group" aria-label="Patch or full file view"><button type="button" className={patchView === "diff" ? "active" : ""} aria-pressed={patchView === "diff"} title="Diff view" onClick={() => setPatchView("diff")}>Diff</button><button type="button" className={patchView === "file" ? "active" : ""} aria-pressed={patchView === "file"} title="Full file view" onClick={() => { setPatchView("file"); onEnsureContent(); }}>File</button></div>{regions.length > 0 && <ChangeNav scrollRef={scrollRef} regions={regions} regionRows={regionRows} onStep={scrollToRegion} streamKey={`${selectedFile?.path ?? ""}:${patchView}:${rows.length}:${contentLines?.length ?? 0}`} />}{onDiskWorktree && !osOpenBlocked && <><button className="icon-button" type="button" aria-label="Open file" title="Open file" onClick={() => openOnDisk(false)}><ExternalLink size={13} /></button><button className="icon-button" type="button" aria-label="Reveal in file explorer" title="Reveal in file explorer" onClick={() => openOnDisk(true)}><FolderOpen size={13} /></button></>}{canComment && <button className="icon-button" type="button" aria-label="Comment on file" title="Comment on file" onClick={() => comments.openFileComposer(selectedFile.path)}><MessageSquare size={13} /></button>}</span></div>}{openError && <p className="patch-open-error" role="status">{openError}</p>}{comments.composer?.kind === "file" && selectedFile && comments.composer.filePath === selectedFile.path && <div className="comment-composer-panel"><p className="eyebrow">Comment on {selectedFile.path}</p><DraftComposer placeholder={`Comment on ${selectedFile.path}`} submitLabel="Comment" onSubmit={async ({ body, severity }) => { await comments.create({ body, severity, file_path: selectedFile.path, side: null, start_line: null, end_line: null, lines: [] }); comments.closeComposer(); }} onCancel={comments.closeComposer} /></div>}<div className="patch-body">{patchLoading ? <div className="patch-skeleton" aria-label="Loading patch"><i /><i /><i /><i /></div> : patchError ? <Empty icon={<FileDiff size={24} />} title="Patch not rendered" detail={patchError} /> : !selectedFile ? <Empty icon={<FileDiff size={24} />} title="Pick a file to review" detail="Choose one from Changed files and its diff opens here." /> : imageBody !== null ? imageBody : patch?.binary ? <Empty icon={<FileDiff size={24} />} title="Binary file changed" detail={selectedFile.path} /> : patch?.text === "" ? <Empty icon={<CircleDot size={24} />} title="No changes in this file" detail="The selected file has no renderable patch." /> : fileMode ? contentLoading ? <div className="patch-skeleton" aria-label="Loading file"><i /><i /><i /><i /></div> : contentError ? <Empty icon={<FileDiff size={24} />} title="File content unavailable" detail={contentError} /> : !content || content.binary ? <Empty icon={<FileDiff size={24} />} title="Binary file" detail="The full file view is unavailable for binary content." /> : rows.length === 0 ? <Empty icon={<CircleDot size={24} />} title="No file on this side" detail="The file does not exist on this side of the diff." /> : capBody ?? streamPane : hunks.length === 0 ? <pre className="patch-metadata"><code>{patch?.text}</code></pre> : capBody ?? streamPane}{streamReady() && fileMode && regions.length > 0 && <ChangeStrip scrollRef={scrollRef} regions={regions} regionRows={regionRows} onJump={scrollToRegion} streamKey={`${selectedFile?.path ?? ""}:${patchView}:${rows.length}`} />}</div></section>;
+  return <section ref={paneRef} className="patch-pane" aria-label="File patch">{selectedFile && <div className="patch-heading"><code title={selectedFile.path}>{selectedFile.path}</code><span className="patch-heading-meta"><span>{selectedFile.status}</span><div className="patch-view-toggle" role="group" aria-label="Patch or full file view"><button type="button" className={patchView === "diff" ? "active" : ""} aria-pressed={patchView === "diff"} title="Diff view" onClick={() => setPatchView("diff")}>Diff</button><button type="button" className={patchView === "file" ? "active" : ""} aria-pressed={patchView === "file"} title="Full file view" onClick={() => { setPatchView("file"); onEnsureContent(); }}>File</button></div>{regions.length > 0 && <ChangeNav scrollRef={scrollRef} regions={regions} regionRows={regionRows} onStep={scrollToRegion} streamKey={`${selectedFile?.path ?? ""}:${patchView}:${rows.length}:${contentLines?.length ?? 0}`} />}{onDiskWorktree && !osOpenBlocked && <><button className="icon-button" type="button" aria-label="Open file" title="Open file" onClick={() => openOnDisk(false)}><ExternalLink size={13} /></button><button className="icon-button" type="button" aria-label="Reveal in file explorer" title="Reveal in file explorer" onClick={() => openOnDisk(true)}><FolderOpen size={13} /></button></>}{canComment && <button className="icon-button" type="button" aria-label="Comment on file" title="Comment on file" onClick={() => comments.openFileComposer(selectedFile.path)}><MessageSquare size={13} /></button>}</span></div>}{openError && <p className="patch-open-error" role="status">{openError}</p>}{comments.composer?.kind === "file" && selectedFile && comments.composer.filePath === selectedFile.path && <div className="comment-composer-panel"><p className="eyebrow">Comment on {selectedFile.path}</p><DraftComposer placeholder={`Comment on ${selectedFile.path}`} submitLabel="Comment" onSubmit={async ({ body, severity }) => { await comments.create({ body, severity, file_path: selectedFile.path, side: null, start_line: null, end_line: null, lines: [] }); comments.closeComposer(); }} onCancel={comments.closeComposer} /></div>}<div className="patch-body">{!selectedFile ? <Empty icon={<FileDiff size={24} />} title="Pick a file to review" detail="Choose one from Changed files and its diff opens here." /> : imageBody !== null ? imageBody : fileMode ? contentLoading ? <div className="patch-skeleton" aria-label="Loading file"><i /><i /><i /><i /></div> : contentError ? <Empty icon={<FileDiff size={24} />} title="File content unavailable" detail={contentError} /> : !content || content.binary ? <Empty icon={<FileDiff size={24} />} title="Binary file" detail="The full file view is unavailable for binary content." /> : rows.length === 0 ? <Empty icon={<CircleDot size={24} />} title="No file on this side" detail="The file does not exist on this side of the diff." /> : capBody ?? streamPane : patchLoading ? <div className="patch-skeleton" aria-label="Loading patch"><i /><i /><i /><i /></div> : patchError ? <Empty icon={<FileDiff size={24} />} title="Patch not rendered" detail={patchError} /> : patch?.binary ? <Empty icon={<FileDiff size={24} />} title="Binary file changed" detail={selectedFile.path} /> : patch?.text === "" ? <Empty icon={<CircleDot size={24} />} title="No changes in this file" detail="The selected file has no renderable patch." /> : hunks.length === 0 ? <pre className="patch-metadata"><code>{patch?.text}</code></pre> : capBody ?? streamPane}{streamReady() && fileMode && regions.length > 0 && <ChangeStrip scrollRef={scrollRef} regions={regions} regionRows={regionRows} onJump={scrollToRegion} streamKey={`${selectedFile?.path ?? ""}:${patchView}:${rows.length}`} />}</div></section>;
 
   // The stream renders only when a file, patch, or file content is actually
   // present; every other body state above replaces it wholesale.
   function streamReady() {
-    return Boolean(selectedFile) && !patchLoading && !patchError && !patch?.binary && patch?.text !== "" && (fileMode ? !contentLoading && !contentError && content !== null && !content.binary && rows.length > 0 : hunks.length > 0);
+    if (!selectedFile) return false;
+    if (fileMode) return !contentLoading && !contentError && content !== null && !content.binary && rows.length > 0;
+    return !patchLoading && !patchError && !patch?.binary && patch?.text !== "" && hunks.length > 0;
   }
 }
 

@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildCanvasDeepLink,
+  buildReviewDeepLink,
+  buildThreadDeepLink,
+  encodeDeepLinkValue,
+  normalizeDeepLinkPath,
+  portalFiltersFromDeepLink,
+  serverQueryValue,
+  shouldProcessDeepLinkEvent,
+} from "./deepLink.ts";
+import { DEFAULT_PORTAL_FILTERS } from "./navigation.ts";
+
+test("encodeDeepLinkValue matches Rust shared canonical encoding vectors", () => {
+  assert.equal(
+    encodeDeepLinkValue(normalizeDeepLinkPath("C:\\My Repos (v2)\\app [1]|pipe")),
+    "C:/My%20Repos%20%28v2%29/app%20%5B1%5D%7Cpipe",
+  );
+  assert.equal(encodeDeepLinkValue("feat/c++"), "feat/c%2B%2B");
+  assert.equal(encodeDeepLinkValue("caf\u00E9"), "caf%C3%A9");
+  assert.equal(encodeDeepLinkValue("a?b=c&d#e%f+g\"h<i"), "a%3Fb%3Dc%26d%23e%25f%2Bg%22h%3Ci");
+});
+
+test("serverQueryValue prefers trimmed label and falls back to full URL", () => {
+  assert.equal(serverQueryValue(null), null);
+  assert.equal(serverQueryValue(undefined), null);
+  assert.equal(serverQueryValue({ label: "  staging  ", url: "https://wt.example.com" }), "staging");
+  assert.equal(serverQueryValue({ label: "   ", url: "https://wt.example.com:8443" }), "https://wt.example.com:8443");
+  assert.equal(serverQueryValue({ label: null, url: "http://127.0.0.1:4100" }), "http://127.0.0.1:4100");
+});
+
+test("buildReviewDeepLink formats worktree, empty-tree, ref, commit, file, and server URLs", () => {
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "C:\\My Repos (v2)\\app [1]|pipe",
+      worktreePath: "C:\\My Repos (v2)\\app [1]|pipe",
+      base: "main",
+      scope: "all",
+    }),
+    "worktreeview://review?path=C:/My%20Repos%20%28v2%29/app%20%5B1%5D%7Cpipe&base=main",
+  );
+
+  // empty-tree on a worktree requires explicit committed scope so Rust accepts it.
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "/repos/demo",
+      worktreePath: "/repos/demo",
+      base: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+      scope: "all",
+    }),
+    "worktreeview://review?path=/repos/demo&base=empty-tree&scope=committed",
+  );
+
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "/repos/demo",
+      worktreePath: "/repos/demo-wt",
+      base: "main",
+      scope: "working",
+      reversed: true,
+      file: "src\\app (v2).tsx",
+      line: 42,
+      view: "file",
+      server: "staging",
+    }),
+    "worktreeview://review?path=/repos/demo-wt&base=main&scope=working&reversed=1&file=src/app%20%28v2%29.tsx&line=42&view=file&server=staging",
+  );
+
+  // Ref and commit reviews omit default committed scope and default diff view.
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "/repos/demo",
+      base: "main",
+      targetRef: "feat/c++",
+      scope: "committed",
+      view: "diff",
+    }),
+    "worktreeview://review?path=/repos/demo&base=main&ref=feat/c%2B%2B",
+  );
+
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "/repos/demo",
+      base: "empty-tree",
+      commit: "abcdef1234567",
+      scope: "committed",
+    }),
+    "worktreeview://review?path=/repos/demo&base=empty-tree&commit=abcdef1234567",
+  );
+});
+
+test("buildThreadDeepLink and buildCanvasDeepLink format local and server URLs", () => {
+  assert.equal(buildThreadDeepLink(42), "worktreeview://thread/42");
+  assert.equal(buildThreadDeepLink(42, "staging"), "worktreeview://thread/42?server=staging");
+  assert.equal(
+    buildThreadDeepLink(42, "https://wt.example.com:8443"),
+    "worktreeview://thread/42?server=https://wt.example.com:8443",
+  );
+
+  assert.equal(buildCanvasDeepLink(7), "worktreeview://canvas/7");
+  assert.equal(buildCanvasDeepLink(7, "team server"), "worktreeview://canvas/7?server=team%20server");
+  assert.equal(buildCanvasDeepLink(7, "   "), "worktreeview://canvas/7");
+});
+
+test("portalFiltersFromDeepLink maps tab, repo, and validated state onto PortalFilters", () => {
+  assert.deepEqual(
+    portalFiltersFromDeepLink("inbox", null, "in_flight"),
+    { ...DEFAULT_PORTAL_FILTERS, category: "in_flight" },
+  );
+  assert.deepEqual(
+    portalFiltersFromDeepLink("inbox", null, "recent"),
+    { ...DEFAULT_PORTAL_FILTERS, category: "recent" },
+  );
+  assert.deepEqual(
+    portalFiltersFromDeepLink("inbox", null, "waiting_on_you"),
+    { ...DEFAULT_PORTAL_FILTERS, category: "waiting_on_you" },
+  );
+  assert.deepEqual(
+    portalFiltersFromDeepLink("inbox", null, "invalid"),
+    DEFAULT_PORTAL_FILTERS,
+  );
+
+  assert.deepEqual(
+    portalFiltersFromDeepLink("reviews", "/repos/demo", "no_request"),
+    { ...DEFAULT_PORTAL_FILTERS, reviewsProject: "/repos/demo", reviewsState: "no_request" },
+  );
+  assert.deepEqual(
+    portalFiltersFromDeepLink("threads", "/repos/demo", "resolved"),
+    { ...DEFAULT_PORTAL_FILTERS, threadsProject: "/repos/demo", threadsState: "resolved" },
+  );
+  assert.deepEqual(
+    portalFiltersFromDeepLink("activity", "/repos/demo", "ignored"),
+    { ...DEFAULT_PORTAL_FILTERS, activityProject: "/repos/demo" },
+  );
+});
+
+test("shouldProcessDeepLinkEvent enforces strict monotonic deduplication", () => {
+  assert.equal(shouldProcessDeepLinkEvent(0, 1), true);
+  assert.equal(shouldProcessDeepLinkEvent(1, 1), false);
+  assert.equal(shouldProcessDeepLinkEvent(2, 1), false);
+  assert.equal(shouldProcessDeepLinkEvent(2, 3), true);
+});
