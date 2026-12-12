@@ -45,17 +45,17 @@ pub(crate) fn has_scheme_prefix(raw: &str) -> bool {
 }
 
 // Bound untrusted CLI arguments before buffering or IPC while keeping
-// oversized inputs > MAX_URL_BYTES so parse_deep_link still rejects them.
+// oversized inputs > MAX_URL_BYTES and preserving raw control characters and
+// padding so parse_deep_link validates the original input before trimming.
 pub(crate) fn bound_ingress_url(raw: &str) -> String {
-    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
-    if trimmed.len() <= MAX_URL_BYTES {
-        return trimmed.to_string();
+    if raw.len() <= MAX_URL_BYTES {
+        return raw.to_string();
     }
     let mut end = MAX_URL_BYTES + 1;
-    while end < trimmed.len() && !trimmed.is_char_boundary(end) {
+    while end < raw.len() && !raw.is_char_boundary(end) {
         end += 1;
     }
-    trimmed[..end].to_string()
+    raw[..end].to_string()
 }
 
 // Extracts the last `worktreeview://` token from a launch argv while mirroring
@@ -875,13 +875,26 @@ async fn load_registered_repos(pool: &SqlitePool) -> Result<Vec<RegisteredRepo>,
         .map_err(Into::into)
 }
 
+fn server_paths_match(candidate: &str, stored: &str) -> bool {
+    let nc = normalize_path_slashes(candidate);
+    let ns = normalize_path_slashes(stored);
+    if is_windows_drive_path(&ns) {
+        nc.eq_ignore_ascii_case(&ns)
+    } else {
+        nc == ns
+    }
+}
+
 fn match_server_project<'a>(
     projects: &'a [crate::store::ServerProject],
     candidate: &str,
 ) -> Option<&'a str> {
+    if let Some(exact) = projects.iter().find(|project| project.repo_path == candidate) {
+        return Some(exact.repo_path.as_str());
+    }
     projects
         .iter()
-        .find(|project| local_paths_match(candidate, &project.repo_path))
+        .find(|project| server_paths_match(candidate, &project.repo_path))
         .map(|project| project.repo_path.as_str())
 }
 
@@ -936,18 +949,42 @@ async fn resolve_local_path_target(
     }
 
     if !is_remote_or_uri_path(path) {
-        for repo in repos.iter().filter(|repo| !repo.remote) {
-            let Ok(worktrees) = crate::commands::list_worktrees_local(Path::new(&repo.path)).await
-            else {
-                continue;
-            };
-            if let Some(worktree) = worktrees
-                .into_iter()
-                .find(|wt| local_paths_match(path, &wt.path))
-            {
+        let local_repos: Vec<String> = repos
+            .iter()
+            .filter(|repo| !repo.remote)
+            .map(|repo| repo.path.clone())
+            .collect();
+        if !local_repos.is_empty() {
+            let mut probes = tokio::task::JoinSet::new();
+            for (index, repo_path) in local_repos.into_iter().enumerate() {
+                probes.spawn(async move {
+                    let worktrees = crate::commands::list_worktrees_local(Path::new(&repo_path))
+                        .await
+                        .ok();
+                    (index, repo_path, worktrees)
+                });
+            }
+            let mut best_match: Option<(usize, String, String)> = None;
+            while let Some(joined) = probes.join_next().await {
+                let Ok((index, repo_path, Some(worktrees))) = joined else {
+                    continue;
+                };
+                if let Some(worktree) = worktrees
+                    .into_iter()
+                    .find(|wt| local_paths_match(path, &wt.path))
+                {
+                    if best_match
+                        .as_ref()
+                        .is_none_or(|(best_idx, _, _)| index < *best_idx)
+                    {
+                        best_match = Some((index, repo_path, worktree.path));
+                    }
+                }
+            }
+            if let Some((_, repo_path, worktree_path)) = best_match {
                 return Ok(LocalPathResolution::Matched(MatchedRepoTarget {
-                    repo_path: repo.path.clone(),
-                    worktree_path: Some(worktree.path),
+                    repo_path,
+                    worktree_path: Some(worktree_path),
                     remote: false,
                     pruned_recorded_key: None,
                     pruned_head_sha: None,
@@ -1008,10 +1045,9 @@ async fn resolve_local_path_target(
                 t.path = identity_key.clone();
                 t.identity()
             });
-            path == identity_key
-                || qualified
-                    .as_deref()
-                    .is_some_and(|q| remote_identities_match(path, q))
+            qualified
+                .as_deref()
+                .is_some_and(|q| remote_identities_match(path, q))
         } else {
             local_paths_match(path, &identity_key)
         };
@@ -1092,19 +1128,26 @@ async fn resolve_deep_link_in_pool_with_spawner(
         let connections = crate::store::list_server_connections_in_pool(pool).await?;
         let spec_trimmed = server_spec.trim();
         let spec_url = normalize_server_url(spec_trimmed);
-        let mut matches: Vec<_> = connections
-            .into_iter()
-            .filter(|conn| {
-                let label_match = conn
-                    .label
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|label| label.eq_ignore_ascii_case(spec_trimmed));
-                let url_match =
-                    spec_url.is_some() && normalize_server_url(&conn.url) == spec_url;
-                label_match || url_match
-            })
-            .collect();
+        let mut url_matches: Vec<_> = Vec::new();
+        let mut label_matches: Vec<_> = Vec::new();
+        for conn in connections {
+            let url_match = spec_url.is_some() && normalize_server_url(&conn.url) == spec_url;
+            let label_match = conn
+                .label
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|label| label.eq_ignore_ascii_case(spec_trimmed));
+            if url_match {
+                url_matches.push(conn);
+            } else if label_match {
+                label_matches.push(conn);
+            }
+        }
+        let mut matches = if !url_matches.is_empty() {
+            url_matches
+        } else {
+            label_matches
+        };
         if matches.is_empty() {
             return Ok(ResolvedDeepLink::Error {
                 message: sanitize(&format!(
@@ -1374,7 +1417,8 @@ async fn resolve_deep_link_in_pool_with_spawner(
                     if let Some(rev) = effective_commit.as_deref() {
                         refs_to_check.push(rev);
                     }
-                    match verify_local_refs(&target.repo_path, &refs_to_check).await {
+                    let verify_path = target.worktree_path.as_deref().unwrap_or(&target.repo_path);
+                    match verify_local_refs(verify_path, &refs_to_check).await {
                         Ok(Some(missing_ref)) => {
                             let target_summary =
                                 summarize_target("history", &target.repo_path, Some(&missing_ref));
@@ -1449,7 +1493,8 @@ async fn resolve_deep_link_in_pool_with_spawner(
                     if let Some(rev) = effective_commit.as_deref() {
                         refs_to_check.push(rev);
                     }
-                    match verify_local_refs(&target.repo_path, &refs_to_check).await {
+                    let verify_path = target.worktree_path.as_deref().unwrap_or(&target.repo_path);
+                    match verify_local_refs(verify_path, &refs_to_check).await {
                         Ok(Some(missing_ref)) => {
                             let target_summary =
                                 summarize_target("review", &target.repo_path, Some(&missing_ref));
@@ -2120,7 +2165,7 @@ mod tests {
             ResolvedDeepLink::Error { .. }
         ));
 
-        // Unregistered non-existent local path returns NeedsRepoConfirmation without spawning Git.
+        // Unregistered non-existent local path returns NeedsRepoConfirmation without inspecting the unregistered path.
         let unreg = "worktreeview://review?path=/definitely/does/not/exist/anywhere/repo";
         match resolve_deep_link_in_pool(&pool, unreg).await.unwrap() {
             ResolvedDeepLink::NeedsRepoConfirmation { path, raw_url, .. } => {
@@ -2566,5 +2611,150 @@ mod tests {
                 .unwrap();
         assert!(matches!(unknown_res, ResolvedDeepLink::Error { .. }));
         assert_eq!(fail_scripts.lock().unwrap().len(), 2);
+
+        // (d) Bare local path never matches a remote retrospected_surfaces row.
+        let bare_local = "worktreeview://review?path=/srv/demo-pruned";
+        let (zero_spawner2, zero_scripts2) = crate::git::batch_fake_spawner(vec![]);
+        let bare_res = resolve_deep_link_in_pool_with_spawner(&pool, bare_local, &zero_spawner2)
+            .await
+            .unwrap();
+        assert!(
+            matches!(bare_res, ResolvedDeepLink::NeedsRepoConfirmation { .. }),
+            "expected NeedsRepoConfirmation for bare local path, got {bare_res:?}"
+        );
+        assert_eq!(zero_scripts2.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn bound_ingress_url_preserves_control_chars_and_padded_length() {
+        let with_tab = "worktreeview://portal\t";
+        assert_eq!(bound_ingress_url(with_tab), with_tab);
+        assert!(parse_deep_link(&bound_ingress_url(with_tab)).is_err());
+
+        let padded_oversized = format!("{}worktreeview://portal", " ".repeat(MAX_URL_BYTES));
+        assert!(padded_oversized.len() > MAX_URL_BYTES);
+        let bounded = bound_ingress_url(&padded_oversized);
+        assert!(bounded.len() > MAX_URL_BYTES);
+        assert!(parse_deep_link(&bounded).is_err());
+    }
+
+    #[test]
+    fn match_server_project_respects_server_path_case_rules() {
+        let projects = vec![
+            crate::store::ServerProject {
+                id: 1,
+                connection_id: 1,
+                repo_path: "/srv/Team".into(),
+                pinned: false,
+                created_at: 1,
+            },
+            crate::store::ServerProject {
+                id: 2,
+                connection_id: 1,
+                repo_path: "/srv/team".into(),
+                pinned: false,
+                created_at: 2,
+            },
+            crate::store::ServerProject {
+                id: 3,
+                connection_id: 1,
+                repo_path: "C:\\Work\\App".into(),
+                pinned: false,
+                created_at: 3,
+            },
+        ];
+        assert_eq!(match_server_project(&projects, "/srv/team"), Some("/srv/team"));
+        assert_eq!(match_server_project(&projects, "/srv/Team"), Some("/srv/Team"));
+        assert_eq!(match_server_project(&projects, "/srv/team/"), Some("/srv/team"));
+        assert_eq!(match_server_project(&projects, "/srv/TEAM"), None);
+        assert_eq!(match_server_project(&projects, "c:/work/app"), Some("C:\\Work\\App"));
+    }
+
+    #[tokio::test]
+    async fn server_url_disambiguates_label_collision() {
+        let pool = test_pool().await;
+        let conn_url = crate::store::save_server_connection_in_pool(
+            &pool,
+            None,
+            "https://a.example",
+            Some("primary"),
+            "tok-1",
+        )
+        .await
+        .unwrap();
+        let _conn_label_collision = crate::store::save_server_connection_in_pool(
+            &pool,
+            None,
+            "https://b.example",
+            Some("https://a.example"),
+            "tok-2",
+        )
+        .await
+        .unwrap();
+
+        let res = resolve_deep_link_in_pool(
+            &pool,
+            "worktreeview://thread/42?server=https%3A%2F%2Fa.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res,
+            ResolvedDeepLink::OpenThread {
+                comment_id: 42,
+                connection_id: Some(conn_url.id),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_local_refs_uses_linked_worktree_for_worktree_local_refs() {
+        let pool = test_pool().await;
+        let repo = test_repo("deep-link-wt-ref");
+        let wt_dir = test_path("deep-link-wt-ref-wt");
+        test_git(
+            &repo,
+            &["worktree", "add", "-b", "wt-branch", wt_dir.to_str().unwrap()],
+        );
+        // Create a worktree-local ref (refs/worktree/*) that exists only in the linked worktree.
+        test_git(&wt_dir, &["update-ref", "refs/worktree/anchor", "HEAD"]);
+
+        let repo_canon = std::fs::canonicalize(&repo).unwrap();
+        let wt_canon = std::fs::canonicalize(&wt_dir).unwrap();
+        let repo_str = plain_path(&repo_canon).to_string_lossy().into_owned();
+        let wt_str = plain_path(&wt_canon).to_string_lossy().into_owned();
+        seed_repo(&pool, &repo_str).await;
+
+        let wt_url_path = encode_query_value(&wt_str.replace('\\', "/"));
+        let review_url = format!("worktreeview://review?path={wt_url_path}&base=refs/worktree/anchor");
+        let review_res = resolve_deep_link_in_pool(&pool, &review_url).await.unwrap();
+        assert!(
+            matches!(
+                review_res,
+                ResolvedDeepLink::OpenReview {
+                    ref base,
+                    worktree_path: Some(_),
+                    ..
+                } if base.as_deref() == Some("refs/worktree/anchor")
+            ),
+            "expected OpenReview using worktree-local ref, got {review_res:?}"
+        );
+
+        let history_url = format!("worktreeview://history?path={wt_url_path}&ref=refs/worktree/anchor");
+        let history_res = resolve_deep_link_in_pool(&pool, &history_url).await.unwrap();
+        assert!(
+            matches!(
+                history_res,
+                ResolvedDeepLink::OpenHistory {
+                    ref target_ref,
+                    worktree_path: Some(_),
+                    ..
+                } if target_ref.as_deref() == Some("refs/worktree/anchor")
+            ),
+            "expected OpenHistory using worktree-local ref, got {history_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
