@@ -1,7 +1,7 @@
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { MessageSquare } from "lucide-react";
 import { CommentStream, type CanvasPaneContext, type CommentsApi, type PaneTab } from "./comments.tsx";
-import { useCommitSummary, CommitRow, reviewBodyClass, FileIndexPane, PatchPane, PaneHandle, PaneRail, RefPicker, useAnchorJump, type AnchorJump, type DiffPreferences, type FileContent, type FilePatch, type ReviewIndex } from "./review";
+import { useCommitSummary, CommitRow, reviewBodyClass, FileIndexPane, PatchPane, PaneHandle, PaneRail, RefPicker, useAnchorJump, type DiffPreferences, type FileContent, type FilePatch, type ReviewIndex } from "./review";
 import { compactAge, shortAuthor, shortToken } from "./format";
 import { useLivePaneWidths, usePaneWidth } from "./ui";
 import { capPaneWidths } from "./panes.ts";
@@ -10,7 +10,7 @@ import type { ChangedFilesView } from "./settings";
 import type { SourceResolver } from "./remote.ts";
 
 export type CommitPage = { commits: CommitInfo[]; has_more: boolean };
-export type HistoryEntry = { repoPath: string; worktreePath?: string; startRef?: string; startPointLabel: string };
+export type HistoryEntry = { repoPath: string; worktreePath?: string; startRef?: string; startPointLabel: string; connectionId?: number | null };
 export type HistoryState = HistoryEntry & { commits: CommitInfo[]; hasMore: boolean; loading: boolean; error: string; errorCode?: string };
 
 
@@ -30,11 +30,10 @@ export function HistoryView({ history, historyRefs, index, loading, selectedComm
   // The quick look's diff is never reversed; stream anchors jump like the
   // review surface's.
   const files = index?.files ?? [];
-  const { anchorJump, openCommentAnchor } = useAnchorJump(false, selectedFile, files, onFile, comments);
+  const { anchorJump: patchAnchorJump, openCommentAnchor } = useAnchorJump(false, selectedFile, files, onFile, comments, externalJump);
   // Identities held for the memoized panes: an unrelated app update
   // reaches FileIndexPane and PatchPane with equal props and skips them.
   const collapseFiles = useCallback(() => onPaneVisibility({ files: false, comments: panes.comments }), [onPaneVisibility, panes.comments]);
-  const patchAnchorJump = useMemo<AnchorJump | null>(() => anchorJump ?? (externalJump && selectedFile?.path === externalJump.filePath ? { filePath: externalJump.filePath, side: "RIGHT", line: externalJump.line, nonce: externalJump.nonce, view: externalJump.view } : null), [anchorJump, externalJump, selectedFile?.path]);
   if (!selected) {
     return <section className="review-view" aria-label="Commit history">
       <header className="review-header">
@@ -51,7 +50,7 @@ export function HistoryView({ history, historyRefs, index, loading, selectedComm
         <div className="sha-row"><span title={selected.author}>{shortAuthor(selected.author)}</span><span>{compactAge(selected.date)}</span>{selected.refs.map((ref) => <code key={ref} title={ref}>{shortToken(ref)}</code>)}</div>
         {summary?.body && <p className="commit-body">{summary.body}</p>}
       </CommitRow>
-      <div className="review-subbar"><span className="review-counts"><code>Quick look: this commit's own changes vs {shortToken(quickBase)}; pick a base to open the full review.</code></span><span className="bar-grow" /><RefPicker id="history-base" label="Base" repoPath={history.repoPath} refs={allRefs} value={escalationDefault} exclude={[selected.sha]} onChange={onBasePick} />{diffToggles}</div>
+      <div className="review-subbar"><span className="review-counts"><code>Quick look: this commit's own changes vs {shortToken(quickBase)}; pick a base to open the full review.</code></span><span className="bar-grow" /><RefPicker id="history-base" label="Base" repoPath={history.repoPath} refs={allRefs} value={escalationDefault} exclude={[selected.sha]} resolve={resolveSource} onChange={onBasePick} />{diffToggles}</div>
     </header>
     <div ref={bodyRef} className={reviewBodyClass(panes)} style={{ ...(panes.files ? { "--files-col": `${shownFilesWidth}px` } : {}), ...(panes.comments ? { "--comments-col": `${shownPaneWidth}px` } : {}) } as React.CSSProperties}>
       {panes.files ? <FileIndexPane base={quickBase} index={index} loading={loading} selectedFile={selectedFile} view={fileView} onView={onFileView} onFile={onFile} onCollapse={collapseFiles} branchAction={branchAction} onReset={onFilesReset} /> : <PaneRail side="left" label="Changed files" onOpen={() => onPaneVisibility({ files: true, comments: panes.comments })} />}

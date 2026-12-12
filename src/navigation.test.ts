@@ -302,3 +302,22 @@ test("subscribe notifies on changes and unsubscribe stops notifications", () => 
   history.push({ kind: "settings" });
   assert.equal(changes, before);
 });
+
+test("sameAppLocation discriminates connectionId across review, commit-history, and portal locations", () => {
+  const localReview = reviewEntry({ identity: reviewIdentity({ repoPath: "/srv/demo", target: worktreeTarget("/srv/demo"), connectionId: null }) });
+  const serverReview = reviewEntry({ identity: reviewIdentity({ repoPath: "/srv/demo", target: worktreeTarget("/srv/demo"), connectionId: 2 }) });
+  const otherServerReview = reviewEntry({ identity: reviewIdentity({ repoPath: "/srv/demo", target: worktreeTarget("/srv/demo"), connectionId: 3 }) });
+  assert.equal(sameAppLocation(localReview, serverReview), false);
+  assert.equal(sameAppLocation(serverReview, otherServerReview), false);
+  assert.equal(sameAppLocation(serverReview, reviewEntry({ identity: reviewIdentity({ repoPath: "/srv/demo", target: worktreeTarget("/srv/demo"), connectionId: 2 }) })), true);
+
+  const localHistory: AppLocation = { kind: "commit-history", repoPath: "/srv/demo", startPointLabel: "main", startRef: "main", worktreePath: null, selectedCommit: null, selectedFile: null, connectionId: null };
+  const serverHistory: AppLocation = { ...localHistory, connectionId: 2 };
+  assert.equal(sameAppLocation(localHistory, serverHistory), false);
+  assert.equal(sameAppLocation(serverHistory, { ...localHistory, connectionId: 2 }), true);
+
+  const allPortal: AppLocation = { kind: "portal", tab: "reviews", filters: DEFAULT_PORTAL_FILTERS, connectionId: null };
+  const serverPortal: AppLocation = { kind: "portal", tab: "reviews", filters: DEFAULT_PORTAL_FILTERS, connectionId: 2 };
+  assert.equal(sameAppLocation(allPortal, serverPortal), false);
+  assert.equal(sameAppLocation(serverPortal, { kind: "portal", tab: "reviews", filters: DEFAULT_PORTAL_FILTERS, connectionId: 2 }), true);
+});

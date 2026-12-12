@@ -217,11 +217,11 @@ pub(crate) async fn list_worktrees_local(path: &Path) -> Result<Vec<Worktree>, C
     parse_worktrees(&stdout)
 }
 
-async fn list_worktrees_remote(target: &RemoteTarget) -> Result<Vec<Worktree>, CommandError> {
+pub(crate) async fn list_worktrees_remote(target: &RemoteTarget) -> Result<Vec<Worktree>, CommandError> {
     list_worktrees_remote_with(&crate::git::process_spawner(), target).await
 }
 
-async fn list_worktrees_remote_with(
+pub(crate) async fn list_worktrees_remote_with(
     spawner: &crate::git::Spawner,
     target: &RemoteTarget,
 ) -> Result<Vec<Worktree>, CommandError> {

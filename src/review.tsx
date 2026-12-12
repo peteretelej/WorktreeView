@@ -20,23 +20,31 @@ import { baseRefLabel, errorMessage, groupBaseRefs, shortToken, type BaseRefGrou
 import { unwrapLoad, type RemoteLoad } from "./remoteLoads";
 import { CopyButton, Empty, Pager, useLivePaneWidths, usePaneWidth } from "./ui";
 import { capPaneWidths } from "./panes.ts";
-import type { CommentSelection, DisplaySide, ReviewComment, ReviewKey } from "./comments";
-import { canonicalBaseSha, commentJumpTarget } from "./comments";
+import type { AnchorJump, CommentAnchorJump, CommentSelection, DisplaySide, ExternalAnchorJump, ReviewComment, ReviewKey } from "./comments";
+import { canonicalBaseSha, commentJumpTarget, nextCommentAnchorNonce, resolvePatchAnchorJump } from "./comments";
+export type { AnchorJump };
 
 export const BRANCH_PAGE_SIZE = 50;
 
 export const STREAM_TOP_PADDING = 12;
 export const FILE_TOKEN_CHUNK_LINES = 1000;
-// A stream-card anchor click or a portal-thread focus lands the patch on
-// one row; the nonce lets repeated jumps to the same row retrigger.
-export type AnchorJump = { filePath: string; side: DisplaySide; line: number; nonce: number; view?: "diff" | "file" };
 
 // Producer half of the anchor-jump protocol shared by the review and
 // history surfaces: selects the anchored file (preferring its row in the
-// review index so untracked files keep their identity) and records where
-// PatchPane should land. File-level comments only open the file.
-export function useAnchorJump(reversed: boolean, selectedFile: ChangedFile | null, files: ChangedFile[], onFile: (file: ChangedFile) => void, comments: CommentsApi): { anchorJump: AnchorJump | null; openCommentAnchor: (comment: ReviewComment) => void } {
-  const [anchorJump, setAnchorJump] = useState<AnchorJump | null>(null);
+// review index so untracked files keep their identity), records where
+// PatchPane should land, and lets any newer external jump (deep link or
+// Canvas code reference) supersede prior comment anchors immediately.
+export function useAnchorJump(reversed: boolean, selectedFile: ChangedFile | null, files: ChangedFile[], onFile: (file: ChangedFile) => void, comments: CommentsApi, externalJump?: ExternalAnchorJump | null): { anchorJump: AnchorJump | null; openCommentAnchor: (comment: ReviewComment) => void } {
+  const [commentAnchor, setCommentAnchor] = useState<CommentAnchorJump | null>(null);
+  const commentNonceRef = useRef(0);
+  const externalNonce = externalJump?.nonce ?? null;
+  const externalNonceRef = useRef<number | null>(externalNonce);
+  externalNonceRef.current = externalNonce;
+  useEffect(() => {
+    if (externalNonce !== null) {
+      setCommentAnchor((current) => (current && current.externalNonce !== externalNonce ? null : current));
+    }
+  }, [externalNonce]);
   function openCommentAnchor(comment: ReviewComment) {
     if (comment.file_path === null) return;
     if (selectedFile?.path !== comment.file_path) {
@@ -46,8 +54,16 @@ export function useAnchorJump(reversed: boolean, selectedFile: ChangedFile | nul
     const target = commentJumpTarget(comment, comments.statuses[comment.id] ?? null, reversed);
     if (!target) return;
     const filePath = comment.file_path;
-    setAnchorJump((current) => ({ filePath, side: target.side, line: target.line, nonce: (current?.nonce ?? 0) + 1 }));
+    commentNonceRef.current = nextCommentAnchorNonce(commentNonceRef.current);
+    setCommentAnchor({
+      jump: { filePath, side: target.side, line: target.line, nonce: commentNonceRef.current },
+      externalNonce: externalNonceRef.current,
+    });
   }
+  const anchorJump = useMemo(
+    () => resolvePatchAnchorJump(commentAnchor, externalJump, selectedFile?.path),
+    [commentAnchor, externalJump, selectedFile?.path],
+  );
   return { anchorJump, openCommentAnchor };
 }
 export type ReviewIndex = { files: ChangedFile[]; additions: number; deletions: number; base_sha: string; target_sha: string; error?: string; error_code?: string };
@@ -192,6 +208,7 @@ function tokenStyle(token: HighlightToken): React.CSSProperties | undefined {
 export function sameReview(left: ReviewIdentity | null, right: ReviewIdentity) {
   return left !== null
     && left.repoPath === right.repoPath
+    && (left.connectionId ?? null) === (right.connectionId ?? null)
     && left.base === right.base
     && sameReviewTarget(left.target, right.target)
     && left.scope === right.scope
@@ -200,7 +217,7 @@ export function sameReview(left: ReviewIdentity | null, right: ReviewIdentity) {
 
 export function patchIdentityOf(identity: ReviewIdentity, file: ChangedFile) {
   const target = identity.target;
-  return `${identity.repoPath}\0${target.kind === "ref" ? target.name : target.kind === "commit" ? target.sha : target.worktree.path}\0${identity.base}\0${identity.scope}\0${identity.reversed}\0${file.path}\0${file.untracked}`;
+  return `${identity.connectionId ?? ""}\0${identity.repoPath}\0${target.kind === "ref" ? target.name : target.kind === "commit" ? target.sha : target.worktree.path}\0${identity.base}\0${identity.scope}\0${identity.reversed}\0${file.path}\0${file.untracked}`;
 }
 const HASH_QUERY = /^[0-9a-f]{4,40}$/i;
 
@@ -247,15 +264,17 @@ export function RefPicker({ id, label, repoPath, refs, value, onChange, onCommit
 // visible and expands the body underneath it on demand.
 export function useCommitSummary(repoPath: string, sha: string | null, resolve: SourceResolver = () => ({ kind: "local" })) {
   const [detail, setDetail] = useState<CommitDetail | null>(null);
+  const source = resolve(repoPath);
+  const sourceKey = source.kind === "server" ? `server:${source.connectionId}` : "local";
   useEffect(() => {
     setDetail(null);
     if (!sha) return;
     let cancelled = false;
-    call<CommitDetail | RemoteLoad<CommitDetail>>("describe_commit", { path: repoPath, rev: sha }, resolve(repoPath))
+    call<CommitDetail | RemoteLoad<CommitDetail>>("describe_commit", { path: repoPath, rev: sha }, source)
       .then((payload) => { if (!cancelled) setDetail(unwrapLoad(payload).data); })
       .catch(() => { /* the known subject and short hash still render */ });
     return () => { cancelled = true; };
-  }, [repoPath, sha]);
+  }, [repoPath, sha, sourceKey]);
   return detail;
 }
 
@@ -280,13 +299,15 @@ export function CommitRow({ title, children }: { title: string; children: React.
 // server for server-backed projects.
 function ReviewRequestBar({ identityKey, headSha, resolve, refreshTick }: { identityKey: ReviewKey; headSha: string; resolve: SourceResolver; refreshTick: number }) {
   const source = resolve(identityKey.repoPath);
+  const sourceKey = source.kind === "server" ? `server:${source.connectionId}` : "local";
   const [rows, setRows] = useState<ReviewRequestRow[]>([]);
   const [formOpen, setFormOpen] = useState(false);
   const [error, setError] = useState("");
   const identityRef = useRef(identityKey);
   const sourceRef = useRef(source);
   const mountedTick = useRef(refreshTick);
-  useEffect(() => { identityRef.current = identityKey; sourceRef.current = source; });
+  identityRef.current = identityKey;
+  sourceRef.current = source;
   useEffect(() => {
     setError("");
     setFormOpen(false);
@@ -300,7 +321,7 @@ function ReviewRequestBar({ identityKey, headSha, resolve, refreshTick }: { iden
       }
     })();
     return () => { cancelled = true; };
-  }, [identityKey]);
+  }, [identityKey, sourceKey]);
   // One refetch per matching mutation (agent tool or human command) and
   // per streamed server change; failures keep the last payload, stale
   // rather than gone.
@@ -539,13 +560,12 @@ export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target
   const [compareOpen, setCompareOpen] = useState(false);
   const compareRef = useRef<HTMLDivElement | null>(null);
   // A stream card's anchor or a focused portal thread opens the anchored
-  // file in the patch and lands on the row; the pane consumes the jump
-  // once that row renders.
-  const { anchorJump, openCommentAnchor } = useAnchorJump(reversed, selectedFile, files, onFile, comments);
+  // file in the patch and lands on the row; newer external jumps (deep links
+  // or Canvas code references) supersede prior comment anchors immediately.
+  const { anchorJump: patchAnchorJump, openCommentAnchor } = useAnchorJump(reversed, selectedFile, files, onFile, comments, externalJump);
   // Identities held for the memoized panes: an unrelated app update
   // reaches FileIndexPane and PatchPane with equal props and skips them.
   const collapseFiles = useCallback(() => onPaneVisibility({ files: false, comments: panes.comments }), [onPaneVisibility, panes.comments]);
-  const patchAnchorJump = useMemo(() => anchorJump ?? externalJumpRefJump(externalJump, selectedFile), [anchorJump, externalJump, selectedFile?.path]);
   // readOnly only means "no local disk root here": a server-backed review
   // shows its files from the server host, so OS-open would aim at a path
   // that does not exist on this machine.
@@ -644,13 +664,6 @@ export function PaneRail({ side, label, onOpen }: { side: "left" | "right"; labe
 
 export function reviewBodyClass(panes: { files: boolean; comments: boolean }) {
   return ["review-body", panes.files ? "files-open" : "files-collapsed", panes.comments ? "" : "comments-collapsed"].filter(Boolean).join(" ");
-}
-
-// A canvas document's reference lands like a comment anchor once its file
-// is selected: the jump shape is the same, so the patch pane consumes both.
-function externalJumpRefJump(externalJump: { filePath: string; line: number; nonce: number; view?: "diff" | "file" } | null | undefined, selectedFile: ChangedFile | null): AnchorJump | null {
-  if (!externalJump || selectedFile?.path !== externalJump.filePath) return null;
-  return { filePath: externalJump.filePath, side: "RIGHT", line: externalJump.line, nonce: externalJump.nonce, view: externalJump.view };
 }
 
 // A drag handle beside a pane: dragging updates the width live and

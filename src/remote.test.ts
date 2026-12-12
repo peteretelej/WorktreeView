@@ -13,6 +13,7 @@ import {
   probeConnection,
   remoteErrorFrom,
   repoNameFromPath,
+  repoStateKey,
   resolveSource,
   sourceForConnection,
   type ServerConnectionRow,
@@ -43,6 +44,22 @@ const connections = [lab, home];
 test("resolveSource routes local paths first and falls back to local", () => {
   // A registered local repo wins even when a server maps the same path.
   assert.deepEqual(resolveSource("/local/demo", ["/local/demo", "/srv/demo"], connections), { kind: "local" });
+  assert.deepEqual(resolveSource("/srv/demo", ["/local/demo", "/srv/demo"], connections), { kind: "local" });
+  assert.deepEqual(resolveSource("/srv/demo", ["/local/demo", "/srv/demo"], connections, null), { kind: "local" });
+  // An explicit connectionId pins resolution to that server even when the same
+  // exact path is also registered locally or on another server.
+  assert.deepEqual(resolveSource("/srv/demo", ["/local/demo", "/srv/demo"], connections, 2), {
+    kind: "server",
+    connectionId: 2,
+    url: "http://lab.example.com:9887",
+    token: "tok-lab",
+  });
+  assert.deepEqual(resolveSource("/srv/demo", ["/local/demo", "/srv/demo"], connections, 3), {
+    kind: "server",
+    connectionId: 3,
+    url: "http://home:9887/",
+    token: "tok-home",
+  });
   // Server-backed paths resolve to their owning connection.
   assert.deepEqual(resolveSource("/srv/other", ["/local/demo"], connections), {
     kind: "server",
@@ -53,6 +70,14 @@ test("resolveSource routes local paths first and falls back to local", () => {
   // Unknown paths fall back to local so first-open behavior never changes.
   assert.deepEqual(resolveSource("/elsewhere", ["/local/demo"], connections), { kind: "local" });
   assert.deepEqual(resolveSource("/nowhere", [], connections), { kind: "local" });
+});
+
+test("repoStateKey disambiguates identical paths across local and server connections", () => {
+  assert.equal(repoStateKey("/srv/demo"), "/srv/demo");
+  assert.equal(repoStateKey("/srv/demo", null), "/srv/demo");
+  assert.equal(repoStateKey("/srv/demo", 2), "2\0/srv/demo");
+  assert.notEqual(repoStateKey("/srv/demo", null), repoStateKey("/srv/demo", 2));
+  assert.notEqual(repoStateKey("/srv/demo", 2), repoStateKey("/srv/demo", 3));
 });
 
 test("sourceForConnection maps ids to sources and null to local", () => {

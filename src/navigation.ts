@@ -19,7 +19,7 @@ export type ReviewTarget = { kind: "worktree"; worktree: Worktree } | { kind: "r
 // recordedKey marks a stand-in target (a gone worktree row reopened at its
 // recorded head) with the stored identity its comment session keys by.
 export type RecordedKey = { targetKey: string; targetKind: "worktree" | "head" };
-export type ReviewIdentity = { repoPath: string; base: string; target: ReviewTarget; scope: ReviewScope; reversed: boolean; originRef?: string; recordedKey?: RecordedKey };
+export type ReviewIdentity = { repoPath: string; base: string; target: ReviewTarget; scope: ReviewScope; reversed: boolean; originRef?: string; recordedKey?: RecordedKey; connectionId?: number | null };
 export type CommitInfo = { sha: string; subject: string; author: string; date: string; refs: string[]; parents: string[]; default_base_ancestor: boolean };
 // One describe_commit record: a rev (abbreviated hashes included) resolved to
 // its full SHA plus author, git's default formatted commit date, title, body,
@@ -60,7 +60,7 @@ export const DEFAULT_PORTAL_FILTERS: PortalFilters = {
 export type AppLocation =
   | { kind: "inbox" }
   | { kind: "settings" }
-  | { kind: "portal"; tab: PortalTab; filters: PortalFilters }
+  | { kind: "portal"; tab: PortalTab; filters: PortalFilters; connectionId?: number | null }
   // A portal thread detail keyed on its root comment id. connectionId
   // names the owning backend for a merged (server-tagged) thread; absent
   // or null reads the local store.
@@ -68,7 +68,7 @@ export type AppLocation =
   // focusedCommentId opens a review with one comment thread scrolled into
   // view and highlighted; null keeps the plain open.
   | { kind: "review"; identity: ReviewIdentity; selectedFile: ChangedFile | null; focusedCommentId: number | null }
-  | { kind: "commit-history"; repoPath: string; startPointLabel: string; startRef: string | null; worktreePath: string | null; selectedCommit: CommitInfo | null; selectedFile: ChangedFile | null };
+  | { kind: "commit-history"; repoPath: string; startPointLabel: string; startRef: string | null; worktreePath: string | null; selectedCommit: CommitInfo | null; selectedFile: ChangedFile | null; connectionId?: number | null };
 
 export type ReviewLocation = Extract<AppLocation, { kind: "review" }>;
 export type CommitHistoryLocation = Extract<AppLocation, { kind: "commit-history" }>;
@@ -89,6 +89,7 @@ export function sameAppLocation(left: AppLocation, right: AppLocation): boolean 
   if (left.kind !== right.kind) return false;
   if (left.kind === "portal" && right.kind === "portal") {
     return left.tab === right.tab
+      && (left.connectionId ?? null) === (right.connectionId ?? null)
       && left.filters.category === right.filters.category
       && left.filters.reviewsState === right.filters.reviewsState
       && left.filters.reviewsProject === right.filters.reviewsProject
@@ -105,6 +106,7 @@ export function sameAppLocation(left: AppLocation, right: AppLocation): boolean 
   }
   if (left.kind === "review" && right.kind === "review") {
     return left.identity.repoPath === right.identity.repoPath
+      && (left.identity.connectionId ?? null) === (right.identity.connectionId ?? null)
       && left.identity.base === right.identity.base
       && sameReviewTarget(left.identity.target, right.identity.target)
       && left.identity.scope === right.identity.scope
@@ -114,6 +116,7 @@ export function sameAppLocation(left: AppLocation, right: AppLocation): boolean 
   }
   if (left.kind === "commit-history" && right.kind === "commit-history") {
     return left.repoPath === right.repoPath
+      && (left.connectionId ?? null) === (right.connectionId ?? null)
       && left.startRef === right.startRef
       && left.worktreePath === right.worktreePath
       && (left.selectedCommit === null) === (right.selectedCommit === null)

@@ -899,9 +899,23 @@ enum LocalPathResolution {
     UnregisteredLocal,
 }
 
+fn trim_posix_trailing(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && !path.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn posix_paths_match(a: &str, b: &str) -> bool {
+    trim_posix_trailing(a) == trim_posix_trailing(b)
+}
+
 async fn resolve_local_path_target(
     pool: &SqlitePool,
     path: &str,
+    remote_spawner: &crate::git::Spawner,
 ) -> Result<LocalPathResolution, CommandError> {
     let repos = load_registered_repos(pool).await?;
     for repo in &repos {
@@ -938,6 +952,39 @@ async fn resolve_local_path_target(
                     pruned_recorded_key: None,
                     pruned_head_sha: None,
                 }));
+            }
+        }
+    } else if !is_windows_drive_path(path) {
+        // Only enumerate live worktrees on already-registered SSH remote repos
+        // with matching (user, host, port) so unregistered hosts never spawn ssh.
+        if let Ok(candidate_remote) = RemoteTarget::parse_identity(path) {
+            for repo in repos.iter().filter(|repo| repo.remote) {
+                let Ok(repo_remote) = RemoteTarget::parse_identity(&repo.path) else {
+                    continue;
+                };
+                if repo_remote.user != candidate_remote.user
+                    || repo_remote.host != candidate_remote.host
+                    || repo_remote.port != candidate_remote.port
+                {
+                    continue;
+                }
+                let Ok(worktrees) =
+                    crate::commands::list_worktrees_remote_with(remote_spawner, &repo_remote).await
+                else {
+                    continue;
+                };
+                if let Some(worktree) = worktrees
+                    .into_iter()
+                    .find(|wt| posix_paths_match(&candidate_remote.path, &wt.path))
+                {
+                    return Ok(LocalPathResolution::Matched(MatchedRepoTarget {
+                        repo_path: repo.path.clone(),
+                        worktree_path: Some(worktree.path),
+                        remote: true,
+                        pruned_recorded_key: None,
+                        pruned_head_sha: None,
+                    }));
+                }
             }
         }
     }
@@ -1022,6 +1069,14 @@ async fn verify_local_refs(
 pub(crate) async fn resolve_deep_link_in_pool(
     pool: &SqlitePool,
     raw: &str,
+) -> Result<ResolvedDeepLink, CommandError> {
+    resolve_deep_link_in_pool_with_spawner(pool, raw, &crate::git::process_spawner()).await
+}
+
+async fn resolve_deep_link_in_pool_with_spawner(
+    pool: &SqlitePool,
+    raw: &str,
+    remote_spawner: &crate::git::Spawner,
 ) -> Result<ResolvedDeepLink, CommandError> {
     let parsed = match parse_deep_link(raw) {
         Ok(parsed) => parsed,
@@ -1279,7 +1334,7 @@ pub(crate) async fn resolve_deep_link_in_pool(
                 Err(err) => Err(err),
             }
         }
-        ParsedRoute::Repo { path } => match resolve_local_path_target(pool, &path).await? {
+        ParsedRoute::Repo { path } => match resolve_local_path_target(pool, &path, remote_spawner).await? {
             LocalPathResolution::Matched(target) => Ok(ResolvedDeepLink::OpenRepo {
                 repo_path: target.repo_path,
                 connection_id: None,
@@ -1302,7 +1357,7 @@ pub(crate) async fn resolve_deep_link_in_pool(
             target_ref,
             commit,
             file,
-        } => match resolve_local_path_target(pool, &path).await? {
+        } => match resolve_local_path_target(pool, &path, remote_spawner).await? {
             LocalPathResolution::Matched(target) => {
                 let effective_commit = commit.or_else(|| {
                     if target_ref.is_none() {
@@ -1371,7 +1426,7 @@ pub(crate) async fn resolve_deep_link_in_pool(
             file,
             line,
             view,
-        } => match resolve_local_path_target(pool, &path).await? {
+        } => match resolve_local_path_target(pool, &path, remote_spawner).await? {
             LocalPathResolution::Matched(target) => {
                 let normalized_base = base.map(|b| canonical_base_sha(&b).to_string());
                 let effective_commit = commit.or_else(|| {
@@ -2335,5 +2390,181 @@ mod tests {
                 .unwrap(),
             ResolvedDeepLink::Error { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn resolves_registered_ssh_remote_linked_worktree_and_fails_closed_for_unregistered_hosts()
+    {
+        let pool = test_pool().await;
+        let registered_repo = "dev@host.example:/srv/demo";
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at) \
+             VALUES (?, 'demo', 1, 10, 10)",
+        )
+        .bind(registered_repo)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let registered_port_repo = "ssh://dev@host.example:2222/srv/custom";
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at) \
+             VALUES (?, 'custom', 1, 9, 9)",
+        )
+        .bind(registered_port_repo)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Seed a stale retrospected_surfaces row for /srv/demo-wt so we prove
+        // live remote worktree lookup wins over stale pruned fallback.
+        sqlx::query(
+            "INSERT INTO retrospected_surfaces (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at) \
+             VALUES (?, 'worktree', '/srv/demo-wt', 'feat', '', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 5)",
+        )
+        .bind(registered_repo)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO retrospected_surfaces (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at) \
+             VALUES (?, 'worktree', '/srv/demo-pruned', 'old-wt', '', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 4)",
+        )
+        .bind(registered_repo)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let porcelain = b"worktree /srv/demo\nHEAD 1111111111111111111111111111111111111111\nbranch refs/heads/main\n\nworktree /srv/demo-wt\nHEAD 2222222222222222222222222222222222222222\nbranch refs/heads/feat\n".to_vec();
+        let port_porcelain = b"worktree /srv/custom\nHEAD 3333333333333333333333333333333333333333\nbranch refs/heads/main\n\nworktree /srv/custom-wt\nHEAD 4444444444444444444444444444444444444444\nbranch refs/heads/fix\n".to_vec();
+
+        // (a) build_review_url round-trip resolves the live linked worktree of a registered SSH repo.
+        let emitted = build_review_url(registered_repo, "main", "/srv/demo-wt", "worktree");
+        let (spawner, scripts) =
+            crate::git::batch_fake_spawner(vec![vec![(0, porcelain.clone())]]);
+        let resolved = resolve_deep_link_in_pool_with_spawner(&pool, &emitted, &spawner)
+            .await
+            .unwrap();
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+        assert_eq!(
+            resolved,
+            ResolvedDeepLink::OpenReview {
+                repo_path: registered_repo.into(),
+                worktree_path: Some("/srv/demo-wt".into()),
+                connection_id: None,
+                base: Some("main".into()),
+                target_ref: None,
+                commit: None,
+                scope: None,
+                reversed: false,
+                file: None,
+                line: None,
+                view: None,
+                pruned_recorded_key: None,
+            }
+        );
+
+        // Non-default SSH port repo also round-trips cleanly.
+        let emitted_port =
+            build_review_url(registered_port_repo, "main", "/srv/custom-wt", "worktree");
+        let (spawner, scripts) =
+            crate::git::batch_fake_spawner(vec![vec![(0, port_porcelain)]]);
+        let resolved_port =
+            resolve_deep_link_in_pool_with_spawner(&pool, &emitted_port, &spawner)
+                .await
+                .unwrap();
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+        match resolved_port {
+            ResolvedDeepLink::OpenReview {
+                repo_path,
+                worktree_path,
+                pruned_recorded_key,
+                ..
+            } => {
+                assert_eq!(repo_path, registered_port_repo);
+                assert_eq!(worktree_path.as_deref(), Some("/srv/custom-wt"));
+                assert_eq!(pruned_recorded_key, None);
+            }
+            other => panic!("expected OpenReview for port remote worktree, got {other:?}"),
+        }
+
+        // (b) Unregistered hosts, mismatched users, mismatched ports, and non-SSH URIs
+        // fail closed with ZERO SSH spawns.
+        let (zero_spawner, zero_scripts) = crate::git::batch_fake_spawner(vec![]);
+        for hostile in [
+            "worktreeview://review?path=dev%40unregistered.example:/srv/demo-wt&base=main",
+            "worktreeview://review?path=other%40host.example:/srv/demo-wt&base=main",
+            "worktreeview://review?path=ssh://dev%40host.example:2299/srv/demo-wt&base=main",
+            "worktreeview://review?path=file:///etc/passwd",
+        ] {
+            let res = resolve_deep_link_in_pool_with_spawner(&pool, hostile, &zero_spawner)
+                .await
+                .unwrap();
+            assert!(
+                matches!(res, ResolvedDeepLink::Error { .. }),
+                "expected Error for {hostile}, got {res:?}"
+            );
+        }
+        assert_eq!(
+            zero_scripts.lock().unwrap().len(),
+            0,
+            "unregistered remote targets must never spawn ssh"
+        );
+
+        // (c1) When live lookup succeeds but misses (worktree was pruned), fall back cleanly to retrospected_surfaces.
+        let pruned_url = build_review_url(registered_repo, "main", "/srv/demo-pruned", "worktree");
+        let (spawner, scripts) =
+            crate::git::batch_fake_spawner(vec![vec![(0, porcelain)]]);
+        let pruned_res = resolve_deep_link_in_pool_with_spawner(&pool, &pruned_url, &spawner)
+            .await
+            .unwrap();
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+        match pruned_res {
+            ResolvedDeepLink::OpenReview {
+                repo_path,
+                worktree_path,
+                commit,
+                pruned_recorded_key,
+                ..
+            } => {
+                assert_eq!(repo_path, registered_repo);
+                assert_eq!(worktree_path, None);
+                assert_eq!(
+                    commit.as_deref(),
+                    Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                );
+                assert_eq!(
+                    pruned_recorded_key,
+                    Some(RecordedKeyPayload {
+                        target_key: "/srv/demo-pruned".into(),
+                        target_kind: "worktree".into(),
+                    })
+                );
+            }
+            other => panic!("expected pruned fallback OpenReview, got {other:?}"),
+        }
+
+        // (c2) When live remote lookup fails (host unreachable/error), retrospected_surfaces fallback still works,
+        // and an unknown path on the registered host returns Error.
+        let (fail_spawner, fail_scripts) =
+            crate::git::batch_fake_spawner(vec![vec![(128, Vec::new())], vec![(128, Vec::new())]]);
+        let offline_pruned =
+            resolve_deep_link_in_pool_with_spawner(&pool, &pruned_url, &fail_spawner)
+                .await
+                .unwrap();
+        assert!(matches!(
+            offline_pruned,
+            ResolvedDeepLink::OpenReview {
+                pruned_recorded_key: Some(_),
+                ..
+            }
+        ));
+        let unknown_on_host = build_review_url(registered_repo, "main", "/srv/unknown-wt", "worktree");
+        let unknown_res =
+            resolve_deep_link_in_pool_with_spawner(&pool, &unknown_on_host, &fail_spawner)
+                .await
+                .unwrap();
+        assert!(matches!(unknown_res, ResolvedDeepLink::Error { .. }));
+        assert_eq!(fail_scripts.lock().unwrap().len(), 2);
     }
 }

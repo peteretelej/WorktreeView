@@ -16,7 +16,9 @@ import {
   inlinePlacement,
   lineContent,
   logicalSide,
+  nextCommentAnchorNonce,
   quoteExcerpt,
+  resolvePatchAnchorJump,
   reviewKeyOf,
   runCommentAction,
   toPatchLines,
@@ -306,4 +308,51 @@ test("runCommentAction surfaces formatted errors and skips onSuccess on rejectio
   assert.equal(succeeded, 0);
   assert.deepEqual(busyStates, [true, false]);
   assert.deepEqual(errors, ["", "Repository storage is unavailable."]);
+});
+
+test("resolvePatchAnchorJump lets newer external jumps supersede comment anchors without nonce collision", () => {
+  const commentNonce1 = nextCommentAnchorNonce(0);
+  const commentNonce2 = nextCommentAnchorNonce(commentNonce1);
+  assert.equal(commentNonce1, -1);
+  assert.equal(commentNonce2, -2);
+
+  // Initial comment anchor wins when no external jump exists.
+  const commentJump1 = {
+    jump: { filePath: "src/a.ts", side: "RIGHT" as const, line: 10, nonce: commentNonce1 },
+    externalNonce: null,
+  };
+  assert.deepEqual(resolvePatchAnchorJump(commentJump1, null, "src/a.ts"), commentJump1.jump);
+
+  // A subsequent deep-link or Canvas external jump supersedes the prior comment
+  // anchor immediately, even before any effect clears comment state.
+  const deepLinkJump = { filePath: "src/b.ts", line: 42, view: "file" as const, nonce: 1001 };
+  // Before selectedFile switches to src/b.ts, stale comment anchor must not shadow it.
+  assert.equal(resolvePatchAnchorJump(commentJump1, deepLinkJump, "src/a.ts"), null);
+  // Once src/b.ts is selected, the deep-link jump lands with view="file".
+  assert.deepEqual(resolvePatchAnchorJump(commentJump1, deepLinkJump, "src/b.ts"), {
+    filePath: "src/b.ts",
+    side: "RIGHT",
+    line: 42,
+    view: "file",
+    nonce: 1001,
+  });
+
+  // A later comment anchor click while deepLinkJump (nonce 1001) is still held
+  // wins over that older external jump and uses a distinct negative nonce.
+  const commentJump2 = {
+    jump: { filePath: "src/a.ts", side: "LEFT" as const, line: 7, nonce: commentNonce2 },
+    externalNonce: deepLinkJump.nonce,
+  };
+  assert.deepEqual(resolvePatchAnchorJump(commentJump2, deepLinkJump, "src/a.ts"), commentJump2.jump);
+  assert.notEqual(commentJump2.jump.nonce, deepLinkJump.nonce);
+
+  // Another external jump with a newer nonce supersedes commentJump2 again.
+  const canvasJump = { filePath: "src/a.ts", line: 99, nonce: 1002 };
+  assert.deepEqual(resolvePatchAnchorJump(commentJump2, canvasJump, "src/a.ts"), {
+    filePath: "src/a.ts",
+    side: "RIGHT",
+    line: 99,
+    view: undefined,
+    nonce: 1002,
+  });
 });
