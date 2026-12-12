@@ -87,9 +87,14 @@ test("remote branch rows read as origin/name and gone labels stay short", () => 
   assert.equal(goneRemote.label, "origin/old");
 });
 
-test("worktree keys normalize separators for pin comparison", () => {
+test("worktree keys normalize Windows separators while keeping POSIX backslashes distinct", () => {
   assert.equal(worktreeKey("C:\\repos\\demo"), worktreeKey("C:/repos/demo"));
+  assert.equal(worktreeKey("\\\\?\\C:\\repos\\demo"), worktreeKey("C:/repos/demo"));
+  assert.equal(worktreeKey("\\\\server\\share\\demo"), "//server/share/demo");
+  assert.equal(worktreeKey("\\\\server\\share\\demo"), worktreeKey("//server/share/demo"));
   assert.equal(worktreeKey("/tmp/repo"), "/tmp/repo");
+  assert.equal(worktreeKey("/tmp/a\\b"), "/tmp/a\\b");
+  assert.notEqual(worktreeKey("/tmp/a\\b"), worktreeKey("/tmp/a/b"));
 });
 
 test("open-on-disk root prefers the owning checkout and falls back to the repo", () => {

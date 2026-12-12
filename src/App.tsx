@@ -288,6 +288,7 @@ function App() {
   const startupHydratedRef = useRef<Promise<void>>(Promise.resolve());
   const lastDeepLinkIdRef = useRef(0);
   const deepLinkDispatchGenRef = useRef(0);
+  const deepLinkNavDepthRef = useRef(0);
   const deepLinkNonceRef = useRef(0);
   const attentionGenerationRef = useRef(0);
   const reviewSessionRef = useRef(0);
@@ -310,6 +311,17 @@ function App() {
   function updatePendingDeepLinkFetch(next: { id: number; repoPath: string; connectionId: number | null; missingRef: string; rawUrl: string; targetSummary: string; busy: boolean } | null) {
     pendingDeepLinkFetchIdRef.current = next?.id ?? 0;
     setPendingDeepLinkFetch(next);
+  }
+  function invalidateDeepLinkDispatch() {
+    if (deepLinkNavDepthRef.current === 0) ++deepLinkDispatchGenRef.current;
+  }
+  function runDeepLinkNav<T>(fn: () => T): T {
+    deepLinkNavDepthRef.current += 1;
+    try {
+      return fn();
+    } finally {
+      deepLinkNavDepthRef.current -= 1;
+    }
   }
   const canvasDocsNonce = useRef(0);
   // When each project's local overview data was last re-read, in epoch
@@ -1229,6 +1241,7 @@ function App() {
   }
 
   async function openReview(target: ReviewTarget, repoPath = activeRepoPath, preset?: { base?: string; scope?: ReviewScope; reversed?: boolean; recordedKey?: RecordedKey; connectionId?: number | null }, originRef?: string, focusedCommentId: number | null = null) {
+    invalidateDeepLinkDispatch();
     const session = ++reviewSessionRef.current;
     reviewIndexSessionRef.current = 0;
     const nextScope = preset?.scope ?? (target.kind === "worktree" ? scope : "committed");
@@ -1559,7 +1572,7 @@ function App() {
   }
 
   // The inbox pane is the project overview: activating a repository lands there.
-  function activateRepo(repo: Repo) { selectActiveRepo(repo.path, repo.connectionId ?? null); goInbox(); }
+  function activateRepo(repo: Repo) { invalidateDeepLinkDispatch(); selectActiveRepo(repo.path, repo.connectionId ?? null); goInbox(); }
   // Worktree review presets pick a view, not just a scope: working changes
   // pin the base to the checked-out branch tip, the other two restore the
   // review's default base when the working preset replaced it and keep a
@@ -1639,7 +1652,7 @@ function App() {
     await fetchProjectRemotes(entry.repoPath, entry.connectionId);
     await loadHistorySurface(entry);
   }
-  function openSettings() { nav.push({ kind: "settings" }); }
+  function openSettings() { invalidateDeepLinkDispatch(); nav.push({ kind: "settings" }); }
   async function reloadConnections() {
     try { setConnections(await listServerConnections()); } catch (error) { setOperationError(errorMessage(error)); }
   }
@@ -1698,7 +1711,8 @@ function App() {
       setMarkingSeen(false);
     }
   }
-  function goInbox() { nav.push({ kind: "inbox" }); }
+  function goInbox() { invalidateDeepLinkDispatch(); nav.push({ kind: "inbox" }); }
+  function openPortal(entry: Extract<AppLocation, { kind: "portal" }>) { invalidateDeepLinkDispatch(); nav.push(entry); }
   // Opening a queue or portal row lands on the review it points at: the
   // live worktree review when the surface still exists, otherwise the
   // recorded head as a commit review against the request's base. The
@@ -1734,6 +1748,7 @@ function App() {
     openReviewIdentity(row, focusedCommentId);
   }
   function openPortalThread(commentId: number, connectionId: number | null = threadLocation?.connectionId ?? null) {
+    invalidateDeepLinkDispatch();
     nav.push({ kind: "thread", commentId, connectionId });
   }
 
@@ -1939,11 +1954,13 @@ function App() {
 
     switch (result.kind) {
       case "open_repo":
-        selectActiveRepo(result.repo_path, result.connection_id);
+        runDeepLinkNav(() => {
+          selectActiveRepo(result.repo_path, result.connection_id);
+          goInbox();
+        });
         if (result.connection_id !== null) {
           void ensureRepoWorktrees(result.repo_path, result.connection_id).catch(() => undefined);
         }
-        goInbox();
         return;
       case "open_review": {
         let target: ReviewTarget;
@@ -1996,8 +2013,10 @@ function App() {
             preset.scope = "all";
           }
         }
-        selectActiveRepo(result.repo_path, result.connection_id);
-        void openReview(target, result.repo_path, preset);
+        runDeepLinkNav(() => {
+          selectActiveRepo(result.repo_path, result.connection_id);
+          void openReview(target, result.repo_path, preset);
+        });
         const reviewSession = reviewSessionRef.current;
         activeDeepLinkReviewRef.current = {
           session: reviewSession,
@@ -2034,7 +2053,9 @@ function App() {
           targetSummary: `history for ${result.repo_path}`,
         };
         setHistory(null);
-        openHistoryEntry({ repoPath: result.repo_path, startPointLabel, startRef, worktreePath, connectionId: result.connection_id });
+        runDeepLinkNav(() => {
+          openHistoryEntry({ repoPath: result.repo_path, startPointLabel, startRef, worktreePath, connectionId: result.connection_id });
+        });
         if (result.commit || result.file) {
           updatePendingHistorySelect({
             id: nextDeepLinkNonce(),
@@ -2062,7 +2083,9 @@ function App() {
           }
           if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
         }
-        openPortalThread(result.comment_id, result.connection_id);
+        runDeepLinkNav(() => {
+          openPortalThread(result.comment_id, result.connection_id);
+        });
         return;
       }
       case "open_canvas": {
@@ -2088,7 +2111,7 @@ function App() {
               ? await ensureRepoWorktrees(doc.repo_path, null, doc.target_key)
               : undefined;
             if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
-            if (openCanvasDoc(doc, null, undefined, null, worktrees)) {
+            if (runDeepLinkNav(() => openCanvasDoc(doc, null, undefined, null, worktrees))) {
               revealCanvasDoc(doc.id, doc.repo_path, null);
             }
           } catch (error) {
@@ -2125,7 +2148,7 @@ function App() {
               }
               if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
             }
-            if (openCanvasDoc(doc, null, undefined, result.connection_id, worktrees, detail.head_sha)) {
+            if (runDeepLinkNav(() => openCanvasDoc(doc, null, undefined, result.connection_id, worktrees, detail.head_sha))) {
               revealCanvasDoc(doc.id, doc.repo_path, result.connection_id);
             }
           } catch (error) {
@@ -2154,13 +2177,15 @@ function App() {
             }
             if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
           }
-          openReviewIdentity({
-            repo_path: result.repo_path,
-            base_sha: result.base_sha,
-            target_key: result.target_key,
-            target_kind: result.target_kind,
-            head_sha: result.head_sha,
-          }, null, null, worktrees);
+          runDeepLinkNav(() => {
+            openReviewIdentity({
+              repo_path: result.repo_path!,
+              base_sha: result.base_sha!,
+              target_key: result.target_key!,
+              target_kind: result.target_kind!,
+              head_sha: result.head_sha,
+            }, null, null, worktrees);
+          });
           return;
         }
         const source = sourceForConnection(result.connection_id, connectionsRef.current);
@@ -2178,7 +2203,9 @@ function App() {
               }
               if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
             }
-            openReviewIdentity(queued, null, result.connection_id, worktrees);
+            runDeepLinkNav(() => {
+              openReviewIdentity(queued, null, result.connection_id, worktrees);
+            });
             return;
           }
           const reviews = await call<PortalReviewRow[]>("list_portal_reviews", { repoPath: null, stateFilter: null, search: null }, source);
@@ -2224,13 +2251,15 @@ function App() {
             }
             if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
           }
-          openReviewIdentity({
-            repo_path: matched.repo_path,
-            base_sha: matched.base_sha,
-            target_key: matched.target_key,
-            target_kind: matched.target_kind,
-            head_sha: matched.head_sha,
-          }, null, result.connection_id, worktrees);
+          runDeepLinkNav(() => {
+            openReviewIdentity({
+              repo_path: matched.repo_path,
+              base_sha: matched.base_sha,
+              target_key: matched.target_key,
+              target_kind: matched.target_kind,
+              head_sha: matched.head_sha,
+            }, null, result.connection_id, worktrees);
+          });
         } catch (error) {
           if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
         }
@@ -2243,8 +2272,10 @@ function App() {
         updatePendingDeepLinkConfirm({ id: nextDeepLinkNonce(), path: result.path, rawUrl: result.raw_url, targetSummary: result.target_summary, busy: false });
         return;
       case "needs_fetch":
-        selectActiveRepo(result.repo_path, null);
-        goInbox();
+        runDeepLinkNav(() => {
+          selectActiveRepo(result.repo_path, null);
+          goInbox();
+        });
         updatePendingDeepLinkFetch({ id: nextDeepLinkNonce(), repoPath: result.repo_path, connectionId: null, missingRef: result.missing_ref, rawUrl: result.raw_url, targetSummary: result.target_summary, busy: false });
         return;
       case "error":
@@ -2281,13 +2312,18 @@ function App() {
       const worktrees = load.data ?? [];
       setRepos((current) => current.map((item) => item.path === repo.path ? { ...item, worktrees } : item));
       reposRef.current = reposRef.current.map((item) => item.path === repo.path && (item.connectionId ?? null) === null ? { ...item, worktrees } : item);
-      if (!stillOwns()) return;
+      if (!stillOwns()) {
+        if (pendingDeepLinkConfirmIdRef.current === confirmId) updatePendingDeepLinkConfirm(null);
+        return;
+      }
       updatePendingDeepLinkConfirm(null);
       await handleDeepLinkUrl(pending.rawUrl);
     } catch (error) {
       if (stillOwns()) {
         updatePendingDeepLinkConfirm(null);
         setOperationError(errorMessage(error));
+      } else if (mountedRef.current && pendingDeepLinkConfirmIdRef.current === confirmId) {
+        updatePendingDeepLinkConfirm(null);
       }
     }
   }
@@ -2301,13 +2337,19 @@ function App() {
     const ok = await fetchProjectRemotes(pending.repoPath, pending.connectionId, (message) => {
       if (stillOwns()) setOperationError(message);
     });
-    if (!stillOwns()) return;
+    if (!stillOwns()) {
+      if (mountedRef.current && pendingDeepLinkFetchIdRef.current === fetchId) updatePendingDeepLinkFetch(null);
+      return;
+    }
     if (!ok) {
       setPendingDeepLinkFetch((current) => current && current.id === fetchId ? { ...current, busy: false } : current);
       return;
     }
     await relistProject(pending.repoPath, pending.connectionId);
-    if (!stillOwns()) return;
+    if (!stillOwns()) {
+      if (mountedRef.current && pendingDeepLinkFetchIdRef.current === fetchId) updatePendingDeepLinkFetch(null);
+      return;
+    }
     setHistory(null);
     updatePendingDeepLinkFetch(null);
     await handleDeepLinkUrl(pending.rawUrl);
@@ -2336,8 +2378,8 @@ function App() {
       canCopyLink: connId === null || serverLabel !== null,
     };
   }
-  function navigate(delta: number) { if (delta < 0) nav.back(); else nav.forward(); }
-  function handleReviewBack() { const previous = nav.peekBack(); if (previous?.kind === "commit-history" || previous?.kind === "portal" || previous?.kind === "thread") nav.back(); else goInbox(); }
+  function navigate(delta: number) { invalidateDeepLinkDispatch(); if (delta < 0) nav.back(); else nav.forward(); }
+  function handleReviewBack() { invalidateDeepLinkDispatch(); const previous = nav.peekBack(); if (previous?.kind === "commit-history" || previous?.kind === "portal" || previous?.kind === "thread") nav.back(); else goInbox(); }
   function selectHistoryCommit(commit: CommitInfo) {
     const current = nav.current();
     if (current.kind !== "commit-history") return;
@@ -2356,7 +2398,7 @@ function App() {
     if (current.kind === "review") changeReviewSetting(commit.sha);
     else if (current.kind === "commit-history" && current.selectedCommit) void openReview(commitTargetOf(current.selectedCommit), current.repoPath, { base: commit.sha, connectionId: current.connectionId ?? null }, current.startRef ?? undefined);
   }
-  function openHistoryEntry(entry: HistoryEntry) { nav.push({ kind: "commit-history", repoPath: entry.repoPath, startPointLabel: entry.startPointLabel, startRef: entry.startRef ?? null, worktreePath: entry.worktreePath ?? null, selectedCommit: null, selectedFile: null, connectionId: entry.connectionId ?? null }); }
+  function openHistoryEntry(entry: HistoryEntry) { invalidateDeepLinkDispatch(); nav.push({ kind: "commit-history", repoPath: entry.repoPath, startPointLabel: entry.startPointLabel, startRef: entry.startRef ?? null, worktreePath: entry.worktreePath ?? null, selectedCommit: null, selectedFile: null, connectionId: entry.connectionId ?? null }); }
   async function loadHistorySurface(entry: HistoryEntry) {
     const generation = ++historyGenerationRef.current;
     setHistory({ ...entry, commits: [], hasMore: false, loading: true, error: "" });
@@ -2674,7 +2716,7 @@ function App() {
 <FolderGit2 size={15} />
 <span>Projects</span>
 </button>
-<button className={`nav-tab ${portalLocation ? "active" : ""}`} type="button" aria-label={`Pulse, ${attentionCount} ${attentionCount === 1 ? "item" : "items"}`} aria-current={portalLocation ? "page" : undefined} onClick={() => nav.push({ kind: "portal", tab: "inbox", filters: DEFAULT_PORTAL_FILTERS })}>
+<button className={`nav-tab ${portalLocation ? "active" : ""}`} type="button" aria-label={`Pulse, ${attentionCount} ${attentionCount === 1 ? "item" : "items"}`} aria-current={portalLocation ? "page" : undefined} onClick={() => openPortal({ kind: "portal", tab: "inbox", filters: DEFAULT_PORTAL_FILTERS })}>
 <Inbox size={15} />
 <span>Pulse</span>{attentionCount > 0 && <span className="nav-tab-count" aria-hidden="true">{attentionCount > 99 ? "99+" : attentionCount}</span>}</button>
 </div>
@@ -2752,17 +2794,17 @@ function App() {
 </div>
 </aside>
 <section className="workspace">
-<div className="live-error" role="status" aria-live="polite">{statusMessage}</div>{operationError && <div className="operation-error" role="status"><span className="operation-error-message">{operationError}</span><button className="error-dismiss" type="button" aria-label="Dismiss error" title="Dismiss" onClick={() => setOperationError("")}><X size={12} /></button></div>}{pendingDeepLinkConfirm && <div className="deep-link-banner" role="region" aria-label="Deep link repository confirmation"><div className="deep-link-banner-copy"><strong>Open unregistered repository?</strong><span>This link targets {pendingDeepLinkConfirm.targetSummary}: <code>{pendingDeepLinkConfirm.path}</code></span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => void confirmDeepLinkRepo()}>{pendingDeepLinkConfirm.busy ? "Adding..." : "Add repository & open"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => updatePendingDeepLinkConfirm(null)}>Cancel</button></div></div>}{pendingDeepLinkFetch && <div className="deep-link-banner" role="region" aria-label="Deep link fetch recovery"><div className="deep-link-banner-copy"><strong>Ref not found locally</strong><span>Could not resolve <code>{pendingDeepLinkFetch.missingRef}</code> for {pendingDeepLinkFetch.targetSummary}. Fetch from remotes to retry.</span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => void retryDeepLinkAfterFetch()}>{pendingDeepLinkFetch.busy ? "Fetching..." : "Fetch remotes & retry"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => updatePendingDeepLinkFetch(null)}>Dismiss</button></div></div>}{topBarLabel && <TopBar label={topBarLabel} canBack={nav.canBack()} canForward={nav.canForward()} onBack={() => nav.back()} onForward={() => nav.forward()} onSearch={openPalette} />}<main className="content">{portalLocation ?
+<div className="live-error" role="status" aria-live="polite">{statusMessage}</div>{operationError && <div className="operation-error" role="status"><span className="operation-error-message">{operationError}</span><button className="error-dismiss" type="button" aria-label="Dismiss error" title="Dismiss" onClick={() => setOperationError("")}><X size={12} /></button></div>}{pendingDeepLinkConfirm && <div className="deep-link-banner" role="region" aria-label="Deep link repository confirmation"><div className="deep-link-banner-copy"><strong>Open unregistered repository?</strong><span>This link targets {pendingDeepLinkConfirm.targetSummary}: <code>{pendingDeepLinkConfirm.path}</code></span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => void confirmDeepLinkRepo()}>{pendingDeepLinkConfirm.busy ? "Adding..." : "Add repository & open"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => updatePendingDeepLinkConfirm(null)}>Cancel</button></div></div>}{pendingDeepLinkFetch && <div className="deep-link-banner" role="region" aria-label="Deep link fetch recovery"><div className="deep-link-banner-copy"><strong>Ref not found locally</strong><span>Could not resolve <code>{pendingDeepLinkFetch.missingRef}</code> for {pendingDeepLinkFetch.targetSummary}. Fetch from remotes to retry.</span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => void retryDeepLinkAfterFetch()}>{pendingDeepLinkFetch.busy ? "Fetching..." : "Fetch remotes & retry"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => updatePendingDeepLinkFetch(null)}>Dismiss</button></div></div>}{topBarLabel && <TopBar label={topBarLabel} canBack={nav.canBack()} canForward={nav.canForward()} onBack={() => navigate(-1)} onForward={() => navigate(1)} onSearch={openPalette} />}<main className="content">{portalLocation ?
       <div className="portal-view">
         <header className="portal-head">
           <h1>Pulse</h1>
           <p className="portal-sub">Everything moving across your projects: what needs you, what is being said, what was decided, what happened.</p>
         </header>
         <div className="overview-tabs portal-tabs" role="tablist" aria-label="Pulse tabs">
-          <button role="tab" type="button" aria-selected={portalLocation.tab === "inbox"} className={`overview-tab ${portalLocation.tab === "inbox" ? "active" : ""}`} onClick={() => nav.push({ ...portalLocation, tab: "inbox" })}><Inbox size={14} /><span>Inbox</span><span className="tab-count">{portalAttentionCount}</span></button>
-          <button role="tab" type="button" aria-selected={portalLocation.tab === "threads"} className={`overview-tab ${portalLocation.tab === "threads" ? "active" : ""}`} onClick={() => nav.push({ ...portalLocation, tab: "threads" })}><MessageSquare size={14} /><span>Threads</span>{portalThreadsCount !== null && <span className="tab-count">{portalThreadsCount}</span>}</button>
-          <button role="tab" type="button" aria-selected={portalLocation.tab === "reviews"} className={`overview-tab ${portalLocation.tab === "reviews" ? "active" : ""}`} onClick={() => nav.push({ ...portalLocation, tab: "reviews" })}><FileCheck size={14} /><span>Reviews</span>{portalReviewsCount !== null && <span className="tab-count">{portalReviewsCount}</span>}</button>
-          <button role="tab" type="button" aria-selected={portalLocation.tab === "activity"} className={`overview-tab ${portalLocation.tab === "activity" ? "active" : ""}`} onClick={() => nav.push({ ...portalLocation, tab: "activity" })}><Clock size={14} /><span>Activity</span>{portalActivityCount !== null && <span className="tab-count">{portalActivityCount}</span>}</button>
+          <button role="tab" type="button" aria-selected={portalLocation.tab === "inbox"} className={`overview-tab ${portalLocation.tab === "inbox" ? "active" : ""}`} onClick={() => openPortal({ ...portalLocation, tab: "inbox" })}><Inbox size={14} /><span>Inbox</span><span className="tab-count">{portalAttentionCount}</span></button>
+          <button role="tab" type="button" aria-selected={portalLocation.tab === "threads"} className={`overview-tab ${portalLocation.tab === "threads" ? "active" : ""}`} onClick={() => openPortal({ ...portalLocation, tab: "threads" })}><MessageSquare size={14} /><span>Threads</span>{portalThreadsCount !== null && <span className="tab-count">{portalThreadsCount}</span>}</button>
+          <button role="tab" type="button" aria-selected={portalLocation.tab === "reviews"} className={`overview-tab ${portalLocation.tab === "reviews" ? "active" : ""}`} onClick={() => openPortal({ ...portalLocation, tab: "reviews" })}><FileCheck size={14} /><span>Reviews</span>{portalReviewsCount !== null && <span className="tab-count">{portalReviewsCount}</span>}</button>
+          <button role="tab" type="button" aria-selected={portalLocation.tab === "activity"} className={`overview-tab ${portalLocation.tab === "activity" ? "active" : ""}`} onClick={() => openPortal({ ...portalLocation, tab: "activity" })}><Clock size={14} /><span>Activity</span>{portalActivityCount !== null && <span className="tab-count">{portalActivityCount}</span>}</button>
         </div>
         {portalLocation.tab === "reviews" ?
       <PortalReviewsTab payload={scopedPortalReviews} repoNames={repoNames} reviewsState={portalLocation.filters.reviewsState} reviewsProject={portalLocation.filters.reviewsProject} reviewsSearch={portalLocation.filters.reviewsSearch} onState={(state: ReviewsStateFilter) => nav.push({ ...portalLocation, filters: { ...portalLocation.filters, reviewsState: state } })} onProject={(project) => nav.push({ ...portalLocation, filters: { ...portalLocation.filters, reviewsProject: project } })} onSearch={(search) => nav.replace({ ...portalLocation, filters: { ...portalLocation.filters, reviewsSearch: search } })} onOpenRow={openReviewIdentity} />
@@ -2774,7 +2816,7 @@ function App() {
       <PortalThreadDetail payload={portalThread} groups={scopedPortalThreads?.groups ?? []} repoNames={repoNames} onOpenThread={openPortalThread} onOpenReview={(row, commentId) => openThreadInReview({ ...row, connection_id: row.connection_id ?? threadLocation.connectionId ?? null }, commentId)} onChanged={() => setThreadsNonce((nonce) => nonce + 1)} source={threadLocation ? sourceForConnection(threadLocation.connectionId, connections) : undefined} serverLabel={threadServerLabel} />
       : reviewLocation ?
       goneReview && !comments.key ?
-      <Empty icon={<CircleDot size={24} />} title="Content no longer available" detail="This surface's content is no longer available in the repository." /> : <ReviewView repoPath={reviewLocation.identity.repoPath} repoName={reviewRepo?.name ?? reviewLocation.identity.repoPath} liveWorktree={reviewRepo?.worktrees.find((worktree) => worktree.path === selectedWorktreePath)} worktrees={reviewRepo?.worktrees} resolveSource={sourceResolverFor(reviewLocation.identity.connectionId)} readOnly={reviewRemote} target={reviewLocation.identity.target} refs={refs} base={displayBase} scope={scope} reversed={reversed} index={reviewIndex} loading={reviewLoading} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureReviewContent} canBack={nav.canBack()} canForward={nav.canForward()} onHistoryBack={() => nav.back()} onHistoryForward={() => nav.forward()} onBack={handleReviewBack} onTargetChange={(target) => { void openReview(target, reviewLocation.identity.repoPath, { connectionId: reviewLocation.identity.connectionId ?? null }); }} onBaseChange={(value) => changeReviewSetting(value)} onPreset={applyReviewPreset} onReverse={() => changeReviewSetting(base, scope, !reversed)} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}focusedCommentId={reviewLocation.focusedCommentId}reviewRefreshTick={reviewRefreshTick}requestRefreshTick={requestRefreshTick}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={reviewCanvasContext}externalJump={reviewCanvasJump}deepLinkUrl={reviewDeepLinkUrl}onFile={openReviewFile} branchAction={branchFetchAction} osOpenRepoKey={!reviewRemote && remoteHealth[reviewLocation.identity.repoPath] ? reviewLocation.identity.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[reviewLocation.identity.repoPath])} onOsOpenFailure={onReviewOsOpenFailure} />
+      <Empty icon={<CircleDot size={24} />} title="Content no longer available" detail="This surface's content is no longer available in the repository." /> : <ReviewView repoPath={reviewLocation.identity.repoPath} repoName={reviewRepo?.name ?? reviewLocation.identity.repoPath} liveWorktree={reviewRepo?.worktrees.find((worktree) => worktree.path === selectedWorktreePath)} worktrees={reviewRepo?.worktrees} resolveSource={sourceResolverFor(reviewLocation.identity.connectionId)} readOnly={reviewRemote} target={reviewLocation.identity.target} refs={refs} base={displayBase} scope={scope} reversed={reversed} index={reviewIndex} loading={reviewLoading} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureReviewContent} canBack={nav.canBack()} canForward={nav.canForward()} onHistoryBack={() => navigate(-1)} onHistoryForward={() => navigate(1)} onBack={handleReviewBack} onTargetChange={(target) => { void openReview(target, reviewLocation.identity.repoPath, { connectionId: reviewLocation.identity.connectionId ?? null }); }} onBaseChange={(value) => changeReviewSetting(value)} onPreset={applyReviewPreset} onReverse={() => changeReviewSetting(base, scope, !reversed)} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}focusedCommentId={reviewLocation.focusedCommentId}reviewRefreshTick={reviewRefreshTick}requestRefreshTick={requestRefreshTick}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={reviewCanvasContext}externalJump={reviewCanvasJump}deepLinkUrl={reviewDeepLinkUrl}onFile={openReviewFile} branchAction={branchFetchAction} osOpenRepoKey={!reviewRemote && remoteHealth[reviewLocation.identity.repoPath] ? reviewLocation.identity.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[reviewLocation.identity.repoPath])} onOsOpenFailure={onReviewOsOpenFailure} />
       : historyLocation ?
       <HistoryView readOnly={historyRemote} resolveSource={sourceResolverFor(historyLocation.connectionId)} history={history ?? { repoPath: historyLocation.repoPath, startPointLabel: historyLocation.startPointLabel, worktreePath: historyLocation.worktreePath ?? undefined, startRef: historyLocation.startRef ?? undefined, connectionId: historyLocation.connectionId ?? null, commits: [], hasMore: false, loading: true, error: "" }} historyRefs={historyRefs} index={reviewIndex} loading={reviewLoading} selectedCommit={historyLocation.selectedCommit} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureHistoryContent} onBack={goInbox} onBasePick={(value) => { const selected = historyLocation.selectedCommit; if (selected) void openReview(commitTargetOf(selected), historyLocation.repoPath, { base: value, connectionId: historyLocation.connectionId ?? null }, historyLocation.startRef ?? undefined); }} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={historyCanvasContext}externalJump={reviewCanvasJump}onFile={openHistoryFile} branchAction={branchFetchAction} osOpenRepoKey={!historyRemote && remoteHealth[historyLocation.repoPath] ? historyLocation.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[historyLocation.repoPath])} onOsOpenFailure={onHistoryOsOpenFailure} />
       : <section className="inbox-pane" aria-labelledby="inbox-heading" aria-busy={loading || activeRepoHydrating}>

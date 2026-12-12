@@ -128,26 +128,24 @@ export function repoNameFromPath(repoPath: string): string {
   return segments[segments.length - 1] ?? repoPath;
 }
 
-// Trailing slashes are presentation; the scheme and host are folded to
-// lowercase to match Rust `normalize_server_url`.
+// Trailing slashes are presentation; serialize through WHATWG URL so scheme/host
+// case and default ports match Rust `normalize_server_url`.
 export function normalizeServerUrl(url: string): string | null {
   const trimmed = url.trim().replace(/\/+$/, "");
   if (!trimmed) return null;
   const schemeSep = trimmed.indexOf("://");
   if (schemeSep <= 0) return null;
+  const scheme = trimmed.slice(0, schemeSep).toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return null;
+  const rest = trimmed.slice(schemeSep + 3);
+  if (!rest || /^[\\/?#]/.test(rest)) return null;
   try {
     const parsed = new URL(trimmed);
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+    return parsed.href.replace(/\/+$/, "");
   } catch {
     return null;
   }
-  const scheme = trimmed.slice(0, schemeSep).toLowerCase();
-  const rest = trimmed.slice(schemeSep + 3);
-  const tailMatch = /[/?#]/.exec(rest);
-  const splitAt = tailMatch ? tailMatch.index : rest.length;
-  const authority = rest.slice(0, splitAt).toLowerCase();
-  const tail = rest.slice(splitAt).replace(/\/+$/, "");
-  return `${scheme}://${authority}${tail}`;
 }
 
 // Server refusals share the IPC `{code, message}` shape, but a refused or

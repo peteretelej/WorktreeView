@@ -139,11 +139,17 @@ test("repoNameFromPath reads the last path segment", () => {
   assert.equal(repoNameFromPath("/"), "/");
 });
 
-test("normalizeServerUrl trims trailing slashes, folds scheme/host case, and refuses non-http targets", () => {
+test("normalizeServerUrl trims trailing slashes, normalizes default ports and host case, and refuses non-http targets", () => {
   assert.equal(normalizeServerUrl(" http://host:9887/ "), "http://host:9887");
   assert.equal(normalizeServerUrl("https://lab.example.com"), "https://lab.example.com");
+  assert.equal(normalizeServerUrl("HTTPS://Lab.Example.COM:443/"), "https://lab.example.com");
+  assert.equal(normalizeServerUrl("http://HOST:80/Api/"), "http://host/Api");
+  assert.equal(normalizeServerUrl("https://host:80/"), "https://host:80");
+  assert.equal(normalizeServerUrl("http://host:443/"), "http://host:443");
   assert.equal(normalizeServerUrl("HTTPS://Lab.Example.COM:8443/Api/"), "https://lab.example.com:8443/Api");
   assert.equal(normalizeServerUrl("ftp://host"), null);
+  assert.equal(normalizeServerUrl("http:host"), null);
+  assert.equal(normalizeServerUrl("http:///host"), null);
   assert.equal(normalizeServerUrl("host:9887"), null);
   assert.equal(normalizeServerUrl("http://"), null);
   assert.equal(normalizeServerUrl("   "), null);

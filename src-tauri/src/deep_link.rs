@@ -815,22 +815,18 @@ pub(crate) enum ResolvedDeepLink {
 
 fn normalize_server_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) {
+        return None;
+    }
     let parsed = tauri::Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return None;
     }
-    let (scheme, rest) = trimmed.split_once("://")?;
-    let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (host, tail) = rest.split_at(split_at);
-    if host.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{}://{}{}",
-        scheme.to_ascii_lowercase(),
-        host.to_ascii_lowercase(),
-        tail.trim_end_matches('/')
-    ))
+    Some(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 fn server_display_name(conn: &crate::store::ServerConnection) -> &str {
@@ -3114,5 +3110,91 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&wt_dir);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn server_url_normalization_matches_default_ports_and_preserves_custom_ports() {
+        assert_eq!(
+            normalize_server_url("https://Example.COM:443/"),
+            Some("https://example.com".into())
+        );
+        assert_eq!(
+            normalize_server_url("http://HOST:80/Api/"),
+            Some("http://host/Api".into())
+        );
+        assert_eq!(
+            normalize_server_url("https://host:80/"),
+            Some("https://host:80".into())
+        );
+        assert_eq!(
+            normalize_server_url("http://host:443/"),
+            Some("http://host:443".into())
+        );
+        assert_eq!(
+            normalize_server_url("HTTPS://Lab.Example.COM:8443/Api/"),
+            Some("https://lab.example.com:8443/Api".into())
+        );
+        assert_eq!(normalize_server_url("http:///host"), None);
+        assert_eq!(normalize_server_url("http:host"), None);
+        assert_eq!(normalize_server_url("ftp://host"), None);
+
+        let pool = test_pool().await;
+        let https_conn = crate::store::save_server_connection_in_pool(
+            &pool,
+            None,
+            "https://default-port.example",
+            Some("https-srv"),
+            "tok-https",
+        )
+        .await
+        .unwrap();
+        let http_conn = crate::store::save_server_connection_in_pool(
+            &pool,
+            None,
+            "http://plain-port.example:80",
+            Some("http-srv"),
+            "tok-http",
+        )
+        .await
+        .unwrap();
+
+        let https_match = resolve_deep_link_in_pool(
+            &pool,
+            "worktreeview://thread/7?server=HTTPS%3A%2F%2FDefault-Port.Example%3A443%2F",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            https_match,
+            ResolvedDeepLink::OpenThread {
+                comment_id: 7,
+                connection_id: Some(https_conn.id),
+            }
+        );
+
+        let http_match = resolve_deep_link_in_pool(
+            &pool,
+            "worktreeview://thread/8?server=http%3A%2F%2Fplain-port.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            http_match,
+            ResolvedDeepLink::OpenThread {
+                comment_id: 8,
+                connection_id: Some(http_conn.id),
+            }
+        );
+
+        let custom_port_miss = resolve_deep_link_in_pool(
+            &pool,
+            "worktreeview://thread/9?server=https%3A%2F%2Fdefault-port.example%3A8443",
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(custom_port_miss, ResolvedDeepLink::Error { .. }),
+            "expected Error for mismatched non-default port, got {custom_port_miss:?}"
+        );
     }
 }
