@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { markdownSchema } from "./markdown-schema.ts";
+import { markdownSchema, markdownUrlTransform } from "./markdown-schema.ts";
 
 const tagNames = markdownSchema.tagNames ?? [];
 const allAttributes = Object.values(markdownSchema.attributes ?? {}).flat();
@@ -33,6 +33,28 @@ test("the sanitize schema keeps links, emphasis, code, and worktreeview deep lin
   assert.equal(hrefProtocols.includes("javascript"), false);
   assert.equal(hrefProtocols.includes("data"), false);
   assert.equal(hrefProtocols.includes("file"), false);
+});
+
+test("markdownUrlTransform preserves worktreeview links only on anchor hrefs", () => {
+  const makeNode = (tagName: string): Parameters<typeof markdownUrlTransform>[2] => ({
+    type: "element",
+    tagName,
+    properties: {},
+    children: [],
+  });
+  const anchor = makeNode("a");
+  const image = makeNode("img");
+  const area = makeNode("area");
+
+  assert.equal(markdownUrlTransform("worktreeview://portal/reviews", "href", anchor), "worktreeview://portal/reviews");
+  assert.equal(markdownUrlTransform("  WORKTREEVIEW://review?repo=/tmp/a  ", "href", anchor), "WORKTREEVIEW://review?repo=/tmp/a");
+  assert.equal(markdownUrlTransform("worktreeview://portal/reviews", "src", image), "");
+  assert.equal(markdownUrlTransform("worktreeview://portal/reviews", "href", area), "");
+  assert.equal(markdownUrlTransform("javascript:alert(1)", "href", anchor), "");
+  assert.equal(markdownUrlTransform("data:text/html,<h1>x</h1>", "href", anchor), "");
+  assert.equal(markdownUrlTransform("file:///etc/passwd", "href", anchor), "");
+  assert.equal(markdownUrlTransform("https://example.com/a", "href", anchor), "https://example.com/a");
+  assert.equal(markdownUrlTransform("src/app.ts:12", "href", anchor), "src/app.ts:12");
 });
 
 test("code reference parsing accepts file-like path:line spans and rejects the rest", async () => {
