@@ -51,7 +51,7 @@
   "bundle": {
     "createUpdaterArtifacts": true,
     "active": true,
-    "targets": "all",
+    "targets": ["app", "dmg", "msi", "nsis", "deb", "rpm", "appimage"],
     "copyright": "Copyright 2026 Peter Etelej",
     "publisher": "Peter Etelej",
     "homepage": "https://github.com/peteretelej/WorktreeView",

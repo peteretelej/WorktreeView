@@ -41,7 +41,7 @@
         Square44x44Logo="assets\Square44x44Logo.png" />
       <Extensions>
         <uap3:Extension Category="windows.protocol">
-          <uap3:Protocol Name="worktreeview" Parameters="%1" />
+          <uap3:Protocol Name="worktreeview" Parameters="&quot;%1&quot;" />
         </uap3:Extension>
       </Extensions>
     </Application>
