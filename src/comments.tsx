@@ -67,11 +67,13 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
   const [statuses, setStatuses] = useState<Record<number, AnchorStatus>>({});
   const [author, setAuthor] = useState<AuthorFilter>("all");
   const [composer, setComposer] = useState<ComposerState>(null);
-  const identityKey = key ? `${key.repoPath}\0${key.baseSha}\0${key.targetKey}\0${key.targetKind}` : "";
+  const source = key ? resolve(key.repoPath) : null;
+  const sourceKey = source?.kind === "server" ? `server:${source.connectionId}` : "local";
+  const identityKey = key ? `${sourceKey}\0${key.repoPath}\0${key.baseSha}\0${key.targetKey}\0${key.targetKind}` : "";
   // The resolver is held through a ref so the subscription effects keep
   // their identity-key deps and never resubscribe on a new closure.
   const resolveRef = useRef(resolve);
-  useEffect(() => { resolveRef.current = resolve; });
+  resolveRef.current = resolve;
 
   useEffect(() => {
     if (!key) {

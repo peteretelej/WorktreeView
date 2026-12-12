@@ -40,6 +40,40 @@ export type CommentDraft = {
   end_line: number | null;
   lines: string[];
 };
+// A stream-card anchor click, a portal-thread focus, or an external jump
+// (deep link or Canvas code reference) lands the patch pane on one row;
+// distinct nonces let repeated jumps to the same row retrigger.
+export type AnchorJump = { filePath: string; side: DisplaySide; line: number; nonce: number; view?: "diff" | "file" };
+export type ExternalAnchorJump = { filePath: string; line: number; nonce: number; view?: "diff" | "file" };
+export type CommentAnchorJump = { jump: AnchorJump; externalNonce: number | null };
+
+// Comment-anchor jumps take strictly decreasing negative nonces so they never
+// collide with positive external jump nonces in PatchPane's consumedAnchorRef.
+export function nextCommentAnchorNonce(previous: number): number {
+  return previous < 0 ? previous - 1 : -1;
+}
+
+// Resolves which jump source owns the patch pane on a given render. A comment
+// anchor wins only while no newer external jump has arrived since it was
+// triggered; any external jump with a new nonce supersedes it immediately.
+export function resolvePatchAnchorJump(
+  commentAnchor: CommentAnchorJump | null,
+  externalJump: ExternalAnchorJump | null | undefined,
+  selectedFilePath: string | null | undefined,
+): AnchorJump | null {
+  const externalNonce = externalJump?.nonce ?? null;
+  if (commentAnchor && (externalNonce === null || commentAnchor.externalNonce === externalNonce)) {
+    return commentAnchor.jump;
+  }
+  if (!externalJump || selectedFilePath !== externalJump.filePath) return null;
+  return {
+    filePath: externalJump.filePath,
+    side: "RIGHT",
+    line: externalJump.line,
+    nonce: externalJump.nonce,
+    view: externalJump.view,
+  };
+}
 export type AnchorState = "current" | "moved" | "outdated";
 export type AnchorStatus = { comment_id: number; state: AnchorState; moved_line: number | null };
 // Marker-free patch line with logical line numbers, as match_comment_anchors

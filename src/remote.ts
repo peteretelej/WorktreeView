@@ -41,9 +41,19 @@ export async function call<T>(command: string, args: Record<string, unknown> | u
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-// A registered local repo wins over a server mapping; an unknown path
-// falls back to local so first-open behavior never changes.
-export function resolveSource(repoPath: string, localPaths: Iterable<string>, connections: ServerConnectionRow[]): RemoteSource {
+// An explicit connectionId pins resolution to that server connection even when
+// the same exact repo_path is also registered locally. Without one, a
+// registered local repo wins over a server mapping, and an unknown path falls
+// back to local so first-open behavior never changes.
+export function resolveSource(
+  repoPath: string,
+  localPaths: Iterable<string>,
+  connections: ServerConnectionRow[],
+  connectionId?: number | null,
+): RemoteSource {
+  if (connectionId !== null && connectionId !== undefined) {
+    return sourceForConnection(connectionId, connections);
+  }
   for (const path of localPaths) if (path === repoPath) return LOCAL;
   for (const connection of connections) {
     for (const project of connection.projects) {
@@ -51,6 +61,12 @@ export function resolveSource(repoPath: string, localPaths: Iterable<string>, co
     }
   }
   return LOCAL;
+}
+
+// Disambiguates per-repo client state caches when a local repo and one or more
+// server projects share the exact same repo_path string.
+export function repoStateKey(repoPath: string, connectionId?: number | null): string {
+  return connectionId !== null && connectionId !== undefined ? `${connectionId}\0${repoPath}` : repoPath;
 }
 
 export function sourceForConnection(connectionId: number | null | undefined, connections: ServerConnectionRow[]): RemoteSource {

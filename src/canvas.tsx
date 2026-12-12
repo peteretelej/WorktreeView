@@ -64,9 +64,11 @@ function SubmissionCard({ submission }: { submission: Submission }) {
 // listing reads from the review identity's source (local or server).
 export function ReviewsStrip({ reviewKey, refreshTick, resolve = () => ({ kind: "local" }) }: { reviewKey: ReviewKey | null; refreshTick: number; resolve?: SourceResolver }) {
   const [submissions, setSubmissions] = useState<Submission[]>([]);
-  const key = reviewKey ? `${reviewKey.repoPath}\0${reviewKey.baseSha}\0${reviewKey.targetKey}\0${reviewKey.targetKind}` : "";
+  const source = reviewKey ? resolve(reviewKey.repoPath) : null;
+  const sourceKey = source?.kind === "server" ? `server:${source.connectionId}` : "local";
+  const key = reviewKey ? `${sourceKey}\0${reviewKey.repoPath}\0${reviewKey.baseSha}\0${reviewKey.targetKey}\0${reviewKey.targetKind}` : "";
   const resolveRef = useRef(resolve);
-  useEffect(() => { resolveRef.current = resolve; });
+  resolveRef.current = resolve;
   useEffect(() => {
     if (!reviewKey) {
       setSubmissions([]);

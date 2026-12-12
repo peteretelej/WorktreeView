@@ -6,6 +6,7 @@
 export type AttentionCategory = "waiting_on_you" | "in_flight" | "recent";
 
 export type AttentionRow = {
+  connection_id?: number | null;
   request_id: number | null;
   repo_path: string;
   base_sha: string;
@@ -31,7 +32,7 @@ export type AttentionRow = {
   open_thread_count: number;
 };
 
-export type AttentionRepoGroup = { repo_path: string; repo_name: string; rows: AttentionRow[] };
+export type AttentionRepoGroup = { connection_id?: number | null; repo_path: string; repo_name: string; rows: AttentionRow[] };
 export type AttentionQueue = { repos: AttentionRepoGroup[] };
 
 // Mirrors the payload of the Rust `review-request-changed` event, the

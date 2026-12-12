@@ -93,7 +93,7 @@ export function PortalReviewsTab({ payload, repoNames, reviewsState, reviewsProj
         const p1 = row.unresolved_finding_counts.P1;
         const chipClass = chip.tone === "ok" ? "reviews-ok" : chip.tone === "warn" ? "reviews-warn" : chip.tone === "muted" ? "reviews-muted" : "";
         const event = reviewEventText(row, now);
-        return <div key={`${row.repo_path}:${row.base_sha}:${row.target_key}:${row.target_kind}`} className="attention-row" role="button" tabIndex={0} onClick={openRow} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openRow(); } }}>
+        return <div key={`${row.connection_id ?? "local"}:${row.repo_path}:${row.base_sha}:${row.target_key}:${row.target_kind}`} className="attention-row" role="button" tabIndex={0} onClick={openRow} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openRow(); } }}>
           <div className="attention-project"><strong title={row.repo_path}>{repoNames.get(row.repo_path) ?? row.repo_path}</strong></div>
           <div className="attention-change"><strong>{row.change_label}</strong><span className="attention-meta">{row.target_kind === "head"
             ? <code title={row.target_key}>{shortSha(row.target_key)}</code>

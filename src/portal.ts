@@ -12,6 +12,7 @@ export type PortalReviewState = "open" | "settled" | "stale" | "no_request";
 export type ReviewsStateFilter = PortalReviewState | "all";
 
 export type PortalReviewRow = {
+  connection_id?: number | null;
   repo_path: string;
   base_sha: string;
   target_key: string;
@@ -35,12 +36,19 @@ export type PortalReviewRow = {
 
 // The identity fields a row click needs to open the review at its recorded
 // head and base; AttentionRow is structurally compatible.
-export type ReviewIdentityRef = Pick<PortalReviewRow, "repo_path" | "base_sha" | "target_key" | "target_kind" | "head_sha">;
+export type ReviewIdentityRef = Pick<PortalReviewRow, "repo_path" | "base_sha" | "target_key" | "target_kind" | "head_sha" | "connection_id">;
 
 // A thread row opens the same review at the same recorded head the reviews
 // rows use.
-export function threadIdentityRef(thread: Pick<PortalThreadRow, "repo_path" | "base_sha" | "target_key" | "target_kind" | "head_sha">): ReviewIdentityRef {
-  return { repo_path: thread.repo_path, base_sha: thread.base_sha, target_key: thread.target_key, target_kind: thread.target_kind, head_sha: thread.head_sha };
+export function threadIdentityRef(thread: Pick<PortalThreadRow, "repo_path" | "base_sha" | "target_key" | "target_kind" | "head_sha" | "connection_id">): ReviewIdentityRef {
+  return {
+    repo_path: thread.repo_path,
+    base_sha: thread.base_sha,
+    target_key: thread.target_key,
+    target_kind: thread.target_kind,
+    head_sha: thread.head_sha,
+    ...(thread.connection_id !== undefined ? { connection_id: thread.connection_id } : {}),
+  };
 }
 
 // Chip order and copy; All leads like the mockup, and the tab's empty
