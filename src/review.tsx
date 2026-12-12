@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft, ArrowLeftRight, ArrowRight, ChevronDown, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, CircleDot, Code, Columns2, EllipsisVertical, ExternalLink, FileDiff, FileWarning, FolderOpen, GitBranch, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightOpen, RefreshCw, Search, Space, UnfoldVertical, WrapText } from "lucide-react";
-import { call, type RemoteSource, type SourceResolver } from "./remote.ts";
+import { call, sourceKeyOf, type RemoteSource, type SourceResolver } from "./remote.ts";
 import { sameReviewTarget, type ChangedFile, type CommitDetail, type RefInventory, type ReviewIdentity, type ReviewScope, type ReviewTarget, type Worktree } from "./navigation";
 import { allTreeDirPaths, buildFileTree, filterChangedFiles, flattenFileTree, splitFilePath } from "./fileTree";
 import { rowHeightFor, scrollTopForRow, totalHeight, visibleRange } from "./fileWindow";
@@ -227,17 +227,20 @@ export function RefPicker({ id, label, repoPath, refs, value, onChange, onCommit
   const [page, setPage] = useState(0);
   const [commit, setCommit] = useState<CommitDetail | null>(null);
   const hashQuery = HASH_QUERY.test(query.trim());
+  const source = resolve(repoPath);
+  const sourceKey = sourceKeyOf(source);
   useEffect(() => {
     setCommit(null);
     if (!hashQuery) return;
     let cancelled = false;
+    const targetSource = source;
     const timer = setTimeout(() => {
-      call<CommitDetail | RemoteLoad<CommitDetail>>("describe_commit", { path: repoPath, rev: query.trim() }, resolve(repoPath))
+      call<CommitDetail | RemoteLoad<CommitDetail>>("describe_commit", { path: repoPath, rev: query.trim() }, targetSource)
         .then((payload) => { if (!cancelled) setCommit(unwrapLoad(payload).data); })
         .catch(() => { if (!cancelled) setCommit(null); });
     }, 250);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [query, repoPath, hashQuery]);
+  }, [query, repoPath, hashQuery, sourceKey]);
   const search = query.trim().toLowerCase();
   const options = refs.filter((ref) => !exclude.includes(ref));
   const matches = search ? options.filter((ref) => ref.toLowerCase().includes(search)) : options;
@@ -265,7 +268,7 @@ export function RefPicker({ id, label, repoPath, refs, value, onChange, onCommit
 export function useCommitSummary(repoPath: string, sha: string | null, resolve: SourceResolver = () => ({ kind: "local" })) {
   const [detail, setDetail] = useState<CommitDetail | null>(null);
   const source = resolve(repoPath);
-  const sourceKey = source.kind === "server" ? `server:${source.connectionId}` : "local";
+  const sourceKey = sourceKeyOf(source);
   useEffect(() => {
     setDetail(null);
     if (!sha) return;
@@ -299,7 +302,7 @@ export function CommitRow({ title, children }: { title: string; children: React.
 // server for server-backed projects.
 function ReviewRequestBar({ identityKey, headSha, resolve, refreshTick }: { identityKey: ReviewKey; headSha: string; resolve: SourceResolver; refreshTick: number }) {
   const source = resolve(identityKey.repoPath);
-  const sourceKey = source.kind === "server" ? `server:${source.connectionId}` : "local";
+  const sourceKey = sourceKeyOf(source);
   const [rows, setRows] = useState<ReviewRequestRow[]>([]);
   const [formOpen, setFormOpen] = useState(false);
   const [error, setError] = useState("");

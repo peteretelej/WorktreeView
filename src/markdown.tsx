@@ -2,7 +2,7 @@ import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useS
 import Markdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize from "rehype-sanitize";
-import { markdownSchema, markdownUrlTransform } from "./markdown-schema.ts";
+import { markdownSchema, markdownUrlTransform, rehypeNormalizeDeepLinkScheme } from "./markdown-schema.ts";
 import { parseCodeRef, type CodeRef } from "./comments.ts";
 import { openExternalLink } from "./external.ts";
 import { isDeepLinkHref, isExternalHref, parseHrefCodeRef } from "./markdownLinks.ts";
@@ -154,7 +154,7 @@ function MermaidBlock({ code }: { code: string }) {
 }
 
 const REMARK_PLUGINS: Options["remarkPlugins"] = [remarkGfm];
-const REHYPE_PLUGINS: Options["rehypePlugins"] = [[rehypeSanitize, markdownSchema]];
+const REHYPE_PLUGINS: Options["rehypePlugins"] = [rehypeNormalizeDeepLinkScheme, [rehypeSanitize, markdownSchema]];
 
 function CommentBodyImpl({ text, onCodeRef }: { text: string; onCodeRef?: (ref: CodeRef, raw: string) => void }) {
   // Read through a ref so the memo below can compare text alone; the

@@ -321,7 +321,7 @@ export function PortalActivityTab({ payload, repoNames, activityProject, onProje
   repoNames: Map<string, string>;
   activityProject: string;
   onProject: (project: string) => void;
-  onMarkSeen: () => void;
+  onMarkSeen?: () => void;
   marking: boolean;
 }) {
   const events = payload?.events ?? [];
@@ -334,7 +334,7 @@ export function PortalActivityTab({ payload, repoNames, activityProject, onProje
   return <section className="inbox-pane attention-pane activity-pane" aria-label="Activity">
     <div className="reviews-filter-row">
       <label className="overview-filter-input reviews-project"><select aria-label="Filter by project" value={activityProject} onChange={(event) => onProject(event.currentTarget.value)}><option value="">All projects</option>{projects.map((path) => <option key={path} value={path}>{repoNames.get(path) ?? path}</option>)}</select></label>
-      <button className="secondary-button activity-seen" type="button" disabled={!payload || marking} onClick={onMarkSeen}>{marking ? "Marking..." : "Mark all seen"}</button>
+      {onMarkSeen && <button className="secondary-button activity-seen" type="button" disabled={!payload || marking} onClick={onMarkSeen}>{marking ? "Marking..." : "Mark all seen"}</button>}
     </div>
     {payload?.error ? <ReviewsEmpty title="Activity could not be loaded" detail={payload.error} /> : payload === null ? <ReviewsEmpty title="Loading activity..." detail="Reading the stored event log." /> : events.length === 0 ? <ReviewsEmpty title="No activity yet" detail="Review requests, comments, and submissions land here as they happen." /> : <>
       {groups.map((group) => <div key={`${group.label}:${group.events[0].id}`} className="activity-day">

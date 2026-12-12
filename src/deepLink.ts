@@ -2,6 +2,7 @@
 // provides synchronous Markdown-safe canonical URL builders, portal filter
 // mapping, and monotonic event deduplication for the webview.
 import { canonicalBaseSha } from "./comments.ts";
+import { normalizeServerUrl } from "./remote.ts";
 import {
   DEFAULT_PORTAL_FILTERS,
   type PortalFilters,
@@ -138,11 +139,26 @@ export function encodeDeepLinkValue(value: string): string {
 }
 
 export function serverQueryValue(
-  connection: { label: string | null; url: string } | null | undefined,
+  connection: { id?: number; label: string | null; url: string } | null | undefined,
+  allConnections?: ReadonlyArray<{ id?: number; label: string | null; url: string }>,
 ): string | null {
   if (!connection) return null;
   const label = connection.label?.trim();
-  return label || connection.url;
+  if (!label) return connection.url;
+  if (allConnections && allConnections.length > 1) {
+    const labelLower = label.toLowerCase();
+    const labelUrl = normalizeServerUrl(label);
+    const colliding = allConnections.some((other) => {
+      if (other === connection || (connection.id !== undefined && other.id !== undefined && other.id === connection.id)) {
+        return false;
+      }
+      if (other.label?.trim().toLowerCase() === labelLower) return true;
+      if (labelUrl && normalizeServerUrl(other.url) === labelUrl) return true;
+      return false;
+    });
+    if (colliding) return connection.url;
+  }
+  return label;
 }
 
 export type ReviewDeepLinkParams = {

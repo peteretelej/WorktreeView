@@ -9,6 +9,7 @@ import {
   mergePortalActivity,
   mergePortalReviews,
   normalizeServerUrl,
+  parseRepoStateKey,
   parseSseFrames,
   probeConnection,
   remoteErrorFrom,
@@ -16,6 +17,7 @@ import {
   repoStateKey,
   resolveSource,
   sourceForConnection,
+  sourceKeyOf,
   type ServerConnectionRow,
 } from "./remote.ts";
 import type { AttentionQueue } from "./requests.ts";
@@ -78,9 +80,11 @@ test("repoStateKey disambiguates identical paths across local and server connect
   assert.equal(repoStateKey("/srv/demo", 2), "2\0/srv/demo");
   assert.notEqual(repoStateKey("/srv/demo", null), repoStateKey("/srv/demo", 2));
   assert.notEqual(repoStateKey("/srv/demo", 2), repoStateKey("/srv/demo", 3));
+  assert.deepEqual(parseRepoStateKey("/srv/demo"), { connectionId: null, repoPath: "/srv/demo" });
+  assert.deepEqual(parseRepoStateKey("2\0/srv/demo"), { connectionId: 2, repoPath: "/srv/demo" });
 });
 
-test("sourceForConnection maps ids to sources and null to local", () => {
+test("sourceForConnection maps ids to sources, null to local, and removed explicit ids to unavailable", async () => {
   assert.deepEqual(sourceForConnection(null, connections), { kind: "local" });
   assert.deepEqual(sourceForConnection(undefined, connections), { kind: "local" });
   const homeSource = sourceForConnection(3, connections);
@@ -88,8 +92,22 @@ test("sourceForConnection maps ids to sources and null to local", () => {
   if (homeSource.kind === "server") {
     assert.equal(homeSource.url, "http://home:9887/");
   }
-  // A connection deleted since the row was rendered falls back to local.
-  assert.deepEqual(sourceForConnection(99, connections), { kind: "local" });
+  // A connection deleted since the row was rendered must fail closed instead of
+  // falling back to the local backend.
+  const removed = sourceForConnection(99, connections);
+  assert.equal(removed.kind, "unavailable");
+  if (removed.kind === "unavailable") {
+    assert.equal(removed.connectionId, 99);
+    assert.match(removed.message, /no longer configured/i);
+  }
+  assert.deepEqual(resolveSource("/srv/demo", ["/srv/demo"], connections, 99), removed);
+  assert.equal(sourceKeyOf(removed), "unavailable:99");
+  assert.equal(sourceKeyOf(homeSource), "server:3");
+  assert.equal(sourceKeyOf({ kind: "local" }), "local");
+  await assert.rejects(
+    () => call("list_repos", undefined, removed),
+    (err: unknown) => typeof err === "object" && err !== null && (err as { code?: string }).code === "server_unavailable",
+  );
 });
 
 test("connectionSources lists local first, then one per connection", () => {
