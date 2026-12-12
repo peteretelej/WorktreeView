@@ -108,9 +108,24 @@ struct PendingState {
 pub(crate) struct PendingDeepLink(Mutex<PendingState>);
 
 impl PendingDeepLink {
+    fn dedup_key(raw: &str) -> String {
+        if let Ok(parsed) = parse_deep_link(raw) {
+            return format!("{parsed:?}");
+        }
+        tauri::Url::parse(raw.trim())
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| raw.trim().to_string())
+    }
+
     pub(crate) fn record_cold(&self, url: String) -> DeepLinkEvent {
+        self.record_cold_at(url, Instant::now())
+    }
+
+    fn record_cold_at(&self, url: String, now: Instant) -> DeepLinkEvent {
         let url = bound_ingress_url(&url);
+        let key = Self::dedup_key(&url);
         let mut state = self.0.lock().expect("pending deep link mutex poisoned");
+        state.last_delivered = Some((key, now));
         state.next_id += 1;
         let event = DeepLinkEvent {
             id: state.next_id,
@@ -132,13 +147,14 @@ impl PendingDeepLink {
 
     fn record_warm_at(&self, url: String, now: Instant) -> Option<DeepLinkEvent> {
         let url = bound_ingress_url(&url);
+        let key = Self::dedup_key(&url);
         let mut state = self.0.lock().expect("pending deep link mutex poisoned");
-        if let Some((last_url, last_at)) = &state.last_delivered {
-            if last_url == &url && now.saturating_duration_since(*last_at) < WARM_DEDUP_WINDOW {
+        if let Some((last_key, last_at)) = &state.last_delivered {
+            if last_key == &key && now.saturating_duration_since(*last_at) < WARM_DEDUP_WINDOW {
                 return None;
             }
         }
-        state.last_delivered = Some((url.clone(), now));
+        state.last_delivered = Some((key, now));
         state.next_id += 1;
         let event = DeepLinkEvent {
             id: state.next_id,
@@ -627,7 +643,13 @@ pub(crate) fn encode_query_value(value: &str) -> String {
 }
 
 fn normalize_url_path(path: &str) -> String {
-    path.replace('\\', "/")
+    let plain = plain_path(Path::new(path));
+    let text = plain.to_str().unwrap_or(path);
+    if is_windows_path(text) {
+        text.replace('\\', "/")
+    } else {
+        text.to_string()
+    }
 }
 
 fn is_windows_drive_path(path: &str) -> bool {
@@ -636,6 +658,25 @@ fn is_windows_drive_path(path: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn is_windows_verbatim_drive_path(path: &str) -> bool {
+    path.strip_prefix(r"\\?\")
+        .is_some_and(is_windows_drive_path)
+}
+
+fn is_windows_path(path: &str) -> bool {
+    is_windows_drive_path(path)
+        || is_windows_verbatim_drive_path(path)
+        || path.starts_with(r"\\")
+}
+
+fn is_unc_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    !is_windows_verbatim_drive_path(path)
+        && bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\')
 }
 
 pub(crate) fn build_thread_url(root_comment_id: i64) -> String {
@@ -774,10 +815,11 @@ pub(crate) enum ResolvedDeepLink {
 
 fn normalize_server_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let (scheme, rest) = trimmed.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    let parsed = tauri::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return None;
     }
+    let (scheme, rest) = trimmed.split_once("://")?;
     let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (host, tail) = rest.split_at(split_at);
     if host.is_empty() {
@@ -802,7 +844,11 @@ fn server_display_name(conn: &crate::store::ServerConnection) -> &str {
 fn normalize_path_slashes(raw: &str) -> String {
     let plain = plain_path(Path::new(raw));
     let text = plain.to_str().unwrap_or(raw);
-    let forward = text.replace('\\', "/");
+    let forward = if is_windows_path(text) {
+        text.replace('\\', "/")
+    } else {
+        text.to_string()
+    };
     if forward == "/" {
         return forward;
     }
@@ -844,13 +890,18 @@ fn remote_identities_match(candidate: &str, stored: &str) -> bool {
 }
 
 fn is_remote_or_uri_path(path: &str) -> bool {
-    if is_windows_drive_path(path) {
+    if is_windows_drive_path(path) || is_windows_verbatim_drive_path(path) {
         return false;
     }
     let lower = path.to_ascii_lowercase();
-    lower.starts_with("ssh://")
+    is_unc_path(path)
+        || lower.starts_with("ssh://")
         || path.contains("://")
         || RemoteTarget::parse_identity(path).is_ok()
+}
+
+fn is_unavailable_local_repo_error(err: &CommandError) -> bool {
+    matches!(err.code.as_str(), "project_missing" | "not_git_repository")
 }
 
 struct RegisteredRepo {
@@ -948,6 +999,8 @@ async fn resolve_local_path_target(
         }
     }
 
+    let mut local_probe_error: Option<CommandError> = None;
+
     if !is_remote_or_uri_path(path) {
         let local_repos: Vec<String> = repos
             .iter()
@@ -958,26 +1011,38 @@ async fn resolve_local_path_target(
             let mut probes = tokio::task::JoinSet::new();
             for (index, repo_path) in local_repos.into_iter().enumerate() {
                 probes.spawn(async move {
-                    let worktrees = crate::commands::list_worktrees_local(Path::new(&repo_path))
-                        .await
-                        .ok();
-                    (index, repo_path, worktrees)
+                    let result = crate::commands::list_worktrees_local(Path::new(&repo_path)).await;
+                    (index, repo_path, result)
                 });
             }
             let mut best_match: Option<(usize, String, String)> = None;
             while let Some(joined) = probes.join_next().await {
-                let Ok((index, repo_path, Some(worktrees))) = joined else {
-                    continue;
-                };
-                if let Some(worktree) = worktrees
-                    .into_iter()
-                    .find(|wt| local_paths_match(path, &wt.path))
-                {
-                    if best_match
-                        .as_ref()
-                        .is_none_or(|(best_idx, _, _)| index < *best_idx)
-                    {
-                        best_match = Some((index, repo_path, worktree.path));
+                match joined {
+                    Ok((index, repo_path, Ok(worktrees))) => {
+                        if let Some(worktree) = worktrees
+                            .into_iter()
+                            .find(|wt| local_paths_match(path, &wt.path))
+                        {
+                            if best_match
+                                .as_ref()
+                                .is_none_or(|(best_idx, _, _)| index < *best_idx)
+                            {
+                                best_match = Some((index, repo_path, worktree.path));
+                            }
+                        }
+                    }
+                    Ok((_, _, Err(err))) => {
+                        if !is_unavailable_local_repo_error(&err) && local_probe_error.is_none() {
+                            local_probe_error = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if local_probe_error.is_none() {
+                            local_probe_error = Some(CommandError::new(
+                                "internal_error",
+                                format!("Failed to inspect registered repositories: {join_err}"),
+                            ));
+                        }
                     }
                 }
             }
@@ -1072,8 +1137,12 @@ async fn resolve_local_path_target(
 
     if is_remote_or_uri_path(path) {
         return Ok(LocalPathResolution::Error(
-            "Unregistered SSH or remote URLs cannot be opened from a deep link. Add the remote project in WorktreeView first.".into(),
+            "Unregistered SSH, UNC, or remote URLs cannot be opened from a deep link. Add the remote project in WorktreeView first.".into(),
         ));
+    }
+
+    if let Some(err) = local_probe_error {
+        return Ok(LocalPathResolution::Error(err.message));
     }
 
     Ok(LocalPathResolution::UnregisteredLocal)
@@ -1143,7 +1212,7 @@ async fn resolve_deep_link_in_pool_with_spawner(
                 label_matches.push(conn);
             }
         }
-        let mut matches = if !url_matches.is_empty() {
+        let mut matches = if spec_url.is_some() {
             url_matches
         } else {
             label_matches
@@ -1301,10 +1370,15 @@ async fn resolve_deep_link_in_pool_with_spawner(
                         .fetch_all(pool)
                         .await?;
                         match server_paths
-                            .into_iter()
-                            .find(|p| local_paths_match(&repo_arg, p))
+                            .iter()
+                            .find(|p| p.as_str() == repo_arg)
+                            .or_else(|| {
+                                server_paths
+                                    .iter()
+                                    .find(|p| server_paths_match(&repo_arg, p))
+                            })
                         {
-                            Some(found) => Some(found),
+                            Some(found) => Some(found.clone()),
                             None => {
                                 return Ok(ResolvedDeepLink::Error {
                                     message: sanitize(&format!(
@@ -1472,6 +1546,13 @@ async fn resolve_deep_link_in_pool_with_spawner(
             view,
         } => match resolve_local_path_target(pool, &path, remote_spawner).await? {
             LocalPathResolution::Matched(target) => {
+                if target.pruned_recorded_key.is_some()
+                    && matches!(scope.as_deref(), Some("working" | "all"))
+                {
+                    return Ok(ResolvedDeepLink::Error {
+                        message: "Working or all changes scope is unavailable because this worktree was pruned.".into(),
+                    });
+                }
                 let normalized_base = base.map(|b| canonical_base_sha(&b).to_string());
                 let effective_commit = commit.or_else(|| {
                     if target_ref.is_none() {
@@ -2703,6 +2784,283 @@ mod tests {
             ResolvedDeepLink::OpenThread {
                 comment_id: 42,
                 connection_id: Some(conn_url.id),
+            }
+        );
+
+        // Removing server A must not fall back to server B whose label equals A's URL.
+        sqlx::query("DELETE FROM server_connections WHERE id = ?")
+            .bind(conn_url.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after_remove = resolve_deep_link_in_pool(
+            &pool,
+            "worktreeview://thread/42?server=https%3A%2F%2Fa.example",
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(after_remove, ResolvedDeepLink::Error { .. }),
+            "expected Error after removing server A, got {after_remove:?}"
+        );
+
+        // A label starting with http:// that is not a valid URL still matches by label,
+        // matching TS normalizeServerUrl (which also validates via WHATWG URL parsing).
+        let conn_non_url_label = crate::store::save_server_connection_in_pool(
+            &pool,
+            None,
+            "https://c.example",
+            Some("http://lab (prod)"),
+            "tok-3",
+        )
+        .await
+        .unwrap();
+        let non_url_res = resolve_deep_link_in_pool(
+            &pool,
+            &format!(
+                "worktreeview://thread/42?server={}",
+                encode_query_value("http://lab (prod)")
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            non_url_res,
+            ResolvedDeepLink::OpenThread {
+                comment_id: 42,
+                connection_id: Some(conn_non_url_label.id),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn unregistered_unc_paths_are_refused_without_confirmation() {
+        let pool = test_pool().await;
+        for raw_path in [
+            r"\\attacker.example\share\repo",
+            "//attacker.example/share/repo",
+            r"/\attacker.example\share\repo",
+            r"\/attacker.example/share/repo",
+            r"\\?\UNC\attacker.example\share\repo",
+            r"/\?\UNC\attacker.example\share\repo",
+        ] {
+            let encoded = encode_query_value(raw_path);
+            let url = format!("worktreeview://repo?path={encoded}");
+            let res = resolve_deep_link_in_pool(&pool, &url).await.unwrap();
+            assert!(
+                matches!(res, ResolvedDeepLink::Error { .. }),
+                "expected Error for UNC path {raw_path}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_literal_backslashes_are_preserved_while_windows_paths_normalize() {
+        let posix_backslash = r"/repos/team\demo";
+        let posix_slash = "/repos/team/demo";
+        assert_eq!(normalize_url_path(posix_backslash), posix_backslash);
+        assert_eq!(normalize_path_slashes(posix_backslash), posix_backslash);
+        assert!(!server_paths_match(posix_backslash, posix_slash));
+        assert!(server_paths_match(posix_backslash, r"/repos/team\demo/"));
+        let built = build_review_url(posix_backslash, "main", posix_backslash, "worktree");
+        assert!(
+            built.contains("path=/repos/team%5Cdemo"),
+            "expected %5C in POSIX URL, got {built}"
+        );
+
+        assert_eq!(normalize_url_path(r"C:\Repos\Demo"), "C:/Repos/Demo");
+        assert_eq!(normalize_path_slashes(r"C:\Repos\Demo\"), "C:/Repos/Demo");
+        assert_eq!(normalize_path_slashes(r"\\?\C:\Repos\Demo"), "C:/Repos/Demo");
+    }
+
+    #[test]
+    fn pending_deep_link_deduplicates_cold_echo_and_normalized_warm_urls() {
+        let pending = PendingDeepLink::default();
+        let t0 = Instant::now();
+        let cold = pending.record_cold_at(
+            "WORKTREEVIEW://review?path=C:\\My Repos\\demo&base=main".into(),
+            t0,
+        );
+        assert_eq!(cold.id, 1);
+
+        // Warm echo formatted by url::Url::to_string() within 500ms is suppressed.
+        let echo = pending.record_warm_at(
+            "worktreeview://review?path=C:%5CMy%20Repos%5Cdemo&base=main".into(),
+            t0 + Duration::from_millis(100),
+        );
+        assert!(echo.is_none());
+
+        // Same URL past the dedup window delivers again.
+        let later = pending.record_warm_at(
+            "worktreeview://review?path=C:%5CMy%20Repos%5Cdemo&base=main".into(),
+            t0 + Duration::from_millis(600),
+        );
+        assert_eq!(later.map(|ev| ev.id), Some(2));
+
+        // Raw non-ASCII vs percent-encoded warm duplicate within 500ms is suppressed.
+        let utf8_a = pending.record_warm_at(
+            "worktreeview://review?path=/repos/caf\u{00E9}".into(),
+            t0 + Duration::from_millis(700),
+        );
+        assert_eq!(utf8_a.map(|ev| ev.id), Some(3));
+        let utf8_b = pending.record_warm_at(
+            "worktreeview://review?path=/repos/caf%C3%A9".into(),
+            t0 + Duration::from_millis(800),
+        );
+        assert!(utf8_b.is_none());
+    }
+
+    #[tokio::test]
+    async fn pruned_worktree_rejects_working_and_all_scopes() {
+        let pool = test_pool().await;
+        let repo = test_repo("deep-link-pruned-scope");
+        let head_sha = test_rev_parse(&repo, "HEAD");
+        let repo_canon = std::fs::canonicalize(&repo).unwrap();
+        let repo_str = plain_path(&repo_canon).to_string_lossy().into_owned();
+        seed_repo(&pool, &repo_str).await;
+        let pruned_wt = repo_canon
+            .join("pruned-wt")
+            .to_string_lossy()
+            .into_owned();
+        sqlx::query(
+            "INSERT INTO retrospected_surfaces (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at) \
+             VALUES (?, 'worktree', ?, 'feat/old', 'feat/old', ?, 10)",
+        )
+        .bind(&repo_str)
+        .bind(&pruned_wt)
+        .bind(&head_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let encoded = encode_query_value(&normalize_url_path(&pruned_wt));
+        for scope in ["working", "all"] {
+            let res = resolve_deep_link_in_pool(
+                &pool,
+                &format!("worktreeview://review?path={encoded}&scope={scope}"),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(res, ResolvedDeepLink::Error { .. }),
+                "expected Error for pruned worktree with scope={scope}, got {res:?}"
+            );
+        }
+
+        let committed = resolve_deep_link_in_pool(
+            &pool,
+            &format!("worktreeview://review?path={encoded}&scope=committed"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            committed,
+            ResolvedDeepLink::OpenReview {
+                pruned_recorded_key: Some(_),
+                ..
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn local_worktree_probe_ignores_unavailable_repos_but_surfaces_git_errors() {
+        let pool = test_pool().await;
+        let missing_repo = test_path("deep-link-missing-registered");
+        let non_git_dir = test_path("deep-link-non-git-registered");
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+        seed_repo(&pool, missing_repo.to_str().unwrap()).await;
+        seed_repo(&pool, non_git_dir.to_str().unwrap()).await;
+
+        let unregistered = test_path("deep-link-unregistered-target");
+        let encoded = encode_query_value(&normalize_url_path(unregistered.to_str().unwrap()));
+        let res = resolve_deep_link_in_pool(&pool, &format!("worktreeview://repo?path={encoded}"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, ResolvedDeepLink::NeedsRepoConfirmation { .. }),
+            "expected NeedsRepoConfirmation despite stale/non-git registered repos, got {res:?}"
+        );
+
+        // Corrupt a registered repo's .git/config to trigger an unexpected git_execution failure.
+        let broken_repo = test_repo("deep-link-corrupt-registered");
+        std::fs::write(broken_repo.join(".git").join("config"), "[broken\n").unwrap();
+        let broken_str = plain_path(&std::fs::canonicalize(&broken_repo).unwrap())
+            .to_string_lossy()
+            .into_owned();
+        seed_repo(&pool, &broken_str).await;
+
+        let err_res =
+            resolve_deep_link_in_pool(&pool, &format!("worktreeview://repo?path={encoded}"))
+                .await
+                .unwrap();
+        assert!(
+            matches!(err_res, ResolvedDeepLink::Error { .. }),
+            "expected Error when a registered repo fails with git_execution, got {err_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+        let _ = std::fs::remove_dir_all(&broken_repo);
+    }
+
+    #[tokio::test]
+    async fn portal_repo_filter_preserves_case_on_posix_server_projects() {
+        let pool = test_pool().await;
+        let conn = crate::store::save_server_connection_in_pool(
+            &pool,
+            None,
+            "https://srv.example",
+            Some("srv"),
+            "tok",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO server_projects (connection_id, repo_path, pinned, created_at) \
+             VALUES (?, '/srv/myrepo', 0, 1), (?, '/srv/MyRepo', 0, 2), (?, 'C:\\Work\\WinApp', 0, 3)",
+        )
+        .bind(conn.id)
+        .bind(conn.id)
+        .bind(conn.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let exact_upper =
+            resolve_deep_link_in_pool(&pool, "worktreeview://portal/reviews?repo=/srv/MyRepo")
+                .await
+                .unwrap();
+        assert_eq!(
+            exact_upper,
+            ResolvedDeepLink::OpenPortal {
+                tab: "reviews".into(),
+                repo: Some("/srv/MyRepo".into()),
+                state: None,
+                connection_id: None,
+            }
+        );
+
+        let wrong_case =
+            resolve_deep_link_in_pool(&pool, "worktreeview://portal/reviews?repo=/srv/MYREPO")
+                .await
+                .unwrap();
+        assert!(
+            matches!(wrong_case, ResolvedDeepLink::Error { .. }),
+            "expected Error for wrong-case POSIX server repo, got {wrong_case:?}"
+        );
+
+        let win_case =
+            resolve_deep_link_in_pool(&pool, "worktreeview://portal/reviews?repo=c:/work/winapp")
+                .await
+                .unwrap();
+        assert_eq!(
+            win_case,
+            ResolvedDeepLink::OpenPortal {
+                tab: "reviews".into(),
+                repo: Some(r"C:\Work\WinApp".into()),
+                state: None,
+                connection_id: None,
             }
         );
     }

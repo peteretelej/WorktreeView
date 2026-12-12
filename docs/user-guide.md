@@ -571,7 +571,7 @@ Deep links stay strictly read-only:
 
 - If a link targets a local path that is not yet registered in WorktreeView, an inline confirmation banner asks whether to add it (**Add repository & open** or **Cancel**); nothing is added or inspected with Git until you confirm.
 - If a link names a branch or commit that is not fetched locally on an already-registered repository, an inline banner offers **Fetch remotes & retry** instead of fetching automatically.
-- Unregistered remote SSH paths, unknown servers, unknown IDs, or malformed URLs show an inline error banner without running Git or SSH.
+- Unregistered remote SSH or UNC network paths, unknown servers, unknown IDs, or malformed URLs show an inline error banner without running Git or SSH.
 
 ## Troubleshooting
 

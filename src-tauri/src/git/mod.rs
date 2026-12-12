@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use exec::{
     acceptable_diff_exit, fetch_remote_branch, fetch_remotes, git_args, git_execution_error,
-    raw_git_execution_error, run_git, run_git_with_stdin, stdin_git_command, MAX_OUTPUT,
+    raw_git_execution_error, run_git, run_git_with_env, run_git_with_stdin, stdin_git_command,
+    MAX_OUTPUT,
 };
 #[cfg(test)]
 pub(crate) use exec::{read_bounded, spawn_counted};
