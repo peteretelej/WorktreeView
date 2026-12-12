@@ -915,8 +915,8 @@ async fn list_submissions(state: &TransportState, args: ReviewIdentityArgs) -> T
 
 // The tool result's request row: the stored fields plus the requester
 // display. The engine owns every mutation; this only renders.
-fn request_row_value(request: &ReviewRequest, requester: &str) -> Value {
-    json!({
+fn request_row_value(request: &ReviewRequest, requester: &str, emit_deep_links: bool) -> Value {
+    let mut value = json!({
         "id": request.id,
         "repo_path": request.repo_path,
         "base_sha": request.base_sha,
@@ -932,7 +932,16 @@ fn request_row_value(request: &ReviewRequest, requester: &str) -> Value {
         "created_at": request.created_at,
         "updated_at": request.updated_at,
         "requester": requester,
-    })
+    });
+    if emit_deep_links {
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert(
+                "url".into(),
+                json!(crate::deep_link::build_request_url(request.id)),
+            );
+        }
+    }
+    value
 }
 
 // The requester display: the token's name, or human for human-keyed rows
@@ -982,7 +991,7 @@ async fn request_review(
     .await
     .map_err(|error| error.message)?;
     let requester = requester_display(&state.pool, &request).await?;
-    payload(request_row_value(&request, &requester))
+    payload(request_row_value(&request, &requester, state.emit_deep_links))
 }
 
 // The announce tool: same engine entry as the raw face's method, same
@@ -1009,7 +1018,7 @@ async fn announce_review(
     .await
     .map_err(|error| error.message)?;
     let requester = requester_display(&state.pool, &request).await?;
-    payload(request_row_value(&request, &requester))
+    payload(request_row_value(&request, &requester, state.emit_deep_links))
 }
 
 async fn list_review_requests(state: &TransportState, args: ListReviewRequestsArgs) -> ToolOutcome {
@@ -1030,7 +1039,7 @@ async fn list_review_requests(state: &TransportState, args: ListReviewRequestsAr
         .map_err(|error| format!("The review requests could not be listed: {error}"))?;
     let listed: Vec<Value> = rows
         .iter()
-        .map(|row| request_list_row(row, now))
+        .map(|row| request_list_row(row, now, state.emit_deep_links))
         .collect::<Result<Vec<_>, String>>()?;
     payload(listed)
 }
@@ -1069,7 +1078,31 @@ async fn list_threads(state: &TransportState, args: ListThreadsArgs) -> ToolOutc
         });
     }
     groups.retain(|group| !group.threads.is_empty());
-    payload(groups)
+    if !state.emit_deep_links {
+        return payload(groups);
+    }
+    let mut rendered = Vec::with_capacity(groups.len());
+    for group in groups {
+        let root_ids: Vec<i64> = group
+            .threads
+            .iter()
+            .map(|thread| thread.root_comment_id)
+            .collect();
+        let mut value = serde_json::to_value(&group)
+            .map_err(|error| format!("The threads could not be serialized: {error}"))?;
+        if let Some(threads) = value.get_mut("threads").and_then(Value::as_array_mut) {
+            for (thread_val, root_id) in threads.iter_mut().zip(root_ids) {
+                if let Some(fields) = thread_val.as_object_mut() {
+                    fields.insert(
+                        "url".into(),
+                        json!(crate::deep_link::build_thread_url(root_id)),
+                    );
+                }
+            }
+        }
+        rendered.push(value);
+    }
+    payload(rendered)
 }
 
 // The bounded activity cursor: everything after the caller's last seen
@@ -1102,7 +1135,11 @@ async fn list_activity(state: &TransportState, args: ListActivityArgs) -> ToolOu
 }
 
 // One stored request plus its derived triage fields from the grouped query.
-fn request_list_row(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<Value, String> {
+fn request_list_row(
+    row: &sqlx::sqlite::SqliteRow,
+    now: i64,
+    emit_deep_links: bool,
+) -> Result<Value, String> {
     let field = |error: sqlx::Error| format!("A stored review request could not be read: {error}");
     let parse_list = |column: &str, raw: String| {
         serde_json::from_str::<Vec<String>>(&raw)
@@ -1132,7 +1169,11 @@ fn request_list_row(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<Value, St
         updated_at: row.try_get("updated_at").map_err(field)?,
     };
     let requester_name: Option<String> = row.try_get("requester_name").map_err(field)?;
-    let mut value = request_row_value(&request, &requester_name.unwrap_or_else(|| "human".into()));
+    let mut value = request_row_value(
+        &request,
+        &requester_name.unwrap_or_else(|| "human".into()),
+        emit_deep_links,
+    );
     let fields = value.as_object_mut().expect("request rows are objects");
     fields.insert("age_ms".into(), json!((now - created_at).max(0)));
     fields.insert(
@@ -1210,7 +1251,7 @@ async fn update_review_request(
         }
     };
     let requester = requester_display(&state.pool, &request).await?;
-    payload(request_row_value(&request, &requester))
+    payload(request_row_value(&request, &requester, state.emit_deep_links))
 }
 
 // One announcement per successful agent comment mutation: the review
@@ -1246,6 +1287,7 @@ async fn create_comment(
         .map_err(|error| error.message)?;
     let author_model = normalize_model_label(args.author_model.as_deref())?;
     let kind = validate_kind(&args.kind).map_err(|error| error.message)?;
+    let is_canvas = kind.is_some();
     let comment = create_unbound_comment_in_pool(
         &state.pool,
         &args.repo_path,
@@ -1275,7 +1317,19 @@ async fn create_comment(
         action: "created",
         agent_name: identity.name.clone(),
     });
-    payload(comment)
+    let mut value = serde_json::to_value(&comment)
+        .map_err(|error| format!("The comment could not be serialized: {error}"))?;
+    if state.emit_deep_links {
+        let url = if is_canvas {
+            crate::deep_link::build_canvas_url(comment.id())
+        } else {
+            crate::deep_link::build_thread_url(comment.id())
+        };
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("url".into(), json!(url));
+        }
+    }
+    payload(value)
 }
 
 #[derive(Deserialize)]
@@ -1291,11 +1345,25 @@ async fn list_canvas_docs(
     ensure_repo_open(state, &args.repo_path)
         .await
         .map_err(|error| error.message)?;
-    payload(
-        list_canvas_docs_in_pool(&state.pool, &args.repo_path)
-            .await
-            .map_err(|error| error.message)?,
-    )
+    let docs = list_canvas_docs_in_pool(&state.pool, &args.repo_path)
+        .await
+        .map_err(|error| error.message)?;
+    let mut listed = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let id = doc.comment.id();
+        let mut value = serde_json::to_value(&doc)
+            .map_err(|error| format!("The canvas document could not be serialized: {error}"))?;
+        if state.emit_deep_links {
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert(
+                    "url".into(),
+                    json!(crate::deep_link::build_canvas_url(id)),
+                );
+            }
+        }
+        listed.push(value);
+    }
+    payload(listed)
 }
 
 async fn reply_comment(
@@ -1516,6 +1584,7 @@ mod tests {
             request_changes: noop_request_changes(),
             status: dummy_status(),
             events: None,
+            emit_deep_links: true,
         };
         (state, secret)
     }
@@ -2178,6 +2247,7 @@ mod tests {
             request_changes: noop_request_changes(),
             status: dummy_status(),
             events: None,
+            emit_deep_links: true,
         };
         let payload = call_tool_raw(
             &state,
@@ -2228,6 +2298,7 @@ mod tests {
             request_changes: noop_request_changes(),
             status: dummy_status(),
             events: None,
+            emit_deep_links: true,
         };
         let created = call_tool_raw(
             &state,
@@ -2486,6 +2557,7 @@ mod tests {
             request_changes: noop_request_changes(),
             status: dummy_status(),
             events: None,
+            emit_deep_links: true,
         };
         let root_id = seed_review_with_comment(&pool, &state, &secret).await;
         announced.lock().unwrap().clear();
@@ -3441,6 +3513,7 @@ mod tests {
             request_changes: changes,
             status: dummy_status(),
             events: None,
+            emit_deep_links: true,
         };
         let created = seed_request(&state, &secret, "/demo", "head-1").await;
         let id = created["id"].as_i64().unwrap();
@@ -3707,5 +3780,247 @@ mod tests {
         assert_eq!(owner, Some(default_id));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_gate_deep_link_urls_by_emit_deep_links() {
+        let pool = test_pool().await;
+        seed_repo(&pool, "/demo").await;
+        let (desktop_state, secret) = test_state(pool.clone()).await;
+        let server_state = TransportState {
+            emit_deep_links: false,
+            ..desktop_state.clone()
+        };
+
+        // create_comment: plain thread -> thread/<id> on desktop, absent on server.
+        let desktop_thread = result_text(
+            &call_tool_raw(
+                &desktop_state,
+                &secret,
+                "create_comment",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "body": "desktop thread",
+                }),
+            )
+            .await,
+        );
+        let thread_id = desktop_thread["id"].as_i64().unwrap();
+        assert_eq!(desktop_thread["url"], format!("worktreeview://thread/{thread_id}"));
+
+        let server_thread = result_text(
+            &call_tool_raw(
+                &server_state,
+                &secret,
+                "create_comment",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "body": "server thread",
+                }),
+            )
+            .await,
+        );
+        assert!(server_thread.get("url").is_none());
+
+        // create_comment: canvas doc (kind set) -> canvas/<id> on desktop, absent on server.
+        let desktop_canvas = result_text(
+            &call_tool_raw(
+                &desktop_state,
+                &secret,
+                "create_comment",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "body": "# Desktop canvas",
+                    "kind": "walkthrough",
+                }),
+            )
+            .await,
+        );
+        let canvas_id = desktop_canvas["id"].as_i64().unwrap();
+        assert_eq!(desktop_canvas["url"], format!("worktreeview://canvas/{canvas_id}"));
+
+        let server_canvas = result_text(
+            &call_tool_raw(
+                &server_state,
+                &secret,
+                "create_comment",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "body": "# Server canvas",
+                    "kind": "notes",
+                }),
+            )
+            .await,
+        );
+        assert!(server_canvas.get("url").is_none());
+
+        // list_canvas_docs -> canvas/<id> on desktop, absent on server.
+        let desktop_docs = result_text(
+            &call_tool_raw(
+                &desktop_state,
+                &secret,
+                "list_canvas_docs",
+                json!({ "repo_path": "/demo" }),
+            )
+            .await,
+        );
+        let docs_arr = desktop_docs.as_array().unwrap();
+        assert!(docs_arr.iter().any(|doc| {
+            doc["id"].as_i64() == Some(canvas_id)
+                && doc["url"] == format!("worktreeview://canvas/{canvas_id}")
+        }));
+        let server_docs = result_text(
+            &call_tool_raw(
+                &server_state,
+                &secret,
+                "list_canvas_docs",
+                json!({ "repo_path": "/demo" }),
+            )
+            .await,
+        );
+        for doc in server_docs.as_array().unwrap() {
+            assert!(doc.get("url").is_none());
+        }
+
+        // list_threads -> thread/<root_comment_id> on desktop, absent on server.
+        let desktop_threads = result_text(
+            &call_tool_raw(&desktop_state, &secret, "list_threads", json!({})).await,
+        );
+        let first_threads = desktop_threads[0]["threads"].as_array().unwrap();
+        assert!(first_threads.iter().any(|t| {
+            t["root_comment_id"].as_i64() == Some(thread_id)
+                && t["url"] == format!("worktreeview://thread/{thread_id}")
+        }));
+        let server_threads = result_text(
+            &call_tool_raw(&server_state, &secret, "list_threads", json!({})).await,
+        );
+        for group in server_threads.as_array().unwrap() {
+            for t in group["threads"].as_array().unwrap() {
+                assert!(t.get("url").is_none());
+            }
+        }
+
+        // request_review -> request/<id> on desktop, absent on server.
+        let desktop_req = result_text(
+            &call_tool_raw(
+                &desktop_state,
+                &secret,
+                "request_review",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "head_sha": "head-1",
+                }),
+            )
+            .await,
+        );
+        let req_id = desktop_req["id"].as_i64().unwrap();
+        assert_eq!(desktop_req["url"], format!("worktreeview://request/{req_id}"));
+
+        let server_req = result_text(
+            &call_tool_raw(
+                &server_state,
+                &secret,
+                "request_review",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base-2",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "head_sha": "head-2",
+                }),
+            )
+            .await,
+        );
+        assert!(server_req.get("url").is_none());
+
+        // announce_review -> request/<id> on desktop, absent on server.
+        let desktop_ann = result_text(
+            &call_tool_raw(
+                &desktop_state,
+                &secret,
+                "announce_review",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base-3",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "head_sha": "head-3",
+                }),
+            )
+            .await,
+        );
+        let ann_id = desktop_ann["id"].as_i64().unwrap();
+        assert_eq!(desktop_ann["url"], format!("worktreeview://request/{ann_id}"));
+
+        let server_ann = result_text(
+            &call_tool_raw(
+                &server_state,
+                &secret,
+                "announce_review",
+                json!({
+                    "repo_path": "/demo",
+                    "base_sha": "base-4",
+                    "target_key": "/demo",
+                    "target_kind": "worktree",
+                    "head_sha": "head-4",
+                }),
+            )
+            .await,
+        );
+        assert!(server_ann.get("url").is_none());
+
+        // list_review_requests -> request/<id> on desktop, absent on server.
+        let desktop_list = result_text(
+            &call_tool_raw(&desktop_state, &secret, "list_review_requests", json!({})).await,
+        );
+        for row in desktop_list.as_array().unwrap() {
+            let id = row["id"].as_i64().unwrap();
+            assert_eq!(row["url"], format!("worktreeview://request/{id}"));
+        }
+        let server_list = result_text(
+            &call_tool_raw(&server_state, &secret, "list_review_requests", json!({})).await,
+        );
+        for row in server_list.as_array().unwrap() {
+            assert!(row.get("url").is_none());
+        }
+
+        // update_review_request -> request/<id> on desktop, absent on server.
+        let reviewer = create_agent_token_in_pool(&pool, "reviewer-agent").await.unwrap();
+        let desktop_claim = result_text(
+            &call_tool_raw(
+                &desktop_state,
+                &reviewer.secret,
+                "update_review_request",
+                json!({ "id": req_id, "action": "claim" }),
+            )
+            .await,
+        );
+        assert_eq!(desktop_claim["url"], format!("worktreeview://request/{req_id}"));
+
+        let server_approve = result_text(
+            &call_tool_raw(
+                &server_state,
+                &reviewer.secret,
+                "update_review_request",
+                json!({ "id": req_id, "action": "approve" }),
+            )
+            .await,
+        );
+        assert!(server_approve.get("url").is_none());
     }
 }

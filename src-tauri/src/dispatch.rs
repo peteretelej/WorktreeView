@@ -11,7 +11,7 @@
 //! that does not parse into the command's arguments answers 400
 //! `invalid_arguments`.
 //!
-//! Coverage mirrors the shipped 64-command IPC surface, classified once:
+//! Coverage mirrors the shipped 66-command IPC surface, classified once:
 //!
 //! 33 straight dispatch routes (the human review domain): `open_repo`,
 //! `list_repos`, `list_worktrees`, `list_worktree_status`, `remove_repo`,
@@ -63,7 +63,7 @@
 //! app talks to is viewer-local state, and a server's own deployment
 //! is configured on its host, not over its API).
 //!
-//! The other 11 commands stay off HTTP for two reasons. Ten are desktop
+//! The other 13 commands stay off HTTP for two reasons. Twelve are desktop
 //! app operations with no server meaning: `check_for_updates`,
 //! `get_update_status`, `install_update` and `restart_app` (the in-app
 //! updater acts on the desktop install), `get_autostart_enabled` and
@@ -71,8 +71,10 @@
 //! desktop), `list_skill_targets`, `install_skill_target` and
 //! `set_skill_prompt` (they detect and install the agent skill in the
 //! viewer's own agent folders and record the viewer's dismissed install
-//! prompt), and `open_url` (it opens a link in the desktop browser). The
-//! eleventh, `list_canvas_docs`, is a store read served on the MCP face;
+//! prompt), `open_url` (it opens a link in the desktop browser), and
+//! `take_pending_deep_link` and `resolve_deep_link` (they drain and resolve
+//! OS `worktreeview://` protocol activations on the desktop). The
+//! thirteenth, `list_canvas_docs`, is a store read served on the MCP face;
 //! the command API has no route for it.
 
 use crate::agents::{
@@ -814,6 +816,7 @@ mod tests {
             request_changes: noop_request_changes(),
             status: status_handle(),
             events: None,
+            emit_deep_links: false,
         }
     }
 

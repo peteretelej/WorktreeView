@@ -199,7 +199,7 @@ pub(crate) async fn list_worktrees_in_pool(
     }
 }
 
-async fn list_worktrees_local(path: &Path) -> Result<Vec<Worktree>, CommandError> {
+pub(crate) async fn list_worktrees_local(path: &Path) -> Result<Vec<Worktree>, CommandError> {
     let (exit_code, stdout, stderr) = run_git(
         path,
         &[
@@ -1369,6 +1369,21 @@ pub(crate) async fn open_url(url: String) -> Result<(), CommandError> {
     tauri_plugin_opener::open_url(trimmed, None::<&str>).map_err(|error| {
         CommandError::new("open_failed", format!("The link could not be opened: {error}"))
     })
+}
+
+#[tauri::command]
+pub(crate) fn take_pending_deep_link(
+    pending: tauri::State<'_, crate::deep_link::PendingDeepLink>,
+) -> Option<crate::deep_link::DeepLinkEvent> {
+    pending.take()
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_deep_link(
+    url: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::deep_link::ResolvedDeepLink, CommandError> {
+    crate::deep_link::resolve_deep_link_in_pool(&state.pool, &url).await
 }
 
 // The remote copy-to-temp: the reviewed worktree file is fetched under the

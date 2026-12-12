@@ -1,6 +1,7 @@
 mod agents;
 mod cache;
 mod commands;
+mod deep_link;
 mod dispatch;
 mod events;
 mod git;
@@ -32,10 +33,10 @@ use commands::{
     list_surfaces, list_worktree_status, list_worktrees, mark_activity_seen,
     match_comment_anchors, open_log_dir, open_remote_repo, open_repo, open_review_file,
     open_url, read_review_file, read_review_file_bytes, read_review_patch, remove_repo,
-    remove_server_project, reply_comment, restart_mcp, save_server_connection, search_portal,
-    set_autostart_enabled, set_comment_resolved, set_repo_default_base, set_repo_pinned,
-    set_server_project_pinned, set_settings, set_skill_prompt, set_surface_pinned,
-    update_review_request,
+    remove_server_project, reply_comment, resolve_deep_link, restart_mcp, save_server_connection,
+    search_portal, set_autostart_enabled, set_comment_resolved, set_repo_default_base,
+    set_repo_pinned, set_server_project_pinned, set_settings, set_skill_prompt,
+    set_surface_pinned, take_pending_deep_link, update_review_request,
 };
 use serde::Serialize;
 use sqlx::{sqlite::SqliteConnectOptions, SqlitePool};
@@ -259,13 +260,22 @@ fn set_aside_store(db_path: &Path) -> std::io::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .manage(deep_link::PendingDeepLink::default())
         .plugin(
             // Registered first: a second launch hands itself over to the
             // running process here (Windows keys the handover mutex on the
             // app identifier), which is what keeps the endpoint owner to
             // exactly one process.
-            tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)),
+            tauri_plugin_single_instance::init(|app, args, _cwd| {
+                show_main_window(app);
+                if let Some(url) =
+                    deep_link::deep_link_arg_from(args.into_iter().map(std::ffi::OsString::from))
+                {
+                    deep_link::deliver_warm_url(app, url);
+                }
+            }),
         )
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(
             // The file log is the support artifact: capped rolling files in
             // the app log dir, info level, never token secrets, note or
@@ -351,6 +361,8 @@ pub fn run() {
             read_review_file, read_review_file_bytes,
             open_review_file,
             open_url,
+            take_pending_deep_link,
+            resolve_deep_link,
             open_log_dir,
             get_settings,
             set_settings,
@@ -607,6 +619,49 @@ fn checkout_label(exe_dir: &Path) -> Option<String> {
 }
 
 fn initialize(app: &tauri::App) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if deep_link::should_register_runtime(
+        true,
+        cfg!(debug_assertions),
+        std::env::var_os("APPIMAGE").is_some(),
+        updates::store_managed(),
+    ) {
+        use tauri_plugin_deep_link::DeepLinkExt;
+        if let Err(error) = app.deep_link().register_all() {
+            log::warn!("deep-link runtime registration skipped: {error}");
+        }
+    }
+    {
+        use tauri_plugin_deep_link::DeepLinkExt;
+        let cold_url = app
+            .deep_link()
+            .get_current()
+            .ok()
+            .flatten()
+            .and_then(|urls| {
+                urls.into_iter()
+                    .map(|url| url.to_string())
+                    .filter(|url| deep_link::has_scheme_prefix(url))
+                    .last()
+            })
+            .or_else(|| deep_link::deep_link_arg_from(std::env::args_os()));
+        if let Some(url) = cold_url {
+            app.state::<deep_link::PendingDeepLink>().record_cold(url);
+        }
+        let handle = app.handle().clone();
+        app.deep_link().on_open_url(move |event| {
+            let url = event
+                .urls()
+                .into_iter()
+                .map(|url| url.to_string())
+                .filter(|url| deep_link::has_scheme_prefix(url))
+                .last();
+            if let Some(url) = url {
+                show_main_window(&handle);
+                deep_link::deliver_warm_url(&handle, url);
+            }
+        });
+    }
     let home_root = app
         .path()
         .home_dir()

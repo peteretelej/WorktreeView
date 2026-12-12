@@ -50,7 +50,7 @@ fn set_phase(app: &AppHandle, phase: UpdateStatus) {
 // environment exposes the package family name to the app (and to any
 // process it spawns), so the value must name this app and not merely
 // exist.
-fn store_managed() -> bool {
+pub(crate) fn store_managed() -> bool {
     std::env::var("PACKAGE_FAMILY_NAME")
         .map(|family| family.to_ascii_lowercase().contains("worktreeview"))
         .unwrap_or(false)
