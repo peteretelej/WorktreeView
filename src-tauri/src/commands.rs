@@ -7,7 +7,8 @@ use crate::git::{
     filter_override_args, git_args, git_execution_error, new_nonce,
     parse_configured_filter_names, parse_status_count, parse_worktrees, raw_git_execution_error,
     read_target, read_worktree_target, repo_is_remote, remote_branch_of_tracking_ref, run_git,
-    run_remote_batch_with, run_remote_fetch_with, run_remote_read_with, validate_fetch_name,
+    run_git_with_env, run_remote_batch_with, run_remote_fetch_with, run_remote_read_with,
+    validate_fetch_name,
     validate_file, validate_ref, validate_work_tree_with, CommitPage, ReadTarget,
     RemoteTarget, Worktree,
 };
@@ -200,7 +201,9 @@ pub(crate) async fn list_worktrees_in_pool(
 }
 
 pub(crate) async fn list_worktrees_local(path: &Path) -> Result<Vec<Worktree>, CommandError> {
-    let (exit_code, stdout, stderr) = run_git(
+    // Pin C locale because git_execution_error machine-parses stderr for
+    // "not a git repository" to classify unavailable registered folders.
+    let (exit_code, stdout, stderr) = run_git_with_env(
         path,
         &[
             "-c",
@@ -209,6 +212,7 @@ pub(crate) async fn list_worktrees_local(path: &Path) -> Result<Vec<Worktree>, C
             "list",
             "--porcelain",
         ],
+        &[("LC_ALL", "C"), ("LANG", "C")],
     )
     .await?;
     if exit_code != 0 {
