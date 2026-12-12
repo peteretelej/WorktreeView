@@ -243,6 +243,9 @@ pub(crate) struct TransportState {
     // wires its sinks to the webview; the SSE route subscribes to it. None
     // on the desktop, where GET /events keeps its generic answer.
     pub(crate) events: Option<broadcast::Sender<PushEvent>>,
+    // True on desktop listeners so agent responses carry additive
+    // `worktreeview://` links; false on headless `worktreeview-server`.
+    pub(crate) emit_deep_links: bool,
 }
 
 #[derive(Deserialize)]
@@ -472,6 +475,14 @@ async fn handle_post_review(
     .await
     {
         Ok(submission_id) => {
+            let review_url = state.emit_deep_links.then(|| {
+                crate::deep_link::build_review_url(
+                    &identity_fields.repo_path,
+                    &identity_fields.base_sha,
+                    &identity_fields.target_key,
+                    &identity_fields.target_kind,
+                )
+            });
             (state.arrivals)(SubmissionArrival {
                 repo_path: identity_fields.repo_path,
                 base_sha: identity_fields.base_sha,
@@ -480,12 +491,18 @@ async fn handle_post_review(
                 submission_id,
                 agent_name: submission.agent_name().to_string(),
             });
+            let mut result = json!({ "submission_id": submission_id });
+            if let Some(url) = review_url {
+                if let Some(fields) = result.as_object_mut() {
+                    fields.insert("url".into(), json!(url));
+                }
+            }
             (
                 StatusCode::OK,
                 Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": { "submission_id": submission_id }
+                    "result": result
                 })),
             )
                 .into_response()
@@ -555,15 +572,36 @@ async fn handle_announce_review(
     )
     .await
     {
-        Ok(request) => (
-            StatusCode::OK,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "request": request }
-            })),
-        )
-            .into_response(),
+        Ok(request) => {
+            let mut request_value = match serde_json::to_value(&request) {
+                Ok(value) => value,
+                Err(error) => {
+                    return rpc_error(
+                        &id,
+                        StatusCode::OK,
+                        INTERNAL_ERROR,
+                        format!("The review request could not be serialized: {error}"),
+                    );
+                }
+            };
+            if state.emit_deep_links {
+                if let Some(fields) = request_value.as_object_mut() {
+                    fields.insert(
+                        "url".into(),
+                        json!(crate::deep_link::build_request_url(request.id)),
+                    );
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "request": request_value }
+                })),
+            )
+                .into_response()
+        }
         Err(error) if error.code == "invalid_request" => {
             rpc_error(&id, StatusCode::OK, INVALID_PARAMS, error.message)
         }
@@ -1105,6 +1143,7 @@ pub(crate) async fn start_with_events(
 ) -> Result<Option<TransportHandle>, String> {
     status.reset_from_config(&config);
     let TransportDeps { data_dir, arrivals, refreshes, comment_changes, request_changes } = deps;
+    let emit_deep_links = events.is_none();
     let state = TransportState {
         pool,
         arrivals,
@@ -1113,6 +1152,7 @@ pub(crate) async fn start_with_events(
         request_changes,
         status: status.clone(),
         events,
+        emit_deep_links,
     };
     if !config.enabled {
         return Ok(None);
@@ -1315,6 +1355,7 @@ mod tests {
             request_changes: noop_request_changes(),
             status: dummy_status(),
             events: None,
+            emit_deep_links: true,
         };
         (state, secret)
     }
@@ -1588,6 +1629,7 @@ mod tests {
             request_changes: noop_request_changes(),
             status: dummy_status(),
             events: None,
+            emit_deep_links: false,
         };
         let (status, _) =
             post_api_raw(state, Some(&admin.secret), "/api/no_such_command", "{}").await;
@@ -2581,5 +2623,63 @@ mod tests {
         assert!(owner.0.lock().await.is_some(), "the restarted listener is owned again");
         owner.0.lock().await.take().unwrap().stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_post_review_and_announce_review_gate_url_by_emit_deep_links() {
+        let pool = test_pool().await;
+        seed_repo(&pool, "/demo").await;
+        let (desktop_state, secret) = test_state(pool.clone(), Arc::new(|_| {})).await;
+        let server_state = TransportState {
+            emit_deep_links: false,
+            ..desktop_state.clone()
+        };
+
+        let (_, desktop_post) = post(
+            desktop_state.clone(),
+            Some(&secret),
+            &rpc_body(json!(1), "post_review", review_params("/demo")),
+        )
+        .await;
+        assert_eq!(
+            desktop_post["result"]["url"],
+            "worktreeview://review?path=/demo&base=base"
+        );
+
+        let (_, server_post) = post(
+            server_state.clone(),
+            Some(&secret),
+            &rpc_body(json!(2), "post_review", review_params("/demo")),
+        )
+        .await;
+        assert!(server_post["result"].get("url").is_none());
+
+        let announce_params = json!({
+            "repo_path": "/demo",
+            "base_sha": "base-sha",
+            "target_key": "/demo",
+            "target_kind": "worktree",
+            "head_sha": "head-sha",
+            "note": "ready",
+        });
+        let (_, desktop_announce) = post(
+            desktop_state,
+            Some(&secret),
+            &rpc_body(json!(3), "announce_review", announce_params.clone()),
+        )
+        .await;
+        let req_id = desktop_announce["result"]["request"]["id"].as_i64().unwrap();
+        assert_eq!(
+            desktop_announce["result"]["request"]["url"],
+            format!("worktreeview://request/{req_id}")
+        );
+
+        let (_, server_announce) = post(
+            server_state,
+            Some(&secret),
+            &rpc_body(json!(4), "announce_review", announce_params),
+        )
+        .await;
+        assert!(server_announce["result"]["request"].get("url").is_none());
     }
 }
