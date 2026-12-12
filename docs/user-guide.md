@@ -425,8 +425,9 @@ a review.
 **Open in review** sits with the breadcrumb and jumps to the review this
 thread lives on, scrolling the comments pane to the thread and landing
 the diff on an anchored line, so precise anchor drift keeps being a
-review-surface question. **Copy link** shares the thread's in-app path
-(`pulse/thread/<id>`) as text; it is an in-app route label, not a URL.
+review-surface question. **Copy link** copies the thread's
+`worktreeview://thread/<id>` deep link (including `?server=...` for
+server-backed threads); see [Open and share deep links](#open-and-share-deep-links).
 
 ![A thread opened in its review, anchored in the diff with the conversation expanded](images/guide-pulse-thread.webp)
 
@@ -547,6 +548,30 @@ token prints once), delete a user (the server refuses to delete the last
 admin), and mint or delete agent tokens. The server checks the admin
 right on every action, and its refusals surface as errors in the
 section; the app never guesses who is an admin.
+
+## Open and share deep links
+
+WorktreeView registers the `worktreeview://` URL scheme (in installed releases; Linux AppImages register on launch, while `npm run dev` debug builds leave OS registration untouched) so links from terminal output, chat, issue trackers, or comments open directly in the running app.
+
+Supported routes:
+
+- `worktreeview://review?path=<repo-or-worktree>`: open a review. Optional query parameters: `base=<ref>`, `ref=<branch-or-ref>` or `commit=<sha>` (mutually exclusive), `scope=all|committed|working`, `reversed=1`, `file=<relative-path>`, `line=<n>` or `lines=<start>-<end>`, and `view=diff|file`.
+- `worktreeview://repo?path=<repo>`: open a repository's project overview.
+- `worktreeview://history?path=<repo-or-worktree>`: open commit history (optional `ref=<ref>`, `commit=<sha>`, `file=<relative-path>`).
+- `worktreeview://thread/<id>`: open a stored comment thread by root comment ID.
+- `worktreeview://canvas/<id>`: open a stored Canvas document by comment ID.
+- `worktreeview://request/<id>`: open a stored review request by request ID.
+- `worktreeview://portal/<tab>`: open Pulse on `inbox`, `reviews`, `threads`, or `activity` (optional `repo=<path>`, `state=<filter>`).
+
+Any route accepts an optional `server=<url-or-label>` parameter matching a server connection's label or URL configured in **Settings > Servers**. When a link omits `server=` and the same exact path string is registered both locally and on a connected server, the local repository takes precedence; add `server=<url-or-label>` explicitly to target the server project.
+
+Use the **Copy link** button in a review header, thread detail header, or Canvas document header to copy a ready-to-share `worktreeview://` URL (server-backed views include `server=` automatically). Links using `worktreeview://` inside markdown comments and Canvas documents are clickable and navigate in-app without leaving WorktreeView.
+
+Deep links stay strictly read-only:
+
+- If a link targets a local path that is not yet registered in WorktreeView, an inline confirmation banner asks whether to add it (**Add repository & open** or **Cancel**); nothing is added or inspected with Git until you confirm.
+- If a link names a branch or commit that is not fetched locally on an already-registered repository, an inline banner offers **Fetch remotes & retry** instead of fetching automatically.
+- Unregistered remote SSH paths, unknown servers, unknown IDs, or malformed URLs show an inline error banner without running Git or SSH.
 
 ## Troubleshooting
 

@@ -158,6 +158,18 @@ Reference documentation (tool schemas, submission schema, error
 semantics): `docs/agent-submissions.md` in the app repo; connecting an
 agent: `docs/connect-an-agent.md`.
 
+## Deep links (`worktreeview://`)
+
+Desktop MCP and JSON-RPC responses (`post_review`, `announce_review`, `request_review`, `list_review_requests`, `update_review_request`, `create_comment`, `list_canvas_docs`, `list_threads`) include an additive `"url"` field carrying a `worktreeview://` link you can paste directly into chat, comments, Canvas docs, or reports. Headless `worktreeview-server` omits `"url"` so remote server IDs never collide with local desktop IDs.
+
+Canonical routes when composing links directly:
+
+- Stateless targets: `worktreeview://review?path=<repo-or-worktree>` (optional `base`, `ref` or `commit`, `scope=all|committed|working`, `reversed=1`, `file`, `line` or `lines=start-end`, `view=diff|file`), `worktreeview://repo?path=<repo>`, `worktreeview://history?path=<repo-or-worktree>` (optional `ref`, `commit`, `file`).
+- Stateful targets: `worktreeview://thread/<id>`, `worktreeview://canvas/<id>`, `worktreeview://request/<id>`, `worktreeview://portal/<tab>` (`inbox`, `reviews`, `threads`, or `activity`; optional `repo`, `state`).
+- Server targeting: append `server=<url-or-label>` to target a configured WorktreeView server connection (without `server=`, a matching local repo path takes precedence over a server project with the same path).
+- Path and encoding rules: use forward slashes on Windows (`C:/repos/demo`) and Markdown-safe percent-encoding leaving `[A-Za-z0-9._~:/-]` unencoded while percent-encoding spaces, parentheses, brackets, pipes, and other characters as uppercase `%XX`.
+- Safety posture: opening a deep link is read-only. Unregistered local paths pause at a one-click confirmation banner before adding or running Git, unfetched refs offer a one-click fetch banner, and unregistered SSH remote paths are refused.
+
 ## Rules and limits
 
 - The comment body, anchor, severity, and `author_model` (max 200 chars)

@@ -252,6 +252,15 @@ for every caller on every face.
   described above; a server-side equivalent (the server reaching other
   machines) remains future work.
 
+## Deep links (`worktreeview://`)
+
+- One scheme (`worktreeview://`) is accepted; untrusted URLs from OS protocol launches, CLI arguments, single-instance handoffs, or rendered markdown are parsed and validated exclusively in Rust (`deep_link.rs`). Inputs over 2,048 bytes, control or NUL characters (raw or percent-encoded), malformed percent escapes, `-`-prefixed or whitespace Git refs, and `file=` values containing `..`, leading slashes, or Windows drive prefixes are rejected before any lookup runs.
+- Opening a deep link is strictly read-only: resolution spawns zero `git` or `ssh` processes on unregistered paths and never triggers automatic fetches.
+- Unregistered local paths pause at an explicit one-click confirmation banner (`Add repository & open`, which runs the existing `open_repo` validation and store registration only after user confirmation); clicking `Cancel` leaves the repository unregistered. Unregistered SSH remote identities and arbitrary URI schemes are strictly refused with an error banner. When a link names an unfetched ref on an already-registered repository, resolution offers a one-click `Fetch remotes & retry` banner (`fetch_project`) rather than fetching automatically.
+- `take_pending_deep_link` and `resolve_deep_link` are desktop-only IPC commands excluded from the HTTP command API. `open_url` keeps its `http`, `https`, and `mailto` allowlist unchanged and never accepts `worktreeview:`; in-app markdown links with the `worktreeview:` scheme route directly into `resolve_deep_link` without navigating the webview or invoking the OS shell.
+- OS protocol registration is owned by release installers (Windows NSIS/WiX, Store MSIX `uap3:Protocol`, macOS `Info.plist`, Linux `.deb`/`.rpm`). On Linux AppImage release builds (when `APPIMAGE` is set and the build is neither debug nor Store-managed), the app registers the scheme at runtime; debug builds (`npm run dev`) never touch OS protocol registration.
+- Headless `worktreeview-server` omits `"url"` fields from MCP and JSON-RPC responses so remote server numeric IDs never collide with local desktop SQLite IDs.
+
 ## Test isolation
 
 The desktop e2e suite runs the real bundled app in a container with no

@@ -192,10 +192,10 @@ schema.
 
 Delivery is synchronous: a successful response returns the submission id
 after the submission and its finding comments are stored, and the app
-announces the arrival with a visible cue naming the agent.
+announces the arrival with a visible cue naming the agent. On the desktop app, the response also carries an additive `"url"` field pointing at the review (`worktreeview://review?...`); headless `worktreeview-server` omits `"url"`.
 
 ```json
-{ "jsonrpc": "2.0", "id": 1, "result": { "submission_id": 12 } }
+{ "jsonrpc": "2.0", "id": 1, "result": { "submission_id": 12, "url": "worktreeview://review?path=/repos/demo&base=3f2a..." } }
 ```
 
 ### Calling refresh_repo
@@ -265,12 +265,12 @@ in place and moves it to `in_review`, the same head on a
 re-request instead), and the same head on an `approved` request returns
 that row unchanged. Your never-claimed request refreshes into `in_review`
 under the announced head, so an announce is also a self-claim. A
-successful announce answers the stored request row:
+successful announce answers the stored request row (with an additive `"url"` field on the desktop app; omitted on headless `worktreeview-server`):
 
 ```json
 {
   "jsonrpc": "2.0", "id": 3,
-  "result": { "request": { "id": 4, "status": "in_review", "head_sha": "9c1b..." } }
+  "result": { "request": { "id": 4, "status": "in_review", "head_sha": "9c1b...", "url": "worktreeview://request/4" } }
 }
 ```
 
@@ -443,6 +443,21 @@ follows the same rule: anchors and snippets are reported as stored, and
 request head against the surface's last recorded head, never a Git
 recomputation. Omitting `state` answers open threads; group membership
 keys on the change, so threads survive base changes.
+
+### Deep-link URLs in desktop responses
+
+When served by the local desktop app, MCP and JSON-RPC responses include an additive `"url": "worktreeview://..."` field that agents can paste into chat, notes, comments, or Canvas documents to open the target directly in WorktreeView:
+
+| Method / Tool | Location & URL shape |
+| --- | --- |
+| `post_review` (JSON-RPC) | `result.url`: `worktreeview://review?path=...&base=...` (adds `&scope=committed` for `empty-tree` worktree reviews, or `&commit=<sha>` for `head` reviews) |
+| `announce_review` (JSON-RPC and MCP) | `result.request.url` (JSON-RPC) / `url` (MCP): `worktreeview://request/<id>` |
+| `request_review`, `list_review_requests`, `update_review_request` | `url` on every request row: `worktreeview://request/<id>` |
+| `create_comment` | `url`: `worktreeview://canvas/<id>` when `kind` is set, else `worktreeview://thread/<id>` |
+| `list_canvas_docs` | `url` on every document row: `worktreeview://canvas/<id>` |
+| `list_threads` | `url` on every thread row: `worktreeview://thread/<root_comment_id>` |
+
+Headless `worktreeview-server` omits `"url"` from all MCP and JSON-RPC responses so remote server numeric IDs cannot collide with local desktop SQLite IDs.
 
 ### Canvas documents
 
