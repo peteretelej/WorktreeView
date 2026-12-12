@@ -12,10 +12,17 @@ export type SurfaceRow = {
   gone: boolean;
 };
 
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+const WINDOWS_VERBATIM_DRIVE_PREFIX = /^\\\\\?\\(?=[A-Za-z]:[\\/])/;
+
 // Live inventory reports forward-slash porcelain paths while stored pin keys
-// are canonical plain paths; compare both on a shared separator form.
+// are canonical plain paths; rewrite separators only for Windows-form paths so
+// literal backslashes in POSIX paths remain distinct.
 export function worktreeKey(path: string): string {
-  return path.split("\\").join("/");
+  const plain = path.replace(WINDOWS_VERBATIM_DRIVE_PREFIX, "");
+  return WINDOWS_DRIVE_PATH.test(plain) || plain.startsWith("\\\\")
+    ? plain.split("\\").join("/")
+    : plain;
 }
 
 function pinKey(kind: string, identityKey: string): string {
