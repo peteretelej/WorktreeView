@@ -41,7 +41,7 @@ pub(crate) fn has_scheme_prefix(raw: &str) -> bool {
     let prefix_len = SCHEME.len();
     trimmed.len() >= prefix_len + 3
         && trimmed.as_bytes()[..prefix_len].eq_ignore_ascii_case(SCHEME.as_bytes())
-        && &trimmed[prefix_len..prefix_len + 3] == "://"
+        && &trimmed.as_bytes()[prefix_len..prefix_len + 3] == b"://"
 }
 
 // Bound untrusted CLI arguments before buffering or IPC while keeping
@@ -1730,6 +1730,39 @@ mod tests {
                 "link mismatch for {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn scheme_prefix_handles_multibyte_utf8_at_separator_boundary() {
+        let boundary_inputs = [
+            "worktreeview\u{1F680}",
+            "worktreeview:\u{1F680}",
+            "worktreeview:/\u{1F680}",
+            "WORKTREEVIEW\u{00E9}\u{00E9}",
+            "  worktreeview:\u{1F680}  ",
+        ];
+        for input in boundary_inputs {
+            assert!(!has_scheme_prefix(input), "expected false for {input:?}");
+            assert!(
+                parse_deep_link(input).is_err(),
+                "expected rejection for {input:?}"
+            );
+            assert_eq!(
+                deep_link_arg_from(os_args(&["worktreeview", input])),
+                None,
+                "expected ignored argv for {input:?}"
+            );
+        }
+        assert_eq!(
+            deep_link_arg_from(os_args(&[
+                "worktreeview",
+                "worktreeview\u{1F680}",
+                "worktreeview:\u{1F680}",
+                "worktreeview://portal",
+            ]))
+            .as_deref(),
+            Some("worktreeview://portal")
+        );
     }
 
     #[test]
