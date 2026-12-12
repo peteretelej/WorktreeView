@@ -101,10 +101,10 @@ describe("worktreeview:// deep links", () => {
 
   it("routes warm-start single-instance review file/line/view=file and portal/threads URLs", async () => {
     git(["checkout", "-q", "-b", "dl-feature"], repoPath);
-    writeFileSync(
-      path.join(repoPath, "app.txt"),
-      "line one\nline two updated\nline three\nline four added\nline five added\n",
+    const lines = Array.from({ length: 120 }, (_, index) =>
+      index + 1 === 90 ? "line 90 updated target" : `line ${index + 1}`,
     );
+    writeFileSync(path.join(repoPath, "app.txt"), `${lines.join("\n")}\n`);
     git(["add", "app.txt"], repoPath);
     git([
       "-c", "user.name=WorktreeView E2E",
@@ -114,16 +114,25 @@ describe("worktreeview:// deep links", () => {
     git(["checkout", "-q", "main"], repoPath);
 
     sendWarmDeepLink(
-      `worktreeview://review?path=${repoPath}&ref=dl-feature&base=main&file=app.txt&line=2&view=file`,
+      `worktreeview://review?path=${repoPath}&ref=dl-feature&base=main&file=app.txt&line=90&view=file`,
     );
 
     await expect($('section[aria-label="Code review"]')).toBeDisplayed();
     await browser.waitUntil(async () => await browser.execute(() => {
       return document.querySelector(".patch-heading code")?.textContent === "app.txt";
     }), { timeoutMsg: "deep link did not select app.txt" });
-    await browser.waitUntil(async () => (await $$(".file-view .diff-line")).length >= 5, {
+    await browser.waitUntil(async () => (await $$(".file-view .diff-line")).length >= 120, {
       timeoutMsg: "view=file did not stay in full-file view for app.txt",
     });
+    await browser.waitUntil(async () => await browser.execute(() => {
+      const scroller = document.querySelector(".patch-scroll");
+      const target = document.querySelector('.file-view .diff-line[data-file-line="90"]');
+      if (!(scroller instanceof HTMLElement) || !(target instanceof HTMLElement)) return false;
+      if (scroller.scrollTop <= 0) return false;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      return targetRect.top >= scrollerRect.top - 4 && targetRect.bottom <= scrollerRect.bottom + 4;
+    }), { timeoutMsg: "deep link line=90&view=file did not scroll target line 90 into view" });
 
     sendWarmDeepLink("worktreeview://portal/threads");
     await waitForPulseTab("Threads");
