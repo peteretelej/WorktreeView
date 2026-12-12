@@ -52,6 +52,8 @@ test("markdownUrlTransform preserves worktreeview links only on anchor hrefs", (
 
   assert.equal(markdownUrlTransform("worktreeview://portal/reviews", "href", anchor), "worktreeview://portal/reviews");
   assert.equal(markdownUrlTransform("  WORKTREEVIEW://review?repo=/tmp/a  ", "href", anchor), "WORKTREEVIEW://review?repo=/tmp/a");
+  assert.equal(markdownUrlTransform("worktreeview:portal/reviews", "href", anchor), "");
+  assert.equal(markdownUrlTransform("WORKTREEVIEW:portal/reviews", "href", anchor), "");
   assert.equal(markdownUrlTransform("worktreeview://portal/reviews", "src", image), "");
   assert.equal(markdownUrlTransform("worktreeview://portal/reviews", "href", area), "");
   assert.equal(markdownUrlTransform("javascript:alert(1)", "href", anchor), "");
@@ -92,7 +94,11 @@ test("rendered sanitize pipeline preserves lowercase and uppercase worktreeview 
   );
   assert.equal(
     firstAnchorHref(await runPipeline("[no-slashes](worktreeview:xxportal/reviews)")),
-    "worktreeview:xxportal/reviews",
+    undefined,
+  );
+  assert.equal(
+    firstAnchorHref(await runPipeline("[no-slashes-hi](WORKTREEVIEW:xxportal/reviews)")),
+    undefined,
   );
   assert.equal(
     firstAnchorHref(await runPipeline("[bad](JAVASCRIPT:alert(1))")),

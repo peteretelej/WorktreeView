@@ -23,8 +23,14 @@ export function arrivalChangeLabel(targetKind: string, targetKey: string) {
 
 // The registered repo's display name wins; an unregistered path falls back
 // to its basename.
-export function arrivalProjectLabel(repos: Array<{ path: string; name: string }>, repoPath: string) {
-  const repo = repos.find((candidate) => candidate.path === repoPath);
+export function arrivalProjectLabel(
+  repos: Array<{ path: string; name: string; connectionId?: number | null }>,
+  repoPath: string,
+  connectionId?: number | null,
+) {
+  const repo = connectionId !== undefined
+    ? repos.find((candidate) => candidate.path === repoPath && (candidate.connectionId ?? null) === connectionId)
+    : repos.find((candidate) => candidate.path === repoPath);
   if (repo) return repo.name;
   return repoPath.slice(Math.max(repoPath.lastIndexOf("/"), repoPath.lastIndexOf("\\")) + 1);
 }

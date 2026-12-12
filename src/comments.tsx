@@ -83,7 +83,7 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
   useEffect(() => {
     const expectedKey = identityKey;
     const targetSource = source;
-    ++reloadSeqRef.current;
+    const seq = ++reloadSeqRef.current;
     if (!key || !targetSource) {
       setCommentsState({ identityKey: "", items: [] });
       setComposer(null);
@@ -93,8 +93,8 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
     setCommentsState({ identityKey: expectedKey, items: [] });
     setComposer(null);
     void call<ReviewComment[]>("list_comments", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind }, targetSource)
-      .then((loaded) => { if (!cancelled) setCommentsState({ identityKey: expectedKey, items: loaded }); })
-      .catch(() => { if (!cancelled) setCommentsState({ identityKey: expectedKey, items: [] }); });
+      .then((loaded) => { if (!cancelled && reloadSeqRef.current === seq) setCommentsState({ identityKey: expectedKey, items: loaded }); })
+      .catch(() => { if (!cancelled && reloadSeqRef.current === seq) setCommentsState({ identityKey: expectedKey, items: [] }); });
     return () => { cancelled = true; };
   }, [identityKey]);
 
@@ -122,6 +122,7 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
   }, [identityKey, file?.path, file?.lines, reversed, comments]);
 
   const reload = useCallback(async (current: ReviewKey, targetSource: RemoteSource, expectedIdentityKey: string) => {
+    if (activeIdentityKeyRef.current !== expectedIdentityKey) return;
     const seq = ++reloadSeqRef.current;
     try {
       const loaded = await call<ReviewComment[]>("list_comments", { repoPath: current.repoPath, baseSha: current.baseSha, targetKey: current.targetKey, targetKind: current.targetKind }, targetSource);
@@ -364,6 +365,7 @@ export type CanvasPaneContext = {
   selectedDocId?: number | null;
   selectedDocNonce?: number;
   serverLabel?: string | null;
+  canCopyLink?: boolean;
 };
 
 export type PaneTab = "comments" | "canvas";
@@ -425,7 +427,7 @@ function CanvasPane({ canvas, reversed }: { canvas: CanvasPaneContext; reversed:
     <div className="canvas-library">
       <div className="canvas-library-head">
         <p className="eyebrow">Canvas docs · this repo</p>
-        {activeDoc && <CopyButton ghost value={buildCanvasDeepLink(activeDoc.id, canvas.serverLabel)} label="Copy link to canvas document" />}
+        {activeDoc && canvas.canCopyLink !== false && <CopyButton ghost value={buildCanvasDeepLink(activeDoc.id, canvas.serverLabel)} label="Copy link to canvas document" />}
       </div>
       {canvas.docs.map((doc) => (
         <button key={doc.id} type="button" className={`canvas-doc-row ${doc.id === activeDoc?.id ? "active" : ""}`} onClick={() => setActiveDocId(doc.id)}>

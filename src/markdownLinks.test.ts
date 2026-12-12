@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { isDeepLinkHref, isExternalHref, parseHrefCodeRef } from "./markdownLinks.ts";
 
-test("isDeepLinkHref matches valid and malformed worktreeview schemes case-insensitively", () => {
+test("isDeepLinkHref requires the worktreeview:// prefix case-insensitively", () => {
   assert.equal(isDeepLinkHref("worktreeview://review?path=/repos/demo"), true);
   assert.equal(isDeepLinkHref("WORKTREEVIEW://portal/inbox"), true);
-  assert.equal(isDeepLinkHref("  worktreeview:malformed  "), true);
+  assert.equal(isDeepLinkHref("  worktreeview:malformed  "), false);
   assert.equal(isDeepLinkHref("https://github.com/git/git"), false);
   assert.equal(isDeepLinkHref("javascript:alert(1)"), false);
   assert.equal(isDeepLinkHref("src/auth.rs"), false);
@@ -18,6 +18,7 @@ test("isExternalHref classifies non-deep-link scheme links as external", () => {
   assert.equal(isExternalHref("mailto:someone@example.com"), true);
   assert.equal(isExternalHref("irc://chat.example/#room"), true);
   assert.equal(isExternalHref("worktreeview://thread/42"), false);
+  assert.equal(isExternalHref("worktreeview:malformed"), false);
   assert.equal(isExternalHref("WORKTREEVIEW:bad"), false);
 });
 

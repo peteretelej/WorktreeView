@@ -7,6 +7,7 @@ import {
   encodeDeepLinkValue,
   normalizeDeepLinkPath,
   portalFiltersFromDeepLink,
+  qualifyRemoteWorktreePath,
   serverQueryValue,
   shouldProcessDeepLinkEvent,
 } from "./deepLink.ts";
@@ -20,6 +21,19 @@ test("encodeDeepLinkValue matches Rust shared canonical encoding vectors", () =>
   assert.equal(encodeDeepLinkValue("feat/c++"), "feat/c%2B%2B");
   assert.equal(encodeDeepLinkValue("caf\u00E9"), "caf%C3%A9");
   assert.equal(encodeDeepLinkValue("a?b=c&d#e%f+g\"h<i"), "a%3Fb%3Dc%26d%23e%25f%2Bg%22h%3Ci");
+  // POSIX literal backslashes stay intact and percent-encode as %5C; Windows verbatim drive prefixes strip cleanly.
+  assert.equal(normalizeDeepLinkPath("/repos/team\\demo"), "/repos/team\\demo");
+  assert.equal(encodeDeepLinkValue(normalizeDeepLinkPath("/repos/team\\demo")), "/repos/team%5Cdemo");
+  assert.equal(normalizeDeepLinkPath("\\\\?\\C:\\Repos\\Demo"), "C:/Repos/Demo");
+});
+
+test("qualifyRemoteWorktreePath qualifies SSH remote worktrees while leaving local paths alone", () => {
+  assert.equal(qualifyRemoteWorktreePath("user@host:/srv/app", "/srv/app-wt"), "user@host:/srv/app-wt");
+  assert.equal(qualifyRemoteWorktreePath("ssh://user@host:2222/srv/app", "/srv/app-wt"), "ssh://user@host:2222/srv/app-wt");
+  assert.equal(qualifyRemoteWorktreePath("user@[::1]:/srv/app", "/srv/app-wt"), "user@[::1]:/srv/app-wt");
+  assert.equal(qualifyRemoteWorktreePath("user@host:/srv/app", "user@host:/srv/app-wt"), "user@host:/srv/app-wt");
+  assert.equal(qualifyRemoteWorktreePath("/local/app", "/local/app-wt"), "/local/app-wt");
+  assert.equal(qualifyRemoteWorktreePath("C:\\local\\app", "C:\\local\\app-wt"), "C:\\local\\app-wt");
 });
 
 test("serverQueryValue prefers unique trimmed label and falls back to full URL", () => {
@@ -35,9 +49,12 @@ test("serverQueryValue prefers unique trimmed label and falls back to full URL",
   assert.equal(serverQueryValue(connA, [connA, connB, connC]), "https://a.example.com");
   assert.equal(serverQueryValue(connB, [connA, connB, connC]), "https://b.example.com");
   assert.equal(serverQueryValue(connC, [connA, connB, connC]), "Prod");
-  // A label colliding with another server's URL falls back to this server's URL.
+  // A URL-shaped label always emits the connection's actual URL (even alone or uppercase),
+  // matching Rust's URL-only matching for URL-shaped `server=` values.
   const connD = { id: 4, label: "https://a.example.com", url: "https://d.example.com" };
   assert.equal(serverQueryValue(connD, [connA, connD]), "https://d.example.com");
+  assert.equal(serverQueryValue(connD, [connD]), "https://d.example.com");
+  assert.equal(serverQueryValue({ id: 5, label: "HTTPS://OLD.EXAMPLE.COM/", url: "https://new.example.com" }), "https://new.example.com");
 });
 
 test("buildReviewDeepLink formats worktree, empty-tree, ref, commit, file, and server URLs", () => {
@@ -97,6 +114,24 @@ test("buildReviewDeepLink formats worktree, empty-tree, ref, commit, file, and s
       scope: "committed",
     }),
     "worktreeview://review?path=/repos/demo&base=empty-tree&commit=abcdef1234567",
+  );
+
+  // Leading/trailing spaces in filenames are preserved while blank filenames are omitted.
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "/repos/team\\demo",
+      base: "main",
+      file: " notes.md ",
+    }),
+    "worktreeview://review?path=/repos/team%5Cdemo&base=main&file=%20notes.md%20",
+  );
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "/repos/demo",
+      base: "main",
+      file: "   ",
+    }),
+    "worktreeview://review?path=/repos/demo&base=main",
   );
 });
 

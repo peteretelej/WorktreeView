@@ -62,6 +62,15 @@ test("resolveSource routes local paths first and falls back to local", () => {
     url: "http://home:9887/",
     token: "tok-home",
   });
+  // Explicit null pins resolution to local even when the local repo is unregistered
+  // and a server connection maps the same path; undefined discovers across servers.
+  assert.deepEqual(resolveSource("/srv/other", ["/local/demo"], connections, null), { kind: "local" });
+  assert.deepEqual(resolveSource("/srv/other", ["/local/demo"], connections, undefined), {
+    kind: "server",
+    connectionId: 2,
+    url: "http://lab.example.com:9887",
+    token: "tok-lab",
+  });
   // Server-backed paths resolve to their owning connection.
   assert.deepEqual(resolveSource("/srv/other", ["/local/demo"], connections), {
     kind: "server",
@@ -130,9 +139,10 @@ test("repoNameFromPath reads the last path segment", () => {
   assert.equal(repoNameFromPath("/"), "/");
 });
 
-test("normalizeServerUrl trims trailing slashes and refuses non-http targets", () => {
+test("normalizeServerUrl trims trailing slashes, folds scheme/host case, and refuses non-http targets", () => {
   assert.equal(normalizeServerUrl(" http://host:9887/ "), "http://host:9887");
   assert.equal(normalizeServerUrl("https://lab.example.com"), "https://lab.example.com");
+  assert.equal(normalizeServerUrl("HTTPS://Lab.Example.COM:8443/Api/"), "https://lab.example.com:8443/Api");
   assert.equal(normalizeServerUrl("ftp://host"), null);
   assert.equal(normalizeServerUrl("host:9887"), null);
   assert.equal(normalizeServerUrl("http://"), null);

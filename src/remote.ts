@@ -54,17 +54,17 @@ export async function call<T>(command: string, args: Record<string, unknown> | u
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-// An explicit connectionId pins resolution to that server connection even when
-// the same exact repo_path is also registered locally. Without one, a
-// registered local repo wins over a server mapping, and an unknown path falls
-// back to local so first-open behavior never changes.
+// An explicit connectionId pins resolution to that backend: `null` means the
+// local store, a number pins that server connection. Only `undefined` discovers
+// across backends (where a registered local repo wins over a server mapping).
 export function resolveSource(
   repoPath: string,
   localPaths: Iterable<string>,
   connections: ServerConnectionRow[],
   connectionId?: number | null,
 ): RemoteSource {
-  if (connectionId !== null && connectionId !== undefined) {
+  if (connectionId === null) return LOCAL;
+  if (connectionId !== undefined) {
     return sourceForConnection(connectionId, connections);
   }
   for (const path of localPaths) if (path === repoPath) return LOCAL;
@@ -128,17 +128,26 @@ export function repoNameFromPath(repoPath: string): string {
   return segments[segments.length - 1] ?? repoPath;
 }
 
-// Trailing slashes are presentation; the scheme and host are the contract.
+// Trailing slashes are presentation; the scheme and host are folded to
+// lowercase to match Rust `normalize_server_url`.
 export function normalizeServerUrl(url: string): string | null {
   const trimmed = url.trim().replace(/\/+$/, "");
   if (!trimmed) return null;
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep <= 0) return null;
   try {
     const parsed = new URL(trimmed);
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
   } catch {
     return null;
   }
-  return trimmed;
+  const scheme = trimmed.slice(0, schemeSep).toLowerCase();
+  const rest = trimmed.slice(schemeSep + 3);
+  const tailMatch = /[/?#]/.exec(rest);
+  const splitAt = tailMatch ? tailMatch.index : rest.length;
+  const authority = rest.slice(0, splitAt).toLowerCase();
+  const tail = rest.slice(splitAt).replace(/\/+$/, "");
+  return `${scheme}://${authority}${tail}`;
 }
 
 // Server refusals share the IPC `{code, message}` shape, but a refused or
