@@ -2,7 +2,7 @@ import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useS
 import Markdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize from "rehype-sanitize";
-import { markdownSchema } from "./markdown-schema.ts";
+import { markdownSchema, markdownUrlTransform } from "./markdown-schema.ts";
 import { parseCodeRef, type CodeRef } from "./comments.ts";
 import { openExternalLink } from "./external.ts";
 import { isDeepLinkHref, isExternalHref, parseHrefCodeRef } from "./markdownLinks.ts";
@@ -168,6 +168,7 @@ function CommentBodyImpl({ text, onCodeRef }: { text: string; onCodeRef?: (ref: 
   return <div className="comment-body"><CodeRefContext.Provider value={handler}><Markdown
     remarkPlugins={REMARK_PLUGINS}
     rehypePlugins={REHYPE_PLUGINS}
+    urlTransform={markdownUrlTransform}
     components={MARKDOWN_COMPONENTS}
   >{text}</Markdown></CodeRefContext.Provider></div>;
 }
