@@ -455,7 +455,17 @@ function App() {
       return;
     }
     if (pending.phase === "select_file") {
-      if (!historyLocation.selectedCommit || reviewLoading || !reviewIndex) return;
+      const selected = historyLocation.selectedCommit;
+      if (!selected || reviewLoading || !reviewIndex) return;
+      const expectedIdentity: ReviewIdentity = {
+        repoPath: historyLocation.repoPath,
+        base: selected.parents[0] ?? "empty-tree",
+        target: commitTargetOf(selected),
+        scope: "committed",
+        reversed: false,
+        originRef: historyLocation.startRef ?? undefined,
+      };
+      if (!sameReview(reviewIdentityRef.current, expectedIdentity)) return;
       if (reviewIndex.error) {
         setPendingHistorySelect(null);
         return;
@@ -1790,6 +1800,7 @@ function App() {
           missingRefHint: result.target_ref ?? result.commit ?? "",
           targetSummary: `history for ${result.repo_path}`,
         };
+        setHistory(null);
         openHistoryEntry({ repoPath: result.repo_path, startPointLabel, startRef, worktreePath });
         if (result.commit || result.file) {
           setPendingHistorySelect({
@@ -2014,6 +2025,7 @@ function App() {
     }
     await relistProject(pending.repoPath);
     if (!mountedRef.current) return;
+    setHistory(null);
     setPendingDeepLinkFetch(null);
     await handleDeepLinkUrl(pending.rawUrl);
   }
@@ -2036,7 +2048,12 @@ function App() {
   }
   function navigate(delta: number) { if (delta < 0) nav.back(); else nav.forward(); }
   function handleReviewBack() { const previous = nav.peekBack(); if (previous?.kind === "commit-history" || previous?.kind === "portal" || previous?.kind === "thread") nav.back(); else goInbox(); }
-  function selectHistoryCommit(commit: CommitInfo) { const current = nav.current(); if (current.kind !== "commit-history") return; nav.replace({ ...current, selectedCommit: commit, selectedFile: null }); }
+  function selectHistoryCommit(commit: CommitInfo) {
+    const current = nav.current();
+    if (current.kind !== "commit-history") return;
+    if (current.selectedCommit?.sha !== commit.sha) setReviewIndex(null);
+    nav.replace({ ...current, selectedCommit: commit, selectedFile: null });
+  }
   // A history row's corner button pins the review base to that commit: the
   // open review re-bases in place, and a history quick-look escalates to the
   // full review of its selected commit against the picked fork point.
