@@ -12,9 +12,15 @@ test("worktree arrivals shorten to the path basename", () => {
   assert.equal(arrivalChangeLabel("worktree", "C:\\repos\\demo\\.worktrees\\fix-login"), "fix-login");
 });
 
-test("project labels prefer the registered repo name", () => {
-  const repos = [{ path: "/repos/demo", name: "Demo" }];
-  assert.equal(arrivalProjectLabel(repos, "/repos/demo"), "Demo");
+test("project labels prefer the registered repo name and match connectionId when given", () => {
+  const repos = [
+    { path: "/repos/demo", name: "Local Demo", connectionId: null },
+    { path: "/repos/demo", name: "Server Demo", connectionId: 2 },
+  ];
+  assert.equal(arrivalProjectLabel(repos, "/repos/demo"), "Local Demo");
+  assert.equal(arrivalProjectLabel(repos, "/repos/demo", null), "Local Demo");
+  assert.equal(arrivalProjectLabel(repos, "/repos/demo", 2), "Server Demo");
+  assert.equal(arrivalProjectLabel(repos, "/repos/demo", 9), "demo");
 });
 
 test("unregistered projects fall back to the path basename", () => {

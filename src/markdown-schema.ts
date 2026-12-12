@@ -25,6 +25,8 @@ function normalizeDeepLinkHrefs(node: HastNode) {
     const trimmed = node.properties.href.trim();
     if (/^worktreeview:\/\//i.test(trimmed)) {
       node.properties.href = `worktreeview://${trimmed.slice("worktreeview://".length)}`;
+    } else if (/^worktreeview:/i.test(trimmed)) {
+      delete node.properties.href;
     }
   }
   if (Array.isArray(node.children)) {

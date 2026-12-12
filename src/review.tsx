@@ -303,28 +303,45 @@ export function CommitRow({ title, children }: { title: string; children: React.
 function ReviewRequestBar({ identityKey, headSha, resolve, refreshTick }: { identityKey: ReviewKey; headSha: string; resolve: SourceResolver; refreshTick: number }) {
   const source = resolve(identityKey.repoPath);
   const sourceKey = sourceKeyOf(source);
-  const [rows, setRows] = useState<ReviewRequestRow[]>([]);
+  const scopeKey = `${sourceKey}\0${identityKey.repoPath}\0${identityKey.baseSha}\0${identityKey.targetKey}\0${identityKey.targetKind}`;
+  const [rowsState, setRowsState] = useState<{ scopeKey: string; items: ReviewRequestRow[] }>({ scopeKey: "", items: [] });
   const [formOpen, setFormOpen] = useState(false);
-  const [error, setError] = useState("");
+  const [errorState, setErrorState] = useState<{ scopeKey: string; message: string }>({ scopeKey: "", message: "" });
+  const rows = rowsState.scopeKey === scopeKey ? rowsState.items : [];
+  const error = errorState.scopeKey === scopeKey ? errorState.message : "";
   const identityRef = useRef(identityKey);
   const sourceRef = useRef(source);
+  const scopeKeyRef = useRef(scopeKey);
+  const loadSeqRef = useRef(0);
   const mountedTick = useRef(refreshTick);
-  identityRef.current = identityKey;
-  sourceRef.current = source;
+  useLayoutEffect(() => {
+    identityRef.current = identityKey;
+    sourceRef.current = source;
+    scopeKeyRef.current = scopeKey;
+  });
   useEffect(() => {
-    setError("");
+    const expectedScopeKey = scopeKey;
+    const targetSource = source;
+    const seq = ++loadSeqRef.current;
+    setErrorState({ scopeKey: expectedScopeKey, message: "" });
+    setRowsState({ scopeKey: expectedScopeKey, items: [] });
     setFormOpen(false);
     let cancelled = false;
     void (async () => {
       try {
-        const listed = await call<ReviewRequestRow[]>("list_requests", { repoPath: identityKey.repoPath, baseSha: identityKey.baseSha, targetKey: identityKey.targetKey, targetKind: identityKey.targetKind }, sourceRef.current);
-        if (!cancelled) setRows(listed);
+        const listed = await call<ReviewRequestRow[]>("list_requests", { repoPath: identityKey.repoPath, baseSha: identityKey.baseSha, targetKey: identityKey.targetKey, targetKind: identityKey.targetKind }, targetSource);
+        if (!cancelled && scopeKeyRef.current === expectedScopeKey && loadSeqRef.current === seq) {
+          setRowsState({ scopeKey: expectedScopeKey, items: listed });
+        }
       } catch (caught) {
-        if (!cancelled) setError(errorMessage(caught));
+        if (!cancelled && scopeKeyRef.current === expectedScopeKey && loadSeqRef.current === seq) {
+          setRowsState({ scopeKey: expectedScopeKey, items: [] });
+          setErrorState({ scopeKey: expectedScopeKey, message: errorMessage(caught) });
+        }
       }
     })();
     return () => { cancelled = true; };
-  }, [identityKey, sourceKey]);
+  }, [scopeKey]);
   // One refetch per matching mutation (agent tool or human command) and
   // per streamed server change; failures keep the last payload, stale
   // rather than gone.
@@ -332,13 +349,19 @@ function ReviewRequestBar({ identityKey, headSha, resolve, refreshTick }: { iden
     let disposed = false;
     const subscription = listen<RequestChange>("review-request-changed", (event) => {
       if (disposed) return;
+      const targetSource = sourceRef.current;
+      if (targetSource.kind !== "local") return;
       const key = identityRef.current;
+      const expectedScopeKey = scopeKeyRef.current;
       const change = event.payload;
       if (key.repoPath !== change.repo_path || canonicalBaseSha(key.baseSha) !== canonicalBaseSha(change.base_sha) || key.targetKey !== change.target_key || key.targetKind !== change.target_kind) return;
+      const seq = ++loadSeqRef.current;
       void (async () => {
         try {
-          const listed = await call<ReviewRequestRow[]>("list_requests", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind }, sourceRef.current);
-          if (!disposed) setRows(listed);
+          const listed = await call<ReviewRequestRow[]>("list_requests", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind }, targetSource);
+          if (!disposed && scopeKeyRef.current === expectedScopeKey && loadSeqRef.current === seq) {
+            setRowsState({ scopeKey: expectedScopeKey, items: listed });
+          }
         } catch { /* keep the last payload */ }
       })();
     });
@@ -347,37 +370,62 @@ function ReviewRequestBar({ identityKey, headSha, resolve, refreshTick }: { iden
   useEffect(() => {
     if (refreshTick === mountedTick.current) return;
     const key = identityRef.current;
-    void call<ReviewRequestRow[]>("list_requests", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind }, sourceRef.current)
-      .then((listed) => setRows(listed))
+    const targetSource = sourceRef.current;
+    const expectedScopeKey = scopeKeyRef.current;
+    const seq = ++loadSeqRef.current;
+    let cancelled = false;
+    void call<ReviewRequestRow[]>("list_requests", { repoPath: key.repoPath, baseSha: key.baseSha, targetKey: key.targetKey, targetKind: key.targetKind }, targetSource)
+      .then((listed) => {
+        if (!cancelled && scopeKeyRef.current === expectedScopeKey && loadSeqRef.current === seq) {
+          setRowsState({ scopeKey: expectedScopeKey, items: listed });
+        }
+      })
       .catch(() => { /* keep the last payload */ });
+    return () => { cancelled = true; };
   }, [refreshTick]);
   async function runAction(row: ReviewRequestRow, action: RequestAction, note: string) {
-    setError("");
+    const expectedScopeKey = scopeKeyRef.current;
+    const targetSource = sourceRef.current;
+    setErrorState({ scopeKey: expectedScopeKey, message: "" });
     try {
-      const updated = await call<ReviewRequestRow>("update_review_request", { id: row.id, action, note: note.trim() || null, headSha: action === "re_request" ? headSha : null }, sourceRef.current);
-      setRows((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+      const updated = await call<ReviewRequestRow>("update_review_request", { id: row.id, action, note: note.trim() || null, headSha: action === "re_request" ? headSha : null }, targetSource);
+      if (scopeKeyRef.current !== expectedScopeKey) return false;
+      setRowsState((current) => current.scopeKey === expectedScopeKey
+        ? { scopeKey: expectedScopeKey, items: current.items.map((item) => (item.id === updated.id ? updated : item)) }
+        : current);
       return true;
     } catch (caught) {
-      setError(errorMessage(caught));
+      if (scopeKeyRef.current === expectedScopeKey) {
+        setErrorState({ scopeKey: expectedScopeKey, message: errorMessage(caught) });
+      }
       return false;
     }
   }
-  function absorbCreated(created: ReviewRequestRow) {
-    setRows((current) => current.some((row) => row.id === created.id) ? current.map((row) => (row.id === created.id ? created : row)) : [created, ...current]);
+  function absorbCreated(expectedScopeKey: string, created: ReviewRequestRow) {
+    if (scopeKeyRef.current !== expectedScopeKey) return;
+    setRowsState((current) => {
+      const base = current.scopeKey === expectedScopeKey ? current.items : [];
+      return {
+        scopeKey: expectedScopeKey,
+        items: base.some((row) => row.id === created.id)
+          ? base.map((row) => (row.id === created.id ? created : row))
+          : [created, ...base],
+      };
+    });
     setFormOpen(false);
   }
   return <div className="request-surface">
     <div className="request-bar">
       <div className="request-list">
         {rows.length === 0 && <span className="request-empty">No review requests</span>}
-        {rows.map((row) => <RequestRowView key={row.id} row={row} headSha={headSha} onAction={runAction} />)}
+        {rows.map((row) => <RequestRowView key={`${scopeKey}:${row.id}`} row={row} headSha={headSha} onAction={runAction} />)}
       </div>
       <div className="request-bar-side">
         {error && <span className="request-error" role="status">{error}</span>}
         <button className="request-action" type="button" aria-expanded={formOpen} onClick={() => setFormOpen((open) => !open)}>{formOpen ? "Close form" : "Request review"}</button>
       </div>
     </div>
-    {formOpen && <RequestForm identityKey={identityKey} headSha={headSha} source={source} onCreated={absorbCreated} />}
+    {formOpen && <RequestForm key={scopeKey} identityKey={identityKey} headSha={headSha} source={source} onCreated={(created) => absorbCreated(scopeKey, created)} />}
   </div>;
 }
 

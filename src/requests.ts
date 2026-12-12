@@ -85,7 +85,8 @@ export function rowsForAttentionTab(rows: AttentionRow[], tab: AttentionCategory
 }
 
 function sameIdentity(left: AttentionRow, right: AttentionRow): boolean {
-  return left.repo_path === right.repo_path
+  return (left.connection_id ?? null) === (right.connection_id ?? null)
+    && left.repo_path === right.repo_path
     && left.base_sha === right.base_sha
     && left.target_key === right.target_key
     && left.target_kind === right.target_kind;

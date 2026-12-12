@@ -116,15 +116,17 @@ test("ordering is stable across refreshes and re-sorts when severity changes", (
   assert.deepEqual(tied.map((row) => row.request_id), [7, 8]);
 });
 
-test("concurrent requests on one identity share a labelled change", () => {
+test("concurrent requests on one identity share a labelled change scoped by connection_id", () => {
   const concurrent = [
+    row({ category: "waiting_on_you", change_label: "feature", connection_id: null }),
     row({ category: "waiting_on_you", change_label: "feature" }),
-    row({ category: "waiting_on_you", change_label: "feature" }),
+    row({ category: "waiting_on_you", change_label: "feature", connection_id: 2 }),
     row({ category: "in_flight", change_label: "other", base_sha: "base-2", target_key: "/two" }),
   ];
   assert.equal(groupedChangeLabel(concurrent[0], concurrent), "feature (2 requests)");
   assert.equal(groupedChangeLabel(concurrent[1], concurrent), "feature (2 requests)");
-  assert.equal(groupedChangeLabel(concurrent[2], concurrent), "other");
+  assert.equal(groupedChangeLabel(concurrent[2], concurrent), "feature");
+  assert.equal(groupedChangeLabel(concurrent[3], concurrent), "other");
 });
 
 test("narrow content engages below 800px of content width", () => {

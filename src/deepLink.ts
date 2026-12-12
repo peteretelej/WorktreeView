@@ -106,8 +106,61 @@ export type ResolvedDeepLink =
 const UTF8 = new TextEncoder();
 const HEX = "0123456789ABCDEF";
 
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+const WINDOWS_VERBATIM_DRIVE_PREFIX = /^\\\\\?\\(?=[A-Za-z]:[\\/])/;
+
+function isWindowsPath(path: string): boolean {
+  return WINDOWS_DRIVE_PATH.test(path) || path.startsWith("\\\\");
+}
+
+// Convert backslashes to slashes only for Windows paths so POSIX repo paths
+// containing literal backslashes keep their exact bytes.
 export function normalizeDeepLinkPath(path: string): string {
-  return path.replace(/\\/g, "/");
+  const plain = path.replace(WINDOWS_VERBATIM_DRIVE_PREFIX, "");
+  return isWindowsPath(plain) ? plain.replace(/\\/g, "/") : plain;
+}
+
+function findScpColon(input: string): number {
+  if (input.startsWith("/") || input.startsWith("\\") || WINDOWS_DRIVE_PATH.test(input) || input.includes("://")) {
+    return -1;
+  }
+  let inBrackets = false;
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index];
+    if (ch === "[") inBrackets = true;
+    else if (ch === "]") inBrackets = false;
+    else if (ch === ":" && !inBrackets) return index;
+    else if (ch === "/" && !inBrackets) return -1;
+  }
+  return -1;
+}
+
+// Mirrors Rust `build_review_url`'s SSH remote qualification: when `repoPath`
+// carries an SSH authority (`user@host:/repo` or `ssh://user@host:port/repo`),
+// qualify a bare host worktree path with that authority so reopening resolves
+// back to the linked worktree.
+export function qualifyRemoteWorktreePath(repoPath: string, worktreePath: string): string {
+  const trimmedRepo = repoPath.trim();
+  const trimmedWt = worktreePath.trim();
+  if (!trimmedWt || WINDOWS_DRIVE_PATH.test(trimmedRepo) || WINDOWS_DRIVE_PATH.test(trimmedWt)) {
+    return trimmedWt;
+  }
+  if (/^ssh:\/\//i.test(trimmedWt)) return trimmedWt;
+  if (/^ssh:\/\//i.test(trimmedRepo)) {
+    const afterScheme = trimmedRepo.slice("ssh://".length);
+    const slash = afterScheme.indexOf("/");
+    if (slash > 0) {
+      const prefix = trimmedRepo.slice(0, "ssh://".length + slash);
+      return `${prefix}${trimmedWt.startsWith("/") ? trimmedWt : `/${trimmedWt}`}`;
+    }
+    return trimmedWt;
+  }
+  const scpColon = findScpColon(trimmedRepo);
+  if (scpColon > 0) {
+    if (findScpColon(trimmedWt) > 0) return trimmedWt;
+    return `${trimmedRepo.slice(0, scpColon + 1)}${trimmedWt}`;
+  }
+  return trimmedWt;
 }
 
 // Mirrors `encode_query_value` in `src-tauri/src/deep_link.rs`: leaves ASCII
@@ -144,17 +197,16 @@ export function serverQueryValue(
 ): string | null {
   if (!connection) return null;
   const label = connection.label?.trim();
-  if (!label) return connection.url;
+  // Rust restricts URL-shaped `server=` values strictly to URL matching, so a
+  // URL-shaped label must always emit the server's actual URL.
+  if (!label || normalizeServerUrl(label) !== null) return connection.url;
   if (allConnections && allConnections.length > 1) {
     const labelLower = label.toLowerCase();
-    const labelUrl = normalizeServerUrl(label);
     const colliding = allConnections.some((other) => {
       if (other === connection || (connection.id !== undefined && other.id !== undefined && other.id === connection.id)) {
         return false;
       }
-      if (other.label?.trim().toLowerCase() === labelLower) return true;
-      if (labelUrl && normalizeServerUrl(other.url) === labelUrl) return true;
-      return false;
+      return other.label?.trim().toLowerCase() === labelLower;
     });
     if (colliding) return connection.url;
   }
@@ -177,7 +229,7 @@ export type ReviewDeepLinkParams = {
 
 export function buildReviewDeepLink(params: ReviewDeepLinkParams): string {
   const worktreePath = params.worktreePath?.trim() || null;
-  const path = normalizeDeepLinkPath(worktreePath ?? params.repoPath);
+  const path = normalizeDeepLinkPath(worktreePath ?? params.repoPath.trim());
   const query: string[] = [`path=${encodeDeepLinkValue(path)}`];
 
   const baseRaw = params.base?.trim() || null;
@@ -200,8 +252,8 @@ export function buildReviewDeepLink(params: ReviewDeepLinkParams): string {
 
   if (params.reversed) query.push("reversed=1");
 
-  const file = params.file?.trim() || null;
-  if (file) query.push(`file=${encodeDeepLinkValue(normalizeDeepLinkPath(file))}`);
+  const file = params.file && params.file.trim().length > 0 ? params.file : null;
+  if (file) query.push(`file=${encodeDeepLinkValue(file.replace(/\\/g, "/"))}`);
 
   if (params.line != null && Number.isInteger(params.line) && params.line > 0) {
     query.push(`line=${params.line}`);

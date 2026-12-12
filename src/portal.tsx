@@ -166,7 +166,7 @@ export function PortalThreadsTab({ payload, repoNames, threadsState, threadsVoic
       <div className="overview-filter-input"><Search size={12} /><input type="text" aria-label="Search threads" placeholder="Search thread text" value={threadsText} onChange={(event) => onText(event.currentTarget.value)} /></div>
     </div>
     {payload?.error ? <ReviewsEmpty title="Threads could not be loaded" detail={payload.error} /> : payload === null || (payload.loading && groups.length === 0) ? <ReviewsEmpty title="Loading threads..." detail="Reading stored conversations." /> : flat.length === 0 ? <ReviewsEmpty title="No threads yet" detail="Threads appear here once a review carries comments." /> : <>
-      {visibleGroups.map((group) => <div key={`${group.repo_path}:${group.target_key}`} className="thread-group">
+      {visibleGroups.map((group) => <div key={`${group.connection_id ?? "local"}:${group.repo_path}:${group.target_key}:${group.target_kind}`} className="thread-group">
         <div className="thread-group-head">
           <strong title={group.change_label}>{group.change_label}</strong>
           <span className="thread-group-meta">
@@ -182,7 +182,7 @@ export function PortalThreadsTab({ payload, repoNames, threadsState, threadsVoic
           const resolved = thread.resolved_at !== null;
           const replyTitle = `${thread.reply_count} ${thread.reply_count === 1 ? "reply" : "replies"}`;
           const participantBadges = thread.participants.map((participant) => <span key={`${participant.author_kind}:${participant.author_name}`} className="comment-badge" title={`${participant.author_kind} ${participant.author_name}`}>{participant.author_name}</span>);
-          return <div key={thread.root_comment_id} className={`attention-row thread-row ${resolved ? "thread-resolved" : ""}`} role="button" tabIndex={0} onClick={openThread} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openThread(); } }}>
+          return <div key={`${thread.connection_id ?? "local"}:${thread.root_comment_id}`} className={`attention-row thread-row ${resolved ? "thread-resolved" : ""}`} role="button" tabIndex={0} onClick={openThread} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openThread(); } }}>
             <div className="thread-excerpt"><span className={`thread-spine severity-${thread.severity ?? "none"}`} aria-hidden="true" /><strong title={thread.excerpt}>{thread.excerpt}</strong></div>
             <div className="thread-anchor">{thread.anchor && <code className="path-text" title={thread.anchor}>{thread.anchor}</code>}</div>
             {!narrow && <div className="thread-participants">{participantBadges}</div>}
@@ -198,7 +198,7 @@ export function PortalThreadsTab({ payload, repoNames, threadsState, threadsVoic
 }
 
 // A portal thread's fetched detail; null until the load lands.
-export type PortalThreadPayload = { detail: PortalThreadDetail | null; loading: boolean; error: string };
+export type PortalThreadPayload = { connectionId?: number | null; detail: PortalThreadDetail | null; loading: boolean; error: string };
 
 function CopyRouteButton({ rootCommentId, serverLabel }: { rootCommentId: number; serverLabel?: string | null }) {
   return <CopyButton value={buildThreadDeepLink(rootCommentId, serverLabel)} label="Copy link to thread" />;
@@ -218,12 +218,15 @@ export function PortalThreadDetail({ payload, groups, repoNames, onOpenThread, o
   source?: RemoteSource;
   serverLabel?: string | null;
 }) {
-  const { detail } = payload;
+  const threadConnectionId = source.kind === "local" ? null : source.connectionId;
+  const payloadMatchesSource = payload.connectionId === undefined || (payload.connectionId ?? null) === threadConnectionId;
+  const detail = payloadMatchesSource ? payload.detail : null;
   const group = detail
-    ? groups.find((candidate) => candidate.repo_path === detail.repo_path && candidate.target_key === detail.target_key && candidate.target_kind === detail.target_kind)
+    ? groups.find((candidate) => (candidate.connection_id ?? null) === threadConnectionId && candidate.repo_path === detail.repo_path && candidate.target_key === detail.target_key && candidate.target_kind === detail.target_kind)
     : null;
   const otherThreads = group?.threads.filter((thread) => thread.root_comment_id !== detail?.root_comment_id) ?? [];
-  if (payload.error && !detail) return <section className="inbox-pane attention-pane threads-pane" aria-labelledby="thread-detail-heading"><div className="section-heading"><div className="project-heading"><h1 id="thread-detail-heading">Thread</h1></div></div><ReviewsEmpty title="Thread could not be loaded" detail={payload.error} /></section>;
+  const canCopyLink = source.kind === "local" || (source.kind === "server" && Boolean(serverLabel));
+  if (payloadMatchesSource && payload.error && !detail) return <section className="inbox-pane attention-pane threads-pane" aria-labelledby="thread-detail-heading"><div className="section-heading"><div className="project-heading"><h1 id="thread-detail-heading">Thread</h1></div></div><ReviewsEmpty title="Thread could not be loaded" detail={payload.error} /></section>;
   if (!detail) return <section className="inbox-pane attention-pane threads-pane" aria-labelledby="thread-detail-heading"><div className="section-heading"><div className="project-heading"><h1 id="thread-detail-heading">Thread</h1></div></div><ReviewsEmpty title="Loading thread..." detail="Reading the stored conversation." /></section>;
   const resolved = detail.resolved_at !== null;
   // The conversation renders through the review surface's own thread view;
@@ -269,9 +272,9 @@ export function PortalThreadDetail({ payload, groups, repoNames, onOpenThread, o
       <button className="secondary-button thread-open-review" type="button" title="Open the review this thread lives on" onClick={openReview}><ExternalLink size={12} />Open in review</button>
       <span className={`status-chip ${resolved ? "clean" : "reviews-muted"}`}>{resolved ? "resolved" : "open"}</span>
       {detail.head_moved && <span className="comment-badge comment-state-badge" title="The surface's head moved past the reviewed head">moved</span>}
-      <span className="thread-breadcrumb-actions">
+      {canCopyLink && <span className="thread-breadcrumb-actions">
         <CopyRouteButton rootCommentId={detail.root_comment_id} serverLabel={serverLabel} />
-      </span>
+      </span>}
     </div>
     <div className="thread-detail-body">
       <div className="thread-conversation">
@@ -287,7 +290,7 @@ export function PortalThreadDetail({ payload, groups, repoNames, onOpenThread, o
           {otherThreads.length === 0 && <div className="filter-empty">No other threads on this change</div>}
           {otherThreads.map((thread) => {
             const openThread = () => onOpenThread(thread.root_comment_id);
-            return <div key={thread.root_comment_id} className={`thread-others-row ${thread.resolved_at !== null ? "thread-resolved" : ""}`} role="button" tabIndex={0} onClick={openThread} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openThread(); } }}>
+            return <div key={`${thread.connection_id ?? "local"}:${thread.root_comment_id}`} className={`thread-others-row ${thread.resolved_at !== null ? "thread-resolved" : ""}`} role="button" tabIndex={0} onClick={openThread} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openThread(); } }}>
               <strong title={thread.excerpt}>{thread.excerpt}</strong>
               <span className="thread-others-meta">{thread.resolved_at !== null ? "resolved" : "open"} · {thread.reply_count} {thread.reply_count === 1 ? "reply" : "replies"}</span>
             </div>;
@@ -337,13 +340,13 @@ export function PortalActivityTab({ payload, repoNames, activityProject, onProje
       {onMarkSeen && <button className="secondary-button activity-seen" type="button" disabled={!payload || marking} onClick={onMarkSeen}>{marking ? "Marking..." : "Mark all seen"}</button>}
     </div>
     {payload?.error ? <ReviewsEmpty title="Activity could not be loaded" detail={payload.error} /> : payload === null ? <ReviewsEmpty title="Loading activity..." detail="Reading the stored event log." /> : events.length === 0 ? <ReviewsEmpty title="No activity yet" detail="Review requests, comments, and submissions land here as they happen." /> : <>
-      {groups.map((group) => <div key={`${group.label}:${group.events[0].id}`} className="activity-day">
+      {groups.map((group) => <div key={`${group.label}:${group.events[0].connection_id ?? "local"}:${group.events[0].id}`} className="activity-day">
         <div className="activity-day-label">{group.label}</div>
         <div className="attention-list activity-list">{group.events.map((event) => {
           flatIndex += 1;
           const family = activityKindFamily(event.kind);
           const Icon = ACTIVITY_ICONS[family];
-          return <div key={event.id}>
+          return <div key={`${event.connection_id ?? "local"}:${event.id}`}>
             {flatIndex === divider && <div className="activity-divider" role="separator" aria-label="New since your last visit"><span>New since your last visit</span></div>}
             <div className="activity-row">
               <span className="activity-project path-text" title={event.repo_path}>{repoNames.get(event.repo_path) ?? event.repo_path}</span>

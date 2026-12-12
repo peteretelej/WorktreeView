@@ -148,6 +148,7 @@ export type PortalThreadRow = {
 // One change's thread group: threads grouped by (repo_path, target_key,
 // target_kind), so they survive base changes.
 export type PortalThreadGroup = {
+  connection_id?: number | null;
   repo_path: string;
   target_key: string;
   target_kind: "worktree" | "head";
@@ -242,6 +243,7 @@ export type PortalSearchRequest = {
   status: string;
   requester: string;
   note: string;
+  connection_id?: number | null;
 };
 
 export type PortalSearchCommit = {
@@ -249,6 +251,7 @@ export type PortalSearchCommit = {
   sha: string;
   subject: string;
   parents: string[];
+  connection_id?: number | null;
 };
 
 export type PortalSearchMatches = {
