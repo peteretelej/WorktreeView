@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { Blocks, ChevronsLeft, Clock, Download, FileCheck, FolderGit2, MessageSquare, ChevronDown, ChevronRight, CircleDot, Copy, CornerUpLeft, GitBranch, GitCommitHorizontal, HardDrive, Inbox, LoaderCircle, MessagesSquare, MoreVertical, Pin, PinOff, Plus, Search, Server, Settings as SettingsIcon, Trash2, X } from "lucide-react";
-import { createNavigationHistory, DEFAULT_PORTAL_FILTERS, sameReviewTarget, type AppLocation, type BranchInventory, type BranchSummary, type ChangedFile, type CommitInfo, type GoneSurface, type RecordedKey, type RefInventory, type ReviewIdentity, type ReviewScope, type ReviewTarget, type ReviewsStateFilter, type SurfaceListing, type ThreadsStateFilter, type ThreadsVoiceFilter, type Worktree } from "./navigation";
+import { createNavigationHistory, DEFAULT_PORTAL_FILTERS, sameReviewTarget, type AppLocation, type BranchInventory, type BranchSummary, type ChangedFile, type CommitDetail, type CommitInfo, type GoneSurface, type RecordedKey, type RefInventory, type ReviewIdentity, type ReviewScope, type ReviewTarget, type ReviewsStateFilter, type SurfaceListing, type ThreadsStateFilter, type ThreadsVoiceFilter, type Worktree } from "./navigation";
 import { autoReviewBase, workingChangesBase, type WorktreeReviewPreset } from "./reviewPresets";
 import { arrivalChangeLabel, arrivalProjectLabel, arrivalSentenceBody, canDeliverArrival, olderArrivalsSuffix, type SettingsLoadState } from "./arrivals";
 import { call, connectEventStream, connectionLabel, connectionSources, mergeAttention, mergePortalActivity, mergePortalReviews, mergePortalThreadGroups, mergeSearchMatches, repoNameFromPath, resolveSource, sourceForConnection, type RemoteSource, type ServerConnectionRow, type SourceResolver } from "./remote";
@@ -15,12 +15,13 @@ import { DEFAULT_ZOOM, snapZoom, stepZoom, zoomShortcut } from "./zoom";
 import { snapTextScale, stepTextScale } from "./textScale";
 import { imageMimeForPath } from "./stream";
 import { filterGoneSurfaces, goneSurfaceLabel, pinnedSurfaces, surfacePinIndex, surfaceRows, worktreeKey, type SurfaceRow } from "./surfaces";
-import { ATTENTION_TABS, attentionAge, attentionPreview, attentionRows, attentionStatus, attentionTabCounts, groupedChangeLabel, isNarrowAttention, requestStatusLabel, reviewsBackLabel, rowsForAttentionTab, type AttentionCategory, type AttentionQueue, type AttentionRow, type RequestChange, } from "./requests.ts";
-import { normalizeReviewsSearch, normalizeThreadsText, threadIdentityRef, type PortalActivityEvent, type PortalReviewRow, type PortalSearchMatches, type PortalThreadGroup, type ReviewIdentityRef } from "./portal.ts";
+import { ATTENTION_TABS, attentionAge, attentionPreview, attentionRows, attentionStatus, attentionTabCounts, groupedChangeLabel, isNarrowAttention, requestStatusLabel, reviewsBackLabel, rowsForAttentionTab, type AttentionCategory, type AttentionQueue, type AttentionRow, type RequestChange, type ReviewRequestRow } from "./requests.ts";
+import { normalizeReviewsSearch, normalizeThreadsText, threadIdentityRef, type PortalActivityEvent, type PortalReviewRow, type PortalSearchMatches, type PortalThreadDetail as PortalThreadRecord, type PortalThreadGroup, type ReviewIdentityRef } from "./portal.ts";
 import { PortalActivityTab, PortalReviewsTab, PortalThreadDetail, PortalThreadsTab, useNow, usePaneWidth, type PortalActivityPayload, type PortalReviewsPayload, type PortalThreadPayload, type PortalThreadsPayload } from "./portal.tsx";
 import { useReviewComments, canvasDocMatches, canvasDocTitle, type CanvasDocRow, type CanvasPaneContext, type PaneTab } from "./comments.tsx";
 import { canonicalBaseSha } from "./comments.ts";
-import type { CodeRef } from "./markdown.tsx";
+import { DeepLinkProvider, type CodeRef } from "./markdown.tsx";
+import { buildReviewDeepLink, portalFiltersFromDeepLink, serverQueryValue, shouldProcessDeepLinkEvent, type DeepLinkEvent, type ResolvedDeepLink } from "./deepLink.ts";
 import { copyText } from "./clipboard";
 import { BrandMark, CopyButton, Empty, Pager, TopBar, UpdatedStamp } from "./ui";
 import { BaseBranchSelect, BRANCH_PAGE_SIZE, parseHunks, patchIdentityOf, sameReview, DiffToggles, ReviewView, type DiffPreferences, type FileContent, type FilePatch, type ReviewIndex } from "./review";
@@ -181,8 +182,8 @@ function App() {
     if (reference) setCanvasJump({ filePath: reference.path, line: reference.start, sha: doc.target_key, doc, nonce: Date.now() });
     const preset = { base: doc.base_sha, scope: "committed" as ReviewScope, recordedKey: { targetKey: doc.target_key, targetKind: doc.target_kind === "worktree" ? ("worktree" as const) : ("head" as const) } };
     if (doc.target_kind === "worktree") {
-      const repo = allRepos.find((item) => item.path === doc.repo_path);
-      const worktree = repo?.worktrees.find((item) => item.path === doc.target_key);
+      const repo = reposRef.current.find((item) => item.path === doc.repo_path) ?? allRepos.find((item) => item.path === doc.repo_path);
+      const worktree = repo?.worktrees.find((item) => worktreeKey(item.path) === worktreeKey(doc.target_key));
       if (worktree) {
         void openReview({ kind: "worktree", worktree }, doc.repo_path, { ...preset, recordedKey: { targetKey: doc.target_key, targetKind: "worktree" } }, undefined, focusedCommentId);
         return;
@@ -234,7 +235,20 @@ function App() {
   // Once the pinned surface is open and the cited file selected, the jump
   // hands its line to the patch pane's anchor consumer and clears itself,
   // so later manual file selections are never fought by the effect.
-  const [canvasAnchorJump, setCanvasAnchorJump] = useState<{ filePath: string; line: number; nonce: number } | null>(null);
+  const [canvasAnchorJump, setCanvasAnchorJump] = useState<{ filePath: string; line: number; view?: "diff" | "file"; nonce: number } | null>(null);
+  const [targetedCanvasDoc, setTargetedCanvasDoc] = useState<{ id: number; nonce: number } | null>(null);
+  const [pendingReviewJump, setPendingReviewJump] = useState<{ repoPath: string; file: string; line: number; view: "diff" | "file"; nonce: number } | null>(null);
+  const [pendingHistorySelect, setPendingHistorySelect] = useState<{ repoPath: string; startPointLabel: string; startRef: string | null; worktreePath: string | null; commit: string | null; file: string | null; rawUrl: string; phase: "select_commit" | "resolving_commit" | "select_file" } | null>(null);
+  const [pendingDeepLinkConfirm, setPendingDeepLinkConfirm] = useState<{ path: string; rawUrl: string; targetSummary: string; busy: boolean } | null>(null);
+  const [pendingDeepLinkFetch, setPendingDeepLinkFetch] = useState<{ repoPath: string; missingRef: string; rawUrl: string; targetSummary: string; busy: boolean } | null>(null);
+  const startupHydratedRef = useRef<Promise<void>>(Promise.resolve());
+  const lastDeepLinkIdRef = useRef(0);
+  const deepLinkDispatchGenRef = useRef(0);
+  const deepLinkNonceRef = useRef(0);
+  const deepLinkEventHandlerRef = useRef<(event: DeepLinkEvent) => Promise<void>>(async () => undefined);
+  const deepLinkUrlHandlerRef = useRef<(url: string) => Promise<void>>(async () => undefined);
+  const activeDeepLinkReviewRef = useRef<{ rawUrl: string; repoPath: string; missingRefHint: string; targetSummary: string } | null>(null);
+  const activeDeepLinkHistoryRef = useRef<{ rawUrl: string; repoPath: string; startPointLabel: string; missingRefHint: string; targetSummary: string } | null>(null);
   const canvasDocsNonce = useRef(0);
   // When each project's local overview data was last re-read, in epoch
   // milliseconds: the header's freshness stamp reads from this.
@@ -322,11 +336,145 @@ function App() {
     setCanvasAnchorJump({ filePath: jump.filePath, line: jump.line, nonce: jump.nonce });
     setCanvasJump(null);
   }, [canvasJump, reviewLocation, reviewLoading, reviewIndex, selectedFile?.path]);
+  // A deep-link file jump mirrors canvasJump in two renders: select the file
+  // once the review index settles, then hand line+view to PatchPaneImpl.
+  useEffect(() => {
+    const jump = pendingReviewJump;
+    if (!jump || !reviewLocation || reviewLoading || !reviewIndex) return;
+    if (reviewLocation.identity.repoPath !== jump.repoPath) return;
+    if (reviewIndex.error) {
+      setPendingReviewJump(null);
+      return;
+    }
+    const listed = reviewIndex.files.find((item) => item.path === jump.file);
+    if (!listed && jump.view !== "file") {
+      setPendingReviewJump(null);
+      setOperationError(`File '${jump.file}' is not in this review's changed files.`);
+      return;
+    }
+    const targetFile: ChangedFile = listed ?? { path: jump.file, status: "modified", untracked: false };
+    if (selectedFile?.path !== targetFile.path) {
+      nav.replace({ ...reviewLocation, selectedFile: targetFile });
+      void selectFile(targetFile, reviewLocation.identity);
+      return;
+    }
+    setCanvasAnchorJump({ filePath: targetFile.path, line: jump.line, view: jump.view, nonce: jump.nonce });
+    setPendingReviewJump(null);
+  }, [pendingReviewJump, reviewLocation, reviewLoading, reviewIndex, selectedFile?.path]);
+  useEffect(() => {
+    const active = activeDeepLinkReviewRef.current;
+    if (!active || reviewLoading || !reviewIndex) return;
+    activeDeepLinkReviewRef.current = null;
+    if (reviewIndex.error && reviewIndex.error_code === "unresolvable_ref") {
+      setPendingReviewJump(null);
+      setPendingDeepLinkFetch({
+        repoPath: active.repoPath,
+        missingRef: active.missingRefHint || "the requested ref",
+        rawUrl: active.rawUrl,
+        targetSummary: active.targetSummary,
+        busy: false,
+      });
+    }
+  }, [reviewIndex, reviewLoading]);
+  useEffect(() => {
+    const active = activeDeepLinkHistoryRef.current;
+    if (!active || !history || history.loading) return;
+    if (history.repoPath !== active.repoPath || history.startPointLabel !== active.startPointLabel) return;
+    activeDeepLinkHistoryRef.current = null;
+    if (history.error && history.errorCode === "unresolvable_ref") {
+      setPendingHistorySelect(null);
+      setPendingDeepLinkFetch({
+        repoPath: active.repoPath,
+        missingRef: active.missingRefHint || "the requested ref",
+        rawUrl: active.rawUrl,
+        targetSummary: active.targetSummary,
+        busy: false,
+      });
+    }
+  }, [history]);
+  useEffect(() => {
+    const pending = pendingHistorySelect;
+    if (!pending || !historyLocation) return;
+    if (historyLocation.repoPath !== pending.repoPath) {
+      setPendingHistorySelect(null);
+      return;
+    }
+    if (pending.phase === "select_commit") {
+      if (!history || history.loading) return;
+      if (history.repoPath !== pending.repoPath || history.startPointLabel !== pending.startPointLabel || (history.startRef ?? null) !== pending.startRef || (history.worktreePath ?? null) !== pending.worktreePath) return;
+      if (history.error) {
+        setPendingHistorySelect(null);
+        return;
+      }
+      if (pending.commit) {
+        const wanted = pending.commit;
+        const found = history.commits.find((item) => item.sha === wanted || item.sha.startsWith(wanted));
+        if (found) {
+          selectHistoryCommit(found);
+          setPendingHistorySelect(pending.file ? { ...pending, phase: "select_file" } : null);
+          return;
+        }
+        setPendingHistorySelect({ ...pending, phase: "resolving_commit" });
+        void (async () => {
+          try {
+            const load = adoptLoad(pending.repoPath, await call<CommitDetail | RemoteLoad<CommitDetail>>("describe_commit", { path: pending.repoPath, rev: wanted }, resolveRepoSource(pending.repoPath)));
+            if (!mountedRef.current) return;
+            if (!load.data) {
+              setPendingHistorySelect(null);
+              setOperationError(load.failure);
+              return;
+            }
+            const detail = load.data;
+            const info: CommitInfo = { sha: detail.sha, subject: detail.subject, author: detail.author, date: detail.date, refs: [], parents: detail.parents, default_base_ancestor: false };
+            selectHistoryCommit(info);
+            setPendingHistorySelect(pending.file ? { ...pending, phase: "select_file" } : null);
+          } catch (error) {
+            if (!mountedRef.current) return;
+            setPendingHistorySelect(null);
+            if (errorCodeOf(error) === "unresolvable_ref") {
+              setPendingDeepLinkFetch({
+                repoPath: pending.repoPath,
+                missingRef: wanted,
+                rawUrl: pending.rawUrl,
+                targetSummary: `history for ${pending.repoPath}`,
+                busy: false,
+              });
+            } else {
+              setOperationError(errorMessage(error));
+            }
+          }
+        })();
+        return;
+      }
+      if (pending.file && history.commits.length > 0) {
+        selectHistoryCommit(history.commits[0]);
+        setPendingHistorySelect({ ...pending, phase: "select_file" });
+        return;
+      }
+      setPendingHistorySelect(null);
+      return;
+    }
+    if (pending.phase === "select_file") {
+      if (!historyLocation.selectedCommit || reviewLoading || !reviewIndex) return;
+      if (reviewIndex.error) {
+        setPendingHistorySelect(null);
+        return;
+      }
+      const listed = pending.file ? reviewIndex.files.find((item) => item.path === pending.file) : undefined;
+      if (listed) {
+        openHistoryFile(listed);
+      } else if (pending.file) {
+        setOperationError(`File '${pending.file}' was not changed in that commit.`);
+      }
+      setPendingHistorySelect(null);
+    }
+  }, [pendingHistorySelect, history, historyLocation, reviewLoading, reviewIndex]);
   // Canvas docs load per repo on first open and refresh when a comment
-  // event for that repo arrives (documents are comments).
+  // event for that repo arrives (documents are comments). Server backends do
+  // not expose `list_canvas_docs` over HTTP, so skip it there.
   useEffect(() => {
     const repoPath = reviewLocation?.identity.repoPath ?? historyLocation?.repoPath;
-    if (!repoPath || canvasDocs[repoPath]) return;
+    if (!repoPath || canvasDocs[repoPath] || resolveRepoSource(repoPath).kind === "server") return;
     const nonce = ++canvasDocsNonce.current;
     void call<CanvasDocRow[]>("list_canvas_docs", { repoPath }, resolveRepoSource(repoPath))
       .then((docs) => { if (nonce === canvasDocsNonce.current) setCanvasDocs((current) => ({ ...current, [repoPath]: docs })); })
@@ -342,6 +490,8 @@ function App() {
     mountedRef.current = true;
     let settleSettings!: () => void;
     settingsReadyRef.current = new Promise<void>((resolve) => { settleSettings = resolve; });
+    let settleStartup!: () => void;
+    startupHydratedRef.current = new Promise<void>((resolve) => { settleStartup = resolve; });
     const settingsPromise = (async () => {
       try {
         const nextSettings = normalizeSettings(await getSettings());
@@ -368,16 +518,53 @@ function App() {
         setRepos(loaded);
         setActiveRepoPath((current) => loaded.some((repo) => repo.path === current) ? current : loaded[0]?.path ?? "");
         setHydratingRepos(Object.fromEntries(loaded.map((repo) => [repo.path, 1])));
-        try { const loadedConnections = await listServerConnections(); if (mounted) setConnections(loadedConnections); } catch { /* the app stays local; the Servers page surfaces the failure */ }
+        let loadedConnections: ServerConnectionRow[] = [];
+        try {
+          loadedConnections = await listServerConnections();
+          if (mounted) setConnections(loadedConnections);
+        } catch { /* the app stays local; the Servers page surfaces the failure */ }
+        if (!mounted) return;
+        // Sync live refs synchronously before releasing startup deep-link
+        // drain so cold-start routes never see empty repo or connection state.
+        localPathsRef.current = loaded.map((repo) => repo.path);
+        connectionsRef.current = loadedConnections;
+        reposRef.current = [
+          ...loaded,
+          ...loadedConnections.flatMap((connection) =>
+            connection.projects.map((project): Repo => ({
+              path: project.repo_path,
+              name: repoNameFromPath(project.repo_path),
+              worktrees: [],
+              pinned_at: project.pinned ? 1 : null,
+            })),
+          ),
+        ];
         setLoading(false);
+        settleStartup();
+        try {
+          const pending = await invoke<DeepLinkEvent | null>("take_pending_deep_link");
+          if (mounted && pending) void deepLinkEventHandlerRef.current(pending);
+        } catch { /* ignore outside desktop runtime */ }
         for (let start = 0; start < loaded.length; start += 4) await Promise.all(loaded.slice(start, start + 4).map(async (repo) => { try { const load = adoptLoad(repo.path, await invoke<Worktree[] | RemoteLoad<Worktree[]>>("list_worktrees", { path: repo.path })); if (mounted) setRepos((current) => current.map((item) => item.path === repo.path ? { ...item, worktrees: load.data ?? [] } : item)); let listing: SurfaceListing = { gone: [], pinned: [] }; try { listing = adoptLoad(repo.path, await invoke<SurfaceListing | RemoteLoad<SurfaceListing>>("list_surfaces", { path: repo.path })).data ?? listing; } catch { listing = { gone: [], pinned: [] }; } if (mounted) setSurfaces((current) => ({ ...current, [repo.path]: listing })); } catch (error) { if (mounted) setRepoErrors((current) => ({ ...current, [repo.path]: { message: errorMessage(error), code: errorCodeOf(error) } })); } finally { if (mounted) setHydratingRepos((current) => { const count = current[repo.path] ?? 0; if (count > 1) return { ...current, [repo.path]: count - 1 }; const next = { ...current }; delete next[repo.path]; return next; }); } }));
       } catch (error) {
         await settingsPromise;
+        settleStartup();
         if (mounted) { setLoadError(errorMessage(error)); setLoading(false); }
       }
     }
     void load();
-    return () => { mounted = false; mountedRef.current = false; settleSettings(); };
+    return () => { mounted = false; mountedRef.current = false; settleSettings(); settleStartup(); };
+  }, []);
+  // Warm-start deep links arrive via Tauri events from single-instance
+  // handoff or macOS OpenUrl; gate behind startup hydration and dispatch
+  // through the render-updated ref so closures never go stale.
+  useEffect(() => {
+    let disposed = false;
+    const subscription = listen<DeepLinkEvent>("deep-link-received", (event) => {
+      if (disposed) return;
+      void deepLinkEventHandlerRef.current(event.payload);
+    });
+    return () => { disposed = true; void subscription.then((unsubscribe) => unsubscribe()); };
   }, []);
   useEffect(() => {
     if (connections.length === 0) return;
@@ -1201,12 +1388,14 @@ function App() {
   // before the local re-reads so inventory and history reflect upstream. A
   // failed fetch (offline, rejected credentials) never blocks the refresh;
   // the error surfaces and the local state still reloads.
-  async function fetchProjectRemotes(repoPath: string) {
+  async function fetchProjectRemotes(repoPath: string): Promise<boolean> {
     setFetchingRepos((current) => ({ ...current, [repoPath]: true }));
     try {
       await call("fetch_project", { path: repoPath }, resolveRepoSource(repoPath));
+      return true;
     } catch (error) {
       setOperationError(`Fetch failed: ${errorMessage(error)}`);
+      return false;
     } finally {
       setFetchingRepos((current) => { const next = { ...current }; delete next[repoPath]; return next; });
     }
@@ -1310,7 +1499,7 @@ function App() {
   // stored conversation where Git cannot resolve. Shared by the inbox and
   // the Reviews and Threads tab rows.
   function openReviewIdentity(row: ReviewIdentityRef, focusedCommentId: number | null = null) {
-    const repo = allRepos.find((item) => item.path === row.repo_path);
+    const repo = reposRef.current.find((item) => item.path === row.repo_path) ?? allRepos.find((item) => item.path === row.repo_path);
     if (repo) setActiveRepoPath(repo.path);
     if (row.target_kind === "worktree") {
       const worktree = repo?.worktrees.find((item) => worktreeKey(item.path) === worktreeKey(row.target_key));
@@ -1467,10 +1656,383 @@ function App() {
       setCanvasDocs((current) => ({ ...current, [repoPath]: docs }));
     } catch { /* keep the last listing; the next open retries */ }
   }
+  function serverLabelForRepo(repoPath: string): string | null {
+    const source = resolveRepoSource(repoPath);
+    if (source.kind !== "server") return null;
+    const connection = connectionsRef.current.find((candidate) => candidate.id === source.connectionId);
+    return serverQueryValue(connection);
+  }
+  function nextDeepLinkNonce(): number {
+    const next = Math.max(Date.now(), deepLinkNonceRef.current + 1);
+    deepLinkNonceRef.current = next;
+    return next;
+  }
+  async function ensureRepoWorktrees(repoPath: string, connectionId: number | null): Promise<Worktree[]> {
+    const existing = reposRef.current.find((item) => item.path === repoPath)?.worktrees;
+    if (existing && existing.length > 0) return existing;
+    const source = connectionId !== null
+      ? sourceForConnection(connectionId, connectionsRef.current)
+      : resolveRepoSource(repoPath);
+    const load = adoptLoad(repoPath, await call<Worktree[] | RemoteLoad<Worktree[]>>("list_worktrees", { path: repoPath }, source));
+    const worktrees = load.data ?? [];
+    if (source.kind === "server") {
+      setRemoteWorktrees((current) => ({ ...current, [repoPath]: worktrees }));
+    } else {
+      setRepos((current) => current.map((item) => item.path === repoPath ? { ...item, worktrees } : item));
+    }
+    reposRef.current = reposRef.current.map((item) => item.path === repoPath ? { ...item, worktrees } : item);
+    return worktrees;
+  }
+  async function handleDeepLinkEvent(event: DeepLinkEvent) {
+    await startupHydratedRef.current;
+    if (!mountedRef.current || !shouldProcessDeepLinkEvent(lastDeepLinkIdRef.current, event.id)) return;
+    lastDeepLinkIdRef.current = event.id;
+    await handleDeepLinkUrl(event.url);
+  }
+  async function handleDeepLinkUrl(url: string) {
+    const gen = ++deepLinkDispatchGenRef.current;
+    try {
+      const resolved = await invoke<ResolvedDeepLink>("resolve_deep_link", { url });
+      if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+      await applyResolvedDeepLink(resolved, url, gen);
+    } catch (error) {
+      if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
+    }
+  }
+  async function applyResolvedDeepLink(result: ResolvedDeepLink, rawUrl: string, gen: number) {
+    setPendingDeepLinkConfirm(null);
+    setPendingDeepLinkFetch(null);
+    setPendingReviewJump(null);
+    setPendingHistorySelect(null);
+    activeDeepLinkReviewRef.current = null;
+    activeDeepLinkHistoryRef.current = null;
+    setOperationError("");
+
+    switch (result.kind) {
+      case "open_repo":
+        setActiveRepoPath(result.repo_path);
+        goInbox();
+        return;
+      case "open_review": {
+        setActiveRepoPath(result.repo_path);
+        let target: ReviewTarget;
+        const preset: { base?: string; scope?: ReviewScope; reversed?: boolean; recordedKey?: RecordedKey } = {
+          reversed: result.reversed,
+        };
+        if (result.base) preset.base = result.base;
+        if (result.pruned_recorded_key && result.commit) {
+          target = { kind: "commit", sha: result.commit, parents: [], defaultBaseAncestor: false };
+          preset.scope = "committed";
+          preset.recordedKey = {
+            targetKey: result.pruned_recorded_key.target_key,
+            targetKind: result.pruned_recorded_key.target_kind,
+          };
+        } else if (result.commit) {
+          target = { kind: "commit", sha: result.commit, parents: [], defaultBaseAncestor: false };
+          preset.scope = "committed";
+        } else if (result.target_ref) {
+          target = { kind: "ref", name: result.target_ref };
+          preset.scope = "committed";
+        } else {
+          let worktrees: Worktree[];
+          try {
+            worktrees = await ensureRepoWorktrees(result.repo_path, result.connection_id);
+          } catch (error) {
+            if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
+            return;
+          }
+          if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+          const worktree = (result.worktree_path
+            ? worktrees.find((item) => worktreeKey(item.path) === worktreeKey(result.worktree_path!))
+            : undefined) ?? worktrees[0];
+          if (!worktree) {
+            setOperationError("No worktrees are available for that repository.");
+            return;
+          }
+          setSelectedWorktreePath(worktree.path);
+          target = { kind: "worktree", worktree };
+          if (result.scope === "working") {
+            preset.base = result.base ?? workingChangesBase(worktree);
+            preset.scope = "all";
+          } else if (result.scope === "committed" || result.base === "empty-tree") {
+            preset.scope = "committed";
+          } else {
+            preset.scope = "all";
+          }
+        }
+        activeDeepLinkReviewRef.current = {
+          rawUrl,
+          repoPath: result.repo_path,
+          missingRefHint: result.target_ref ?? result.commit ?? result.base ?? "",
+          targetSummary: `review for ${result.repo_path}`,
+        };
+        void openReview(target, result.repo_path, preset);
+        if (result.file) {
+          setPendingReviewJump({
+            repoPath: result.repo_path,
+            file: result.file,
+            line: result.line ?? 1,
+            view: result.view ?? "diff",
+            nonce: nextDeepLinkNonce(),
+          });
+        }
+        return;
+      }
+      case "open_history": {
+        setActiveRepoPath(result.repo_path);
+        const startPointLabel = shortToken(result.target_ref ?? result.commit ?? "HEAD");
+        const startRef = result.target_ref ?? result.commit ?? undefined;
+        const worktreePath = result.worktree_path ?? undefined;
+        activeDeepLinkHistoryRef.current = {
+          rawUrl,
+          repoPath: result.repo_path,
+          startPointLabel,
+          missingRefHint: result.target_ref ?? result.commit ?? "",
+          targetSummary: `history for ${result.repo_path}`,
+        };
+        openHistoryEntry({ repoPath: result.repo_path, startPointLabel, startRef, worktreePath });
+        if (result.commit || result.file) {
+          setPendingHistorySelect({
+            repoPath: result.repo_path,
+            startPointLabel,
+            startRef: startRef ?? null,
+            worktreePath: worktreePath ?? null,
+            commit: result.commit,
+            file: result.file,
+            rawUrl,
+            phase: "select_commit",
+          });
+        }
+        return;
+      }
+      case "open_thread": {
+        if (result.connection_id !== null) {
+          try {
+            await call<PortalThreadRecord>("get_portal_thread", { rootCommentId: result.comment_id }, sourceForConnection(result.connection_id, connectionsRef.current));
+          } catch (error) {
+            if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
+            return;
+          }
+          if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+        }
+        openPortalThread(result.comment_id, result.connection_id);
+        return;
+      }
+      case "open_canvas": {
+        if (!settingsRef.current.comments_pane_visible) {
+          changePaneVisibility({ files: settingsRef.current.files_pane_visible, comments: true });
+        }
+        setPaneTab("canvas");
+        setTargetedCanvasDoc({ id: result.comment_id, nonce: nextDeepLinkNonce() });
+        if (result.connection_id === null && result.repo_path) {
+          try {
+            const docs = await call<CanvasDocRow[]>("list_canvas_docs", { repoPath: result.repo_path }, resolveRepoSource(result.repo_path));
+            if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+            setCanvasDocs((current) => ({ ...current, [result.repo_path!]: docs }));
+            const doc = docs.find((candidate) => candidate.id === result.comment_id);
+            if (!doc) {
+              setOperationError("No canvas document with that ID exists.");
+              return;
+            }
+            if (doc.target_kind === "worktree") {
+              await ensureRepoWorktrees(doc.repo_path, null);
+              if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+            }
+            openCanvasDoc(doc);
+          } catch (error) {
+            if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
+          }
+          return;
+        }
+        if (result.connection_id !== null) {
+          try {
+            const detail = await call<PortalThreadRecord>("get_portal_thread", { rootCommentId: result.comment_id }, sourceForConnection(result.connection_id, connectionsRef.current));
+            if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+            if (!detail.root.kind) {
+              setOperationError("That comment is not a canvas document.");
+              return;
+            }
+            const doc: CanvasDocRow = {
+              ...detail.root,
+              repo_path: detail.repo_path,
+              base_sha: detail.base_sha,
+              target_key: detail.target_key,
+              target_kind: detail.target_kind,
+            };
+            setCanvasDocs((current) => ({
+              ...current,
+              [doc.repo_path]: [doc, ...(current[doc.repo_path] ?? []).filter((existing) => existing.id !== doc.id)],
+            }));
+            if (doc.target_kind === "worktree") {
+              await ensureRepoWorktrees(doc.repo_path, result.connection_id);
+              if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+            }
+            openCanvasDoc(doc);
+          } catch (error) {
+            if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
+          }
+          return;
+        }
+        setOperationError("No canvas document with that ID exists.");
+        return;
+      }
+      case "open_request": {
+        if (result.connection_id === null) {
+          if (!result.repo_path || !result.base_sha || !result.target_key || !result.target_kind) {
+            setOperationError("Review request details were incomplete.");
+            return;
+          }
+          if (result.target_kind === "worktree") {
+            try {
+              await ensureRepoWorktrees(result.repo_path, null);
+            } catch (error) {
+              if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
+              return;
+            }
+            if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+          }
+          openReviewIdentity({
+            repo_path: result.repo_path,
+            base_sha: result.base_sha,
+            target_key: result.target_key,
+            target_kind: result.target_kind,
+            head_sha: result.head_sha,
+          });
+          return;
+        }
+        const source = sourceForConnection(result.connection_id, connectionsRef.current);
+        try {
+          const queue = await call<AttentionQueue>("list_attention", undefined, source);
+          if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+          const queued = attentionRows(queue).find((row) => row.request_id === result.request_id);
+          if (queued) {
+            if (queued.target_kind === "worktree") {
+              await ensureRepoWorktrees(queued.repo_path, result.connection_id);
+              if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+            }
+            openReviewIdentity(queued);
+            return;
+          }
+          const reviews = await call<PortalReviewRow[]>("list_portal_reviews", { repoPath: null, stateFilter: null, search: null }, source);
+          if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+          const candidates = reviews.filter((row) => row.status !== "");
+          let matched: ReviewRequestRow | null = null;
+          for (let start = 0; start < candidates.length && !matched; start += 4) {
+            const batch = candidates.slice(start, start + 4);
+            const pages = await Promise.all(
+              batch.map((row) =>
+                call<ReviewRequestRow[]>(
+                  "list_requests",
+                  { repoPath: row.repo_path, baseSha: row.base_sha, targetKey: row.target_key, targetKind: row.target_kind },
+                  source,
+                ).catch(() => [] as ReviewRequestRow[]),
+              ),
+            );
+            if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+            for (const rows of pages) {
+              const found = rows.find((req) => req.id === result.request_id);
+              if (found) { matched = found; break; }
+            }
+          }
+          if (!matched) {
+            setOperationError("No review request with that ID exists on that server.");
+            return;
+          }
+          if (matched.target_kind === "worktree") {
+            await ensureRepoWorktrees(matched.repo_path, result.connection_id);
+            if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
+          }
+          openReviewIdentity({
+            repo_path: matched.repo_path,
+            base_sha: matched.base_sha,
+            target_key: matched.target_key,
+            target_kind: matched.target_kind,
+            head_sha: matched.head_sha,
+          });
+        } catch (error) {
+          if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
+        }
+        return;
+      }
+      case "open_portal":
+        nav.push({ kind: "portal", tab: result.tab, filters: portalFiltersFromDeepLink(result.tab, result.repo, result.state) });
+        return;
+      case "needs_repo_confirmation":
+        setPendingDeepLinkConfirm({ path: result.path, rawUrl: result.raw_url, targetSummary: result.target_summary, busy: false });
+        return;
+      case "needs_fetch":
+        setActiveRepoPath(result.repo_path);
+        goInbox();
+        setPendingDeepLinkFetch({ repoPath: result.repo_path, missingRef: result.missing_ref, rawUrl: result.raw_url, targetSummary: result.target_summary, busy: false });
+        return;
+      case "error":
+        setOperationError(result.message);
+        return;
+    }
+  }
+  async function confirmDeepLinkRepo() {
+    const pending = pendingDeepLinkConfirm;
+    if (!pending || pending.busy) return;
+    setPendingDeepLinkConfirm((current) => current ? { ...current, busy: true } : null);
+    setOperationError("");
+    try {
+      const repo = await invoke<Repo>("open_repo", { path: pending.path });
+      if (!mountedRef.current) return;
+      const nextLocalRepos = [repo, ...repos.filter((item) => item.path !== repo.path)];
+      setRepos(nextLocalRepos);
+      localPathsRef.current = nextLocalRepos.map((item) => item.path);
+      reposRef.current = [
+        ...nextLocalRepos,
+        ...reposRef.current.filter((item) => !nextLocalRepos.some((local) => local.path === item.path)),
+      ];
+      setActiveRepoPath(repo.path);
+      setSelectedWorktreePath("");
+      setRepoErrors((current) => { const next = { ...current }; delete next[repo.path]; return next; });
+      const load = adoptLoad(repo.path, await invoke<Worktree[] | RemoteLoad<Worktree[]>>("list_worktrees", { path: repo.path }));
+      if (!mountedRef.current) return;
+      const worktrees = load.data ?? [];
+      setRepos((current) => current.map((item) => item.path === repo.path ? { ...item, worktrees } : item));
+      reposRef.current = reposRef.current.map((item) => item.path === repo.path ? { ...item, worktrees } : item);
+      setPendingDeepLinkConfirm(null);
+      await handleDeepLinkUrl(pending.rawUrl);
+    } catch (error) {
+      if (mountedRef.current) {
+        setPendingDeepLinkConfirm(null);
+        setOperationError(errorMessage(error));
+      }
+    }
+  }
+  async function retryDeepLinkAfterFetch() {
+    const pending = pendingDeepLinkFetch;
+    if (!pending || pending.busy) return;
+    setPendingDeepLinkFetch((current) => current ? { ...current, busy: true } : null);
+    const ok = await fetchProjectRemotes(pending.repoPath);
+    if (!mountedRef.current) return;
+    if (!ok) {
+      setPendingDeepLinkFetch((current) => current ? { ...current, busy: false } : null);
+      return;
+    }
+    await relistProject(pending.repoPath);
+    if (!mountedRef.current) return;
+    setPendingDeepLinkFetch(null);
+    await handleDeepLinkUrl(pending.rawUrl);
+  }
+  deepLinkEventHandlerRef.current = handleDeepLinkEvent;
+  deepLinkUrlHandlerRef.current = handleDeepLinkUrl;
+  const onMarkdownDeepLink = useCallback((url: string) => {
+    void deepLinkUrlHandlerRef.current(url);
+  }, []);
   function canvasContextFor(repoPath: string | undefined): CanvasPaneContext | undefined {
     const docs = repoPath ? canvasDocs[repoPath] : undefined;
     if (!docs || docs.length === 0 || !repoPath) return undefined;
-    return { docs, onCodeRef: (doc, reference) => openCanvasCodeRef(doc, reference), resolve: resolveRepoSource };
+    return {
+      docs,
+      onCodeRef: (doc, reference) => openCanvasCodeRef(doc, reference),
+      resolve: resolveRepoSource,
+      selectedDocId: targetedCanvasDoc?.id ?? null,
+      selectedDocNonce: targetedCanvasDoc?.nonce,
+      serverLabel: serverLabelForRepo(repoPath),
+    };
   }
   function navigate(delta: number) { if (delta < 0) nav.back(); else nav.forward(); }
   function handleReviewBack() { const previous = nav.peekBack(); if (previous?.kind === "commit-history" || previous?.kind === "portal" || previous?.kind === "thread") nav.back(); else goInbox(); }
@@ -1500,7 +2062,7 @@ function App() {
       against = load.data.default_base;
     } catch (error) {
       if (generation !== historyGenerationRef.current) return;
-      setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, loading: false, error: errorMessage(error) } : current);
+      setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, loading: false, error: errorMessage(error), errorCode: errorCodeOf(error) } : current);
       return;
     }
     await loadHistoryPage(entry, generation, 0, against, false);
@@ -1510,14 +2072,14 @@ function App() {
       const load = adoptLoad(entry.repoPath, await call<CommitPage | RemoteLoad<CommitPage>>("list_commits", { path: entry.worktreePath ?? entry.repoPath, repoPath: entry.repoPath, startRef: entry.startRef ?? null, against, skip, limit: COMMIT_PAGE_SIZE }, resolveRepoSource(entry.repoPath)));
       if (generation !== historyGenerationRef.current) return;
       if (!load.data) {
-        setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, loading: false, error: load.failure } : current);
+        setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, loading: false, error: load.failure, errorCode: undefined } : current);
         return;
       }
       const page = load.data;
-      setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, commits: append ? [...current.commits, ...page.commits] : page.commits, hasMore: page.has_more, loading: false, error: "" } : current);
+      setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, commits: append ? [...current.commits, ...page.commits] : page.commits, hasMore: page.has_more, loading: false, error: "", errorCode: undefined } : current);
     } catch (error) {
       if (generation !== historyGenerationRef.current) return;
-      setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, loading: false, error: errorMessage(error) } : current);
+      setHistory((current) => current && current.repoPath === entry.repoPath && current.startPointLabel === entry.startPointLabel ? { ...current, loading: false, error: errorMessage(error), errorCode: errorCodeOf(error) } : current);
     }
   }
   async function loadMoreHistory() {
@@ -1732,8 +2294,26 @@ function App() {
   // The top bar addresses non-review surfaces; review and history keep
   // their own headers with the history controls.
   const topBarLabel = portalLocation ? `pulse/${portalLocation.tab}` : threadLocation ? "pulse/thread" : location.kind === "inbox" ? activeRepo ? `projects/${activeRepo.name}` : "projects" : settingsLocation ? "settings" : null;
+  const threadServerLabel = threadLocation?.connectionId != null
+    ? serverQueryValue(connections.find((candidate) => candidate.id === threadLocation.connectionId))
+    : null;
+  const reviewDeepLinkUrl = reviewLocation
+    ? buildReviewDeepLink({
+        repoPath: reviewLocation.identity.repoPath,
+        worktreePath: reviewLocation.identity.target.kind === "worktree" && !reviewRemote && !remoteHealth[reviewLocation.identity.repoPath]
+          ? reviewLocation.identity.target.worktree.path
+          : null,
+        base: displayBase || reviewLocation.identity.base || null,
+        targetRef: reviewLocation.identity.target.kind === "ref" ? reviewLocation.identity.target.name : null,
+        commit: reviewLocation.identity.target.kind === "commit" ? reviewLocation.identity.target.sha : null,
+        scope: reviewLocation.identity.scope,
+        reversed: reviewLocation.identity.reversed,
+        file: selectedFile?.path ?? null,
+        server: serverLabelForRepo(reviewLocation.identity.repoPath),
+      })
+    : undefined;
 
-  return <div className={`app-shell ${collapsed ? "nav-collapsed" : ""}`} aria-busy={loading || opening || hydrating}>
+  return <DeepLinkProvider value={onMarkdownDeepLink}><div className={`app-shell ${collapsed ? "nav-collapsed" : ""}`} aria-busy={loading || opening || hydrating}>
 <aside className="sidebar">
 <div className="brand-row">
 <BrandMark />
@@ -1828,7 +2408,7 @@ function App() {
 </div>
 </aside>
 <section className="workspace">
-<div className="live-error" role="status" aria-live="polite">{statusMessage}</div>{operationError && <div className="operation-error" role="status"><span className="operation-error-message">{operationError}</span><button className="error-dismiss" type="button" aria-label="Dismiss error" title="Dismiss" onClick={() => setOperationError("")}><X size={12} /></button></div>}{topBarLabel && <TopBar label={topBarLabel} canBack={nav.canBack()} canForward={nav.canForward()} onBack={() => nav.back()} onForward={() => nav.forward()} onSearch={openPalette} />}<main className="content">{portalLocation ?
+<div className="live-error" role="status" aria-live="polite">{statusMessage}</div>{operationError && <div className="operation-error" role="status"><span className="operation-error-message">{operationError}</span><button className="error-dismiss" type="button" aria-label="Dismiss error" title="Dismiss" onClick={() => setOperationError("")}><X size={12} /></button></div>}{pendingDeepLinkConfirm && <div className="deep-link-banner" role="region" aria-label="Deep link repository confirmation"><div className="deep-link-banner-copy"><strong>Open unregistered repository?</strong><span>This link targets {pendingDeepLinkConfirm.targetSummary}: <code>{pendingDeepLinkConfirm.path}</code></span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => void confirmDeepLinkRepo()}>{pendingDeepLinkConfirm.busy ? "Adding..." : "Add repository & open"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => setPendingDeepLinkConfirm(null)}>Cancel</button></div></div>}{pendingDeepLinkFetch && <div className="deep-link-banner" role="region" aria-label="Deep link fetch recovery"><div className="deep-link-banner-copy"><strong>Ref not found locally</strong><span>Could not resolve <code>{pendingDeepLinkFetch.missingRef}</code> for {pendingDeepLinkFetch.targetSummary}. Fetch from remotes to retry.</span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => void retryDeepLinkAfterFetch()}>{pendingDeepLinkFetch.busy ? "Fetching..." : "Fetch remotes & retry"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => setPendingDeepLinkFetch(null)}>Dismiss</button></div></div>}{topBarLabel && <TopBar label={topBarLabel} canBack={nav.canBack()} canForward={nav.canForward()} onBack={() => nav.back()} onForward={() => nav.forward()} onSearch={openPalette} />}<main className="content">{portalLocation ?
       <div className="portal-view">
         <header className="portal-head">
           <h1>Pulse</h1>
@@ -1847,10 +2427,10 @@ function App() {
       : <AttentionQueueView queue={attention} endpointEnabled={settings.mcp_enabled} tab={portalLocation.filters.category} onTab={(category) => nav.push({ ...portalLocation, filters: { ...portalLocation.filters, category } })} onOpenRow={openAttentionRow} />}
       </div>
       : threadLocation ?
-      <PortalThreadDetail payload={portalThread} groups={portalThreads?.groups ?? []} repoNames={repoNames} onOpenThread={openPortalThread} onOpenReview={openThreadInReview} onChanged={() => setThreadsNonce((nonce) => nonce + 1)} source={threadLocation ? sourceForConnection(threadLocation.connectionId, connections) : undefined} />
+      <PortalThreadDetail payload={portalThread} groups={portalThreads?.groups ?? []} repoNames={repoNames} onOpenThread={openPortalThread} onOpenReview={openThreadInReview} onChanged={() => setThreadsNonce((nonce) => nonce + 1)} source={threadLocation ? sourceForConnection(threadLocation.connectionId, connections) : undefined} serverLabel={threadServerLabel} />
       : reviewLocation ?
       goneReview && !comments.key ?
-      <Empty icon={<CircleDot size={24} />} title="Content no longer available" detail="This surface's content is no longer available in the repository." /> : <ReviewView repoPath={reviewLocation.identity.repoPath} repoName={reviewRepo?.name ?? reviewLocation.identity.repoPath} liveWorktree={reviewRepo?.worktrees.find((worktree) => worktree.path === selectedWorktreePath)} worktrees={reviewRepo?.worktrees} resolveSource={resolveRepoSource} readOnly={reviewRemote} target={reviewLocation.identity.target} refs={refs} base={displayBase} scope={scope} reversed={reversed} index={reviewIndex} loading={reviewLoading} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureReviewContent} canBack={nav.canBack()} canForward={nav.canForward()} onHistoryBack={() => nav.back()} onHistoryForward={() => nav.forward()} onBack={handleReviewBack} onTargetChange={(target) => { void openReview(target, reviewLocation.identity.repoPath); }} onBaseChange={(value) => changeReviewSetting(value)} onPreset={applyReviewPreset} onReverse={() => changeReviewSetting(base, scope, !reversed)} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}focusedCommentId={reviewLocation.focusedCommentId}reviewRefreshTick={reviewRefreshTick}requestRefreshTick={requestRefreshTick}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={reviewCanvasContext}externalJump={reviewCanvasJump}onFile={openReviewFile} branchAction={branchFetchAction} osOpenRepoKey={remoteHealth[reviewLocation.identity.repoPath] ? reviewLocation.identity.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[reviewLocation.identity.repoPath])} onOsOpenFailure={onReviewOsOpenFailure} />
+      <Empty icon={<CircleDot size={24} />} title="Content no longer available" detail="This surface's content is no longer available in the repository." /> : <ReviewView repoPath={reviewLocation.identity.repoPath} repoName={reviewRepo?.name ?? reviewLocation.identity.repoPath} liveWorktree={reviewRepo?.worktrees.find((worktree) => worktree.path === selectedWorktreePath)} worktrees={reviewRepo?.worktrees} resolveSource={resolveRepoSource} readOnly={reviewRemote} target={reviewLocation.identity.target} refs={refs} base={displayBase} scope={scope} reversed={reversed} index={reviewIndex} loading={reviewLoading} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureReviewContent} canBack={nav.canBack()} canForward={nav.canForward()} onHistoryBack={() => nav.back()} onHistoryForward={() => nav.forward()} onBack={handleReviewBack} onTargetChange={(target) => { void openReview(target, reviewLocation.identity.repoPath); }} onBaseChange={(value) => changeReviewSetting(value)} onPreset={applyReviewPreset} onReverse={() => changeReviewSetting(base, scope, !reversed)} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}focusedCommentId={reviewLocation.focusedCommentId}reviewRefreshTick={reviewRefreshTick}requestRefreshTick={requestRefreshTick}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={reviewCanvasContext}externalJump={reviewCanvasJump}deepLinkUrl={reviewDeepLinkUrl}onFile={openReviewFile} branchAction={branchFetchAction} osOpenRepoKey={remoteHealth[reviewLocation.identity.repoPath] ? reviewLocation.identity.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[reviewLocation.identity.repoPath])} onOsOpenFailure={onReviewOsOpenFailure} />
       : historyLocation ?
       <HistoryView readOnly={historyRemote} resolveSource={resolveRepoSource} history={history ?? { repoPath: historyLocation.repoPath, startPointLabel: historyLocation.startPointLabel, worktreePath: historyLocation.worktreePath ?? undefined, startRef: historyLocation.startRef ?? undefined, commits: [], hasMore: false, loading: true, error: "" }} historyRefs={historyRefs} index={reviewIndex} loading={reviewLoading} selectedCommit={historyLocation.selectedCommit} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureHistoryContent} onBack={goInbox} onBasePick={(value) => { const selected = historyLocation.selectedCommit; if (selected) void openReview(commitTargetOf(selected), historyLocation.repoPath, { base: value }, historyLocation.startRef ?? undefined); }} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={historyCanvasContext}externalJump={reviewCanvasJump}onFile={openHistoryFile} branchAction={branchFetchAction} osOpenRepoKey={remoteHealth[historyLocation.repoPath] ? historyLocation.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[historyLocation.repoPath])} onOsOpenFailure={onHistoryOsOpenFailure} />
       : <section className="inbox-pane" aria-labelledby="inbox-heading" aria-busy={loading || activeRepoHydrating}>
@@ -1925,7 +2505,7 @@ function App() {
 <label className="remote-form-path">Path on the host<input value={addRemoteForm.path} placeholder="/srv/git/project" onChange={(event) => { const value = event.currentTarget.value; setAddRemoteForm((form) => ({ ...form, path: value })); }} /></label>
 {addRemoteError && <p className="remote-form-error" role="status">{addRemoteError}</p>}
 <div className="confirm-actions"><button className="secondary-button" type="button" onClick={() => setAddRemoteOpen(false)}>Cancel</button><button className="secondary-button" type="submit" disabled={addingRemote}>{addingRemote ? "Adding..." : "Add project"}</button></div>
-</form></dialog>}</div>;
+</form></dialog>}</div></DeepLinkProvider>;
 }
 
 function RepoNavGroup({ repo, active, expanded, collapsed, onToggle, onPin, rows, health }: { repo: Repo; active: boolean; expanded: boolean; collapsed: boolean; onToggle: () => void; onPin: () => void; rows: React.ReactNode; health: RemoteHealth | null }) {

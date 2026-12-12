@@ -1,13 +1,19 @@
 import { parseCodeRef, type CodeRef } from "./comments.ts";
 
-// Any absolute scheme (https, mailto, irc, ...) hands off to the OS; only
-// scheme-less repo-relative links can resolve in-app.
+// Any absolute scheme (https, mailto, irc, ...) hands off to the OS, except
+// `worktreeview:` which resolves inside the app; scheme-less repo-relative
+// links resolve against the active review.
 const HREF_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const DEEP_LINK_SCHEME = /^worktreeview:/i;
 const HREF_LINE_FRAGMENT = /^([^#]+)#L(\d+)(?:-L(\d+))?$/;
+
+export function isDeepLinkHref(href: string): boolean {
+  return DEEP_LINK_SCHEME.test(href.trim());
+}
 
 export function isExternalHref(href: string): boolean {
   const trimmed = href.trim();
-  return trimmed.length > 0 && HREF_SCHEME.test(trimmed);
+  return trimmed.length > 0 && !isDeepLinkHref(trimmed) && HREF_SCHEME.test(trimmed);
 }
 
 // Markdown links to repo files jump in-app like the backticked `path:line`

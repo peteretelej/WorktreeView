@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { Bot, Check, Copy, ExternalLink, FolderGit2, GitBranch, Inbox, ListTree, MessageSquare, Search, User } from "lucide-react";
+import { Bot, ExternalLink, FolderGit2, GitBranch, Inbox, ListTree, MessageSquare, Search, User } from "lucide-react";
 import { attentionAge, isNarrowAttention } from "./requests.ts";
-import { copyText } from "./clipboard.ts";
 import { call } from "./remote.ts";
 import { CommentThreadView, type CommentsApi } from "./comments.tsx";
 import { anchorLabel } from "./comments.ts";
-import { usePaneWidth } from "./ui.tsx";
+import { CopyButton, usePaneWidth } from "./ui.tsx";
+import { buildThreadDeepLink } from "./deepLink.ts";
 import { activityDividerIndexForSources, type RemoteSource } from "./remote.ts";
 import {
   activityActorLabel,
@@ -22,7 +22,6 @@ import {
   rowsForThreadsVoice,
   shortSha,
   threadIdentityRef,
-  threadRouteLabel,
   threadsStateCounts,
   REVIEWS_STATE_FILTERS,
   THREADS_STATE_FILTERS,
@@ -201,20 +200,15 @@ export function PortalThreadsTab({ payload, repoNames, threadsState, threadsVoic
 // A portal thread's fetched detail; null until the load lands.
 export type PortalThreadPayload = { detail: PortalThreadDetail | null; loading: boolean; error: string };
 
-// The Copy link action: hash serialization is deferred, so this shares the
-// thread's in-app route label as text; a tooltip says so, and no URL is
-// implied.
-function CopyRouteButton({ rootCommentId }: { rootCommentId: number }) {
-  const [copied, setCopied] = useState(false);
-  const label = `Copy in-app path ${threadRouteLabel(rootCommentId)}`;
-  return <button className={`copy-button ${copied ? "copied" : ""}`} type="button" aria-label={label} title={copied ? "Copied" : `${label} (an in-app path, not a URL)`} onClick={async (event) => { event.stopPropagation(); if (await copyText(threadRouteLabel(rootCommentId))) { setCopied(true); setTimeout(() => setCopied(false), 1200); } }}>{copied ? <Check size={12} /> : <Copy size={12} />}</button>;
+function CopyRouteButton({ rootCommentId, serverLabel }: { rootCommentId: number; serverLabel?: string | null }) {
+  return <CopyButton value={buildThreadDeepLink(rootCommentId, serverLabel)} label="Copy link to thread" />;
 }
 
 // The portal thread detail: the stored conversation, resolve/reopen and
 // reply through the same comment commands the review surface uses against
 // the thread's own backend, the anchored snippet as stored, and the
 // change's other threads alongside.
-export function PortalThreadDetail({ payload, groups, repoNames, onOpenThread, onOpenReview, onChanged, source = { kind: "local" } }: {
+export function PortalThreadDetail({ payload, groups, repoNames, onOpenThread, onOpenReview, onChanged, source = { kind: "local" }, serverLabel }: {
   payload: PortalThreadPayload;
   groups: PortalThreadGroup[];
   repoNames: Map<string, string>;
@@ -222,6 +216,7 @@ export function PortalThreadDetail({ payload, groups, repoNames, onOpenThread, o
   onOpenReview: (row: ReviewIdentityRef, focusedCommentId: number) => void;
   onChanged: () => void;
   source?: RemoteSource;
+  serverLabel?: string | null;
 }) {
   const { detail } = payload;
   const group = detail
@@ -275,7 +270,7 @@ export function PortalThreadDetail({ payload, groups, repoNames, onOpenThread, o
       <span className={`status-chip ${resolved ? "clean" : "reviews-muted"}`}>{resolved ? "resolved" : "open"}</span>
       {detail.head_moved && <span className="comment-badge comment-state-badge" title="The surface's head moved past the reviewed head">moved</span>}
       <span className="thread-breadcrumb-actions">
-        <CopyRouteButton rootCommentId={detail.root_comment_id} />
+        <CopyRouteButton rootCommentId={detail.root_comment_id} serverLabel={serverLabel} />
       </span>
     </div>
     <div className="thread-detail-body">

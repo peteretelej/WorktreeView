@@ -16,17 +16,23 @@ test("the sanitize schema never allows event handler attributes", () => {
   assert.deepEqual(handlers, []);
 });
 
-test("the sanitize schema never allows javascript URLs", () => {
+test("the sanitize schema never allows javascript, data, or file URLs", () => {
   assert.equal(allProtocols.includes("javascript"), false);
+  assert.equal(allProtocols.includes("data"), false);
+  assert.equal(allProtocols.includes("file"), false);
   assert.ok(allProtocols.includes("https"));
 });
 
-test("the sanitize schema keeps links, emphasis, and code", () => {
+test("the sanitize schema keeps links, emphasis, code, and worktreeview deep links", () => {
   for (const tag of ["a", "em", "strong", "code", "pre"]) {
     assert.ok(tagNames.includes(tag), `expected ${tag} to survive`);
   }
   const hrefProtocols = (markdownSchema.protocols as { href?: string[] } | undefined)?.href ?? [];
   assert.ok(hrefProtocols.includes("https"));
+  assert.ok(hrefProtocols.includes("worktreeview"));
+  assert.equal(hrefProtocols.includes("javascript"), false);
+  assert.equal(hrefProtocols.includes("data"), false);
+  assert.equal(hrefProtocols.includes("file"), false);
 });
 
 test("code reference parsing accepts file-like path:line spans and rejects the rest", async () => {

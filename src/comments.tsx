@@ -7,6 +7,8 @@ import type { ReviewIdentity } from "./navigation.ts";
 import { copyText } from "./clipboard.ts";
 import { CommentBody, type CodeRef } from "./markdown.tsx";
 import { MarkdownComposer } from "./composer.tsx";
+import { CopyButton } from "./ui.tsx";
+import { buildCanvasDeepLink } from "./deepLink.ts";
 import {
   anchorLabel,
   commentThreads,
@@ -331,6 +333,9 @@ export type CanvasPaneContext = {
   docs: CanvasDocRow[];
   onCodeRef(doc: CanvasDocRow, ref: CodeRef, raw: string): void;
   resolve: SourceResolver;
+  selectedDocId?: number | null;
+  selectedDocNonce?: number;
+  serverLabel?: string | null;
 };
 
 export type PaneTab = "comments" | "canvas";
@@ -363,6 +368,18 @@ export function canvasDocMatches(doc: { body: string; kind?: string | null }, ne
 
 function CanvasPane({ canvas, reversed }: { canvas: CanvasPaneContext; reversed: boolean }) {
   const [activeDocId, setActiveDocId] = useState<number | null>(null);
+  const appliedNonceRef = useRef(0);
+  useEffect(() => {
+    if (
+      canvas.selectedDocId != null
+      && canvas.selectedDocNonce
+      && canvas.selectedDocNonce !== appliedNonceRef.current
+      && canvas.docs.some((doc) => doc.id === canvas.selectedDocId)
+    ) {
+      appliedNonceRef.current = canvas.selectedDocNonce;
+      setActiveDocId(canvas.selectedDocId);
+    }
+  }, [canvas.selectedDocId, canvas.selectedDocNonce, canvas.docs]);
   const activeDoc = canvas.docs.find((doc) => doc.id === activeDocId) ?? canvas.docs[0] ?? null;
   const identity = useMemo(() => (activeDoc ? canvasDocIdentity(activeDoc) : null), [activeDoc]);
   const docComments = useReviewComments(identity, null, null, reversed, canvas.resolve);
@@ -378,7 +395,10 @@ function CanvasPane({ canvas, reversed }: { canvas: CanvasPaneContext; reversed:
   }, []);
   return <div className="canvas-pane">
     <div className="canvas-library">
-      <p className="eyebrow">Canvas docs · this repo</p>
+      <div className="canvas-library-head">
+        <p className="eyebrow">Canvas docs · this repo</p>
+        {activeDoc && <CopyButton ghost value={buildCanvasDeepLink(activeDoc.id, canvas.serverLabel)} label="Copy link to canvas document" />}
+      </div>
       {canvas.docs.map((doc) => (
         <button key={doc.id} type="button" className={`canvas-doc-row ${doc.id === activeDoc?.id ? "active" : ""}`} onClick={() => setActiveDocId(doc.id)}>
           <span className="canvas-doc-title" title={canvasDocTitle(doc.body)}>{canvasDocTitle(doc.body)}</span>

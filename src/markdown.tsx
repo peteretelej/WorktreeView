@@ -5,7 +5,7 @@ import rehypeSanitize from "rehype-sanitize";
 import { markdownSchema } from "./markdown-schema.ts";
 import { parseCodeRef, type CodeRef } from "./comments.ts";
 import { openExternalLink } from "./external.ts";
-import { isExternalHref, parseHrefCodeRef } from "./markdownLinks.ts";
+import { isDeepLinkHref, isExternalHref, parseHrefCodeRef } from "./markdownLinks.ts";
 
 // Shared sanitized markdown renderer for comment bodies; GFM extensions
 // (tables, strikethrough, task lists) match what agents routinely emit, and
@@ -44,6 +44,9 @@ const MARKDOWN_COMPONENTS: Components = {
 };
 
 const CodeRefContext = createContext<((ref: CodeRef, raw: string) => void) | null>(null);
+const DeepLinkContext = createContext<((url: string) => void) | null>(null);
+
+export const DeepLinkProvider = DeepLinkContext.Provider;
 
 function MarkdownCode({ className, children }: { className?: string; children?: ReactNode }) {
   const onCodeRef = useContext(CodeRefContext);
@@ -57,12 +60,19 @@ function MarkdownCode({ className, children }: { className?: string; children?: 
   return <code className={className}>{children}</code>;
 }
 
-// Anchors never navigate the webview: scheme links open in the user's
-// browser, repo-relative links jump like the code spans, and anything
-// else stays inert.
+// Anchors never navigate the webview: `worktreeview:` links route through the
+// app's deep-link resolver, other scheme links open in the user's browser,
+// repo-relative links jump like code spans, and anything else stays inert.
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const onCodeRef = useContext(CodeRefContext);
+  const onDeepLink = useContext(DeepLinkContext);
   if (!href) return <a>{children}</a>;
+  if (isDeepLinkHref(href)) {
+    if (onDeepLink) {
+      return <a href={href} className="deep-link" title={href} onClick={(event) => { event.preventDefault(); onDeepLink(href); }} onAuxClick={(event) => event.preventDefault()}>{children}</a>;
+    }
+    return <a title="This link does not resolve here">{children}</a>;
+  }
   if (isExternalHref(href)) {
     // auxclick is guarded too: middle-click must not hand the page to the
     // webview's window machinery instead of the browser handoff.
