@@ -12,10 +12,12 @@ later optimization target.
   branches, cold caches) legitimately need tens of seconds on some hosts.
 - No in-process Git engine: large operations stay in a child process, so
   their memory growth and crashes never land in the app.
-- Commit history is cached in SQLite keyed by resolved SHAs: a warm
-  history open skips the `git log` spawn, and deep-page and
-  ancestry-probe costs are paid once per SHA key instead of on every
-  open. `git log` still runs, bounded, whenever the key changes.
+- Commit history is cached in SQLite keyed by resolved SHAs (for both
+  local and remote projects): a warm history open skips the `git log`
+  spawn, repo-scoped `log_pages.commit_refs` decorations avoid ref scans
+  on warm hits, and deep-page and ancestry-probe costs are paid once per
+  SHA key instead of on every open. `git log` still runs, bounded,
+  whenever the key changes.
 - A patch read resolves only symbolic ref endpoints: literal SHA
   endpoints are content-addressed and validated by the diff itself, and
   the untracked-file check inspects only the selected path instead of
@@ -31,6 +33,13 @@ later optimization target.
   (unconditional reads, then the merged and divergence probes that need
   the resolved default branch). The callers own the grouping exactly as
   they own their local spawn sequences.
+- Commit history for remote projects shares the same SQLite cache:
+  `list_commits` skips the remote `git log` invocation on warm SHA hits
+  and reads repo-scoped `log_pages.commit_refs` without re-scanning
+  remote refs.
+- Committed remote patch reads whose base and target are literal SHAs
+  skip the initial resolve/filter SSH batch entirely instead of issuing
+  an empty round trip, running only the diff itself.
 - Where the platform supports it, ssh multiplexes invocations over one
   connection (ControlMaster on non-Windows hosts), so batched groups
   after the first skip connection setup. Windows OpenSSH has no

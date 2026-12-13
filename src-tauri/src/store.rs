@@ -423,6 +423,7 @@ pub(crate) async fn normalize_stored_paths(pool: &SqlitePool) -> Result<(), sqlx
             .execute(&mut *tx)
             .await?;
     }
+    crate::retrospection::normalize_worktree_keys(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1830,6 +1831,315 @@ mod tests {
             ev,
             (plain.into(), Some(plain.into()), Some(request_id), Some(comment_unique))
         );
+    }
+
+    #[tokio::test]
+    async fn normalization_strips_verbatim_worktree_keys_on_carry_and_migrated_stores() {
+        let pool = test_pool().await;
+        let sha = "a".repeat(40);
+        let verbatim_repo = r"\\?\C:\repo";
+        let plain_repo = r"C:\repo";
+        let migrated_repo = r"C:\migrated";
+        let remote_repo = "dev@host.example:/srv/repo";
+
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at) \
+             VALUES (?, 'repo', 0, 50, 40), (?, 'migrated', 0, 60, 41), (?, 'remote', 1, 70, 42)",
+        )
+        .bind(verbatim_repo)
+        .bind(migrated_repo)
+        .bind(remote_repo)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. Carry case: verbatim repo rewrites to plain repo and strips \\?\ on worktrees
+        //    (main, linked, UNC), keeps branch rows, and keeps plain row on lowercase collision.
+        for (kind, key, label, detail, pinned_at, origin) in [
+            ("worktree", verbatim_repo, "main-wt", verbatim_repo, Some(1), "review"),
+            ("worktree", r"\\?\C:\repo-wt", "linked-wt", r"\\?\C:\repo-wt", Some(2), "pin"),
+            (
+                "worktree",
+                r"\\?\UNC\server\share\wt",
+                "unc-wt",
+                r"\\?\UNC\server\share\wt",
+                None,
+                "review",
+            ),
+            ("branch", "refs/heads/main", "main", "refs/heads/main", Some(3), "review"),
+            // Lowercase drive letter sorts AFTER `\\?\` in ASCII ('\\' = 92 < 'a' = 97);
+            // plain row must still win deterministically.
+            ("worktree", r"\\?\a:\repo-wt", "verbatim-loses", r"\\?\a:\repo-wt", Some(22), "pin"),
+            ("worktree", r"a:\repo-wt", "plain-wins", r"a:\repo-wt", Some(11), "review"),
+        ] {
+            sqlx::query(
+                "INSERT INTO retrospected_surfaces \
+                 (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
+                 VALUES (?, ?, ?, ?, ?, ?, 100, ?, ?)",
+            )
+            .bind(verbatim_repo)
+            .bind(kind)
+            .bind(key)
+            .bind(label)
+            .bind(detail)
+            .bind(&sha)
+            .bind(pinned_at)
+            .bind(origin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // 2. Already-migrated local repo (repos.path is already plain): startup sweep
+        //    normalizes leftover verbatim worktree rows, detail-only verbatim rows, plain-wins
+        //    collisions, 260-char paths, and leaves 261-char paths verbatim per plain_path.
+        let plain_260 = format!(r"C:\{}", "x".repeat(257));
+        assert_eq!(plain_260.chars().count(), 260);
+        let verbatim_260 = format!(r"\\?\{plain_260}");
+
+        let plain_261 = format!(r"C:\{}", "y".repeat(258));
+        assert_eq!(plain_261.chars().count(), 261);
+        let verbatim_261 = format!(r"\\?\{plain_261}");
+
+        for (kind, key, label, detail, pinned_at, origin) in [
+            (
+                "worktree",
+                r"\\?\C:\migrated-wt",
+                "migrated-wt",
+                r"\\?\C:\migrated-wt",
+                Some(4),
+                "review",
+            ),
+            (
+                "worktree",
+                r"C:\migrated-detail",
+                "detail-only",
+                r"\\?\C:\migrated-detail",
+                None,
+                "review",
+            ),
+            (
+                "worktree",
+                r"\\?\a:\migrated-hit",
+                "verbatim-migrated",
+                r"\\?\a:\migrated-hit",
+                Some(33),
+                "pin",
+            ),
+            (
+                "worktree",
+                r"a:\migrated-hit",
+                "plain-migrated",
+                r"a:\migrated-hit",
+                Some(44),
+                "review",
+            ),
+            (
+                "worktree",
+                verbatim_260.as_str(),
+                "len-260",
+                verbatim_260.as_str(),
+                None,
+                "review",
+            ),
+            (
+                "worktree",
+                verbatim_261.as_str(),
+                "len-261",
+                verbatim_261.as_str(),
+                None,
+                "review",
+            ),
+            (
+                "branch",
+                "refs/heads/develop",
+                "develop",
+                "refs/heads/develop",
+                None,
+                "review",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO retrospected_surfaces \
+                 (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
+                 VALUES (?, ?, ?, ?, ?, ?, 100, ?, ?)",
+            )
+            .bind(migrated_repo)
+            .bind(kind)
+            .bind(key)
+            .bind(label)
+            .bind(detail)
+            .bind(&sha)
+            .bind(pinned_at)
+            .bind(origin)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // 3. Remote repo: rows must never be touched even if a path looks Windows-verbatim.
+        for (key, detail) in [
+            ("/srv/repo-wt", "/srv/repo-wt"),
+            (r"\\?\C:\remote-untouched", r"\\?\C:\remote-untouched"),
+        ] {
+            sqlx::query(
+                "INSERT INTO retrospected_surfaces \
+                 (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
+                 VALUES (?, 'worktree', ?, 'remote-wt', ?, ?, 100, NULL, 'review')",
+            )
+            .bind(remote_repo)
+            .bind(key)
+            .bind(detail)
+            .bind(&sha)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        normalize_stored_paths(&pool).await.unwrap();
+        let after_first: Vec<(String, String, String, String, String, Option<i64>, String)> =
+            sqlx::query_as(
+                "SELECT repo_path, kind, identity_key, label, detail, pinned_at, origin \
+                 FROM retrospected_surfaces \
+                 ORDER BY repo_path, kind, identity_key",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+
+        // Second run must be completely idempotent.
+        normalize_stored_paths(&pool).await.unwrap();
+        let after_second: Vec<(String, String, String, String, String, Option<i64>, String)> =
+            sqlx::query_as(
+                "SELECT repo_path, kind, identity_key, label, detail, pinned_at, origin \
+                 FROM retrospected_surfaces \
+                 ORDER BY repo_path, kind, identity_key",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(after_first, after_second);
+
+        let expected: Vec<(String, String, String, String, String, Option<i64>, String)> = vec![
+            (
+                migrated_repo.into(),
+                "branch".into(),
+                "refs/heads/develop".into(),
+                "develop".into(),
+                "refs/heads/develop".into(),
+                None,
+                "review".into(),
+            ),
+            (
+                migrated_repo.into(),
+                "worktree".into(),
+                r"C:\migrated-detail".into(),
+                "detail-only".into(),
+                r"C:\migrated-detail".into(),
+                None,
+                "review".into(),
+            ),
+            (
+                migrated_repo.into(),
+                "worktree".into(),
+                r"C:\migrated-wt".into(),
+                "migrated-wt".into(),
+                r"C:\migrated-wt".into(),
+                Some(4),
+                "review".into(),
+            ),
+            (
+                migrated_repo.into(),
+                "worktree".into(),
+                plain_260.clone(),
+                "len-260".into(),
+                plain_260,
+                None,
+                "review".into(),
+            ),
+            (
+                migrated_repo.into(),
+                "worktree".into(),
+                verbatim_261.clone(),
+                "len-261".into(),
+                verbatim_261,
+                None,
+                "review".into(),
+            ),
+            (
+                migrated_repo.into(),
+                "worktree".into(),
+                r"a:\migrated-hit".into(),
+                "plain-migrated".into(),
+                r"a:\migrated-hit".into(),
+                Some(44),
+                "review".into(),
+            ),
+            (
+                plain_repo.into(),
+                "branch".into(),
+                "refs/heads/main".into(),
+                "main".into(),
+                "refs/heads/main".into(),
+                Some(3),
+                "review".into(),
+            ),
+            (
+                plain_repo.into(),
+                "worktree".into(),
+                plain_repo.into(),
+                "main-wt".into(),
+                plain_repo.into(),
+                Some(1),
+                "review".into(),
+            ),
+            (
+                plain_repo.into(),
+                "worktree".into(),
+                r"C:\repo-wt".into(),
+                "linked-wt".into(),
+                r"C:\repo-wt".into(),
+                Some(2),
+                "pin".into(),
+            ),
+            (
+                plain_repo.into(),
+                "worktree".into(),
+                r"\\server\share\wt".into(),
+                "unc-wt".into(),
+                r"\\server\share\wt".into(),
+                None,
+                "review".into(),
+            ),
+            (
+                plain_repo.into(),
+                "worktree".into(),
+                r"a:\repo-wt".into(),
+                "plain-wins".into(),
+                r"a:\repo-wt".into(),
+                Some(11),
+                "review".into(),
+            ),
+            (
+                remote_repo.into(),
+                "worktree".into(),
+                "/srv/repo-wt".into(),
+                "remote-wt".into(),
+                "/srv/repo-wt".into(),
+                None,
+                "review".into(),
+            ),
+            (
+                remote_repo.into(),
+                "worktree".into(),
+                r"\\?\C:\remote-untouched".into(),
+                "remote-wt".into(),
+                r"\\?\C:\remote-untouched".into(),
+                None,
+                "review".into(),
+            ),
+        ];
+        assert_eq!(after_first, expected);
     }
 
     #[tokio::test]

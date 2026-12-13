@@ -42,21 +42,29 @@ normalized domain data through narrow, typed Tauri commands.
   their own isolated stdin command.
 - `git/remote.rs`: the remote runner for SSH-hosted projects. Remote
   identities are canonical `user@host:path` strings (a non-default port
-  renders as `ssh://[user@]host:port/path`; IPv6 hosts keep their
-  brackets), parsed and normalized in Rust; the webview never owns the
-  shape. One allowlist choke point decides which git argv may run on the
-  host, mirroring the local read-only plumbing set; anything not matched
-  is refused with a typed error. Spawns go to the user's own `ssh`
-  (inheriting its config, agent, and ProxyJump) with explicit argument
-  arrays, BatchMode fail-fast (passphrase and host-key prompts fail with
-  actionable errors pointing at ssh-agent and host-key acceptance),
-  bounded output, deadlines sized to include connection setup, and
-  kill-on-drop. Every repo- or user-derived argv slot passes one tested
-  POSIX shell-quoting helper before entering a composed command, and
-  sentinel-framed fragments let one ssh invocation carry several commands
-  with per-fragment exit codes (consumed by the batched remote reads).
-  ControlMaster multiplexing options are built behind a non-Windows gate
-  (Windows OpenSSH has no ControlMaster).
+  renders as `ssh://[user@]host:port/path` and accepts `~/...` home
+  paths as `ssh://[user@]host:port/~/...`; IPv6 literals are strictly
+  validated and stay bracketed in the stored identity while `ssh`
+  receives the unbracketed destination), parsed and normalized in Rust;
+  adding a remote project resolves `~/...` and relative paths to the
+  host's absolute work-tree path before storing. One allowlist choke
+  point decides which git argv may run on the host, mirroring the local
+  read-only plumbing set; anything not matched is refused with a typed
+  error. Spawns go to the user's own `ssh` (inheriting its config,
+  agent, and ProxyJump) with explicit argument arrays (`-T`,
+  `BatchMode=yes`, and `--` before the destination so passphrase and
+  host-key prompts fail fast with actionable errors pointing at
+  ssh-agent and host-key acceptance), bounded output, deadlines sized to
+  include connection setup, and kill-on-drop. Every repo- or
+  user-derived argv slot passes one tested POSIX shell-quoting helper
+  before entering a composed command; sentinel-framed fragments let one
+  ssh invocation carry several commands with per-fragment exit codes
+  (consumed by the batched remote reads), and remote `check-attr`
+  queries stream NUL-delimited paths over piped stdin with framed
+  stdout. ControlMaster multiplexing options are built behind a
+  non-Windows gate (Windows OpenSSH has no ControlMaster) using a
+  private `0700` socket directory and a short `ControlPath` capped at
+  85 bytes with `%%` escaping.
 - `git/validate.rs`: path, ref, scope, and flag-combination validation, plus
   repository classification through `git rev-parse --is-inside-work-tree`.
 - `git/filters.rs`: detects configured clean and process filters and
@@ -207,14 +215,21 @@ normalized domain data through narrow, typed Tauri commands.
   loopback default of `127.0.0.1:9890`; a bind failure is fatal and
   exits nonzero with the reason, since a headless server has nothing
   else to do. Deployment and operations live in [server.md](server.md).
-- `cache.rs`: SQLite-backed history cache for commit pages and ancestry
-  marks, keyed by resolved SHAs.
+- `cache.rs`: SQLite-backed history cache for commit pages, repo-scoped
+  commit decorations (`log_pages.commit_refs`), and ancestry marks,
+  keyed by resolved SHAs for both local and remote projects; writes
+  commit transactionally and keep shared `commits` rows immutable.
 - `retrospection.rs`: records reviewed worktree and branch identities
   (last resolved head, last-seen time) at open time and lists surfaces that
   have disappeared from the live worktree and ref inventory. It also owns
   per-surface pins: pinning a recorded surface updates its row in place,
-  and pinning a never-reviewed surface resolves its identity with one
-  bounded Git spawn before recording it with pin origin.
+  and pinning a never-reviewed surface validates branch refs against
+  `refs/heads/` and `refs/remotes/` (excluding `/HEAD`), resolves with
+  `^{commit}` using matching local and remote error classification, and
+  writes through a conflict-safe upsert so concurrent opens keep review
+  origin. Startup normalization also strips Windows verbatim `\\?\`
+  prefixes from local worktree keys during repo re-keying and an
+  idempotent startup sweep.
 - `store.rs`: SQLite persistence (sqlx) for repositories, pins, settings,
   remote project rows (the canonical identity string plus a `remote`
   marker, that POSIX identity never canonicalized locally), and the
@@ -300,13 +315,16 @@ into `resolve_deep_link`. Unit tests for the utilities run with
 SQLite stores repositories, pin order, settings, retrospected surface
 identities, review sessions with their comments and agent submissions,
 review requests, the server's named human accounts and their bearer
-tokens, plus a commit history cache: `list_commits` resolves the start
-ref with one fresh `git rev-parse`, then serves log pages and default-base
-ancestry marks from the cache when the resolved SHAs match what was fetched
-before. Pages key on `(repo_path, start_sha, against_sha, skip, limit)` with
-commit rows keyed by SHA, and ancestry marks on `(commit_sha, against_sha)`;
-a branch move changes the resolved SHA, so stale pages are never served.
-Cache writes are best-effort and never fail an open.
+tokens, plus a commit history cache shared by local and remote projects:
+`list_commits` resolves the start ref with one fresh `git rev-parse`,
+then serves log pages and default-base ancestry marks from the cache
+when the resolved SHAs match what was fetched before. Pages key on
+`(repo_path, start_sha, against_sha, skip, limit)` and store repo-scoped
+decorations in `log_pages.commit_refs`, while shared `commits` rows stay
+immutable content-addressed metadata keyed by SHA and ancestry marks key
+on `(commit_sha, against_sha)`; a branch move changes the resolved SHA,
+so stale pages are never served. Cache writes commit transactionally and
+remain best-effort, never failing an open.
 
 Reviews key on `(repo_path, base_sha, target_key, target_kind)` where the
 SHAs are resolved (the worktree path for live worktree targets), so a moved
@@ -330,7 +348,9 @@ remote project rows; `0007` adds the `users` and `user_tokens` tables;
 `0008` adds the desktop's `server_connections` and `server_projects`
 tables; `0009` adds `comments.kind` for canvas document slugs; `0010`
 adds `repo_default_base` for per-project base branch overrides; `0011`
-adds a partial unique index on live `agent_tokens.name`); migration
+adds a partial unique index on live `agent_tokens.name`; `0012` adds
+`log_pages.commit_refs` for repo-scoped commit decorations and clears
+legacy decorations from shared `commits` rows); migration
 divergence handling is described at the end of this section.
 
 The `events` table is the append-only activity log: every review-relevant

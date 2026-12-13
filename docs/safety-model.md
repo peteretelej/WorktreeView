@@ -90,9 +90,11 @@ for every caller on every face.
   diff's working directory is the host's temp directory, so no repository
   there can map its attributes onto the diff either; the server tier runs
   the same inspection on the server's own disks.
-- Invocations whose stderr is machine-parsed pin `LC_ALL` and `LANG` to C,
-  so classification never depends on the user's Git language. All other
-  invocations keep the user's locale for human-readable errors.
+- Invocations whose stderr or porcelain output is machine-parsed pin
+  `LC_ALL` and `LANG` to C (including local `for-each-ref` branch
+  inventory tracking status), so classification never depends on the
+  user's Git language. All other invocations keep the user's locale for
+  human-readable errors.
 
 ## Reading file content
 
@@ -179,31 +181,41 @@ for every caller on every face.
   API, or an agent ping; they contact only the repository's own
   configured remotes and never run as part of review computation. On the
   desktop tier the project fetch executes one hop away on a remote
-  project's own host through the same choke point; the server tier's
-  fetches run on the server's own disks. The review-content recovery
-  stays a local-clone operation (desktop local projects, or the server's
-  own disks) with no remote-host equivalent.
+  project's own host through the same choke point, dropping
+  `GIT_NO_LAZY_FETCH=1` only on that explicit fetch so the host can
+  download objects and update remote-tracking refs while every read-only
+  remote command keeps `GIT_NO_LAZY_FETCH=1`; the server tier's fetches
+  run on the server's own disks. The review-content recovery stays a
+  local-clone operation (desktop local projects, or the server's own
+  disks) with no remote-host equivalent.
 - A desktop remote project's review computations contact only that
   project's configured SSH host, reached with the user's own `ssh` binary
-  and its config, agent, and known hosts. The same read-only plumbing
-  runs on the host: every remote git invocation passes one allowlist at a
-  single choke point, the read-only plumbing set plus the neutralized
-  no-index diff and, outside git, the fixed POSIX `sh` regular-file and
-  worktree-containment read template whose only variable slots are the
-  shell-quoted worktree root and relative file path. The identity of that
-  allowlist check is the same choke point for validation and for batched
-  review reads, and anything outside it is refused before a connection is
-  used. The same neutralizations apply on the host (filters never
-  execute, ext-diff and textconv are off, the locale is pinned where
-  output is machine-parsed), so hosting the read elsewhere runs no
-  repository-defined code there either.
+  and its config, agent, and known hosts. IPv6 literals are strictly
+  validated and passed unbracketed to `ssh`, and every invocation passes
+  `-T` (no pseudo-terminal) and `--` before the destination so user or
+  host strings can never be parsed as SSH options. The same read-only
+  plumbing runs on the host: every remote git invocation passes one
+  allowlist at a single choke point, the read-only plumbing set plus the
+  neutralized no-index diff and, outside git, the fixed POSIX `sh`
+  regular-file and worktree-containment read template whose only variable
+  slots are the shell-quoted worktree root and relative file path.
+  Remote `check-attr` filter inspection streams NUL-delimited paths over
+  piped stdin with framed stdout instead of interpolating paths into a
+  shell pipeline. The identity of that allowlist check is the same choke
+  point for validation and for batched review reads, and anything outside
+  it is refused before a connection is used. The same neutralizations
+  apply on the host (filters never execute, ext-diff and textconv are
+  off, the locale is pinned where output is machine-parsed), so hosting
+  the read elsewhere runs no repository-defined code there either.
 - Remote reads carry no credentials of their own. ssh runs in batch mode
   and never answers a passphrase or host-key prompt; a rejected key or an
   unaccepted host key fails the read with an actionable message that
   points at the terminal-side fix. Where the platform supports it, ssh
   multiplexes the app's invocations over one connection (ControlMaster on
-  non-Windows hosts); the app stores no key material and keeps no
-  connection daemons alive beyond ssh's own persistence.
+  non-Windows hosts, placing per-target sockets in a private `0700`
+  directory with a `ControlPath` capped at 85 bytes and `%` escaped as
+  `%%`); the app stores no key material and keeps no connection daemons
+  alive beyond ssh's own persistence.
 - Connection and authentication failures on remote projects surface as
   explicit offline or stale states on remote payloads, never as raw error
   surfaces, with the age of the last successful read attached. Host-side
