@@ -553,7 +553,7 @@ function ServerManagementSection({ connection }: { connection: ServerConnectionR
     <div className="settings-row settings-row-flush">
       <div className="settings-row-copy"><strong>Create a user</strong><span>Names the member and mints their first bearer token, shown once.</span></div>
       <span className="settings-row-actions">
-        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`User name on ${label}`} placeholder="name" value={newUserName} onChange={(event) => setNewUserName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && !busy && !loading && newUserName.trim()) void run(createUser); }} />
+        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`User name on ${label}`} placeholder="name" disabled={busy || loading} value={newUserName} onChange={(event) => setNewUserName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && !busy && !loading && newUserName.trim()) void run(createUser); }} />
         <button className="settings-select settings-button" type="button" disabled={busy || loading || !newUserName.trim()} onClick={() => void run(createUser)}>Create user</button>
       </span>
     </div>
@@ -579,7 +579,7 @@ function ServerManagementSection({ connection }: { connection: ServerConnectionR
     <div className="settings-row settings-row-flush">
       <div className="settings-row-copy"><strong>Mint an agent token</strong><span>Name the agent and paste the secret into its config on the server host, once.</span></div>
       <span className="settings-row-actions">
-        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`Agent token name on ${label}`} placeholder="codex" value={newTokenName} onChange={(event) => setNewTokenName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && !busy && !loading && newTokenName.trim()) void run(createToken); }} />
+        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`Agent token name on ${label}`} placeholder="codex" disabled={busy || loading} value={newTokenName} onChange={(event) => setNewTokenName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && !busy && !loading && newTokenName.trim()) void run(createToken); }} />
         <button className="settings-select settings-button" type="button" disabled={busy || loading || !newTokenName.trim()} onClick={() => void run(createToken)}>Create token</button>
       </span>
     </div>

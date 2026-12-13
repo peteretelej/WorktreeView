@@ -111,6 +111,19 @@ export function connectionSources(connections: ServerConnectionRow[]): RemoteSou
   return [LOCAL, ...connections.map(serverSource)];
 }
 
+export function fallbackActiveRepo(
+  localPaths: readonly string[],
+  connections: readonly ServerConnectionRow[],
+): { path: string; connectionId: number | null } {
+  const nextLocal = localPaths[0];
+  if (nextLocal) return { path: nextLocal, connectionId: null };
+  for (const connection of connections) {
+    const first = connection.projects[0];
+    if (first) return { path: first.repo_path, connectionId: connection.id };
+  }
+  return { path: "", connectionId: null };
+}
+
 // The tree group's label: the connection's label, else its host.
 export function connectionLabel(connection: Pick<ServerConnectionRow, "url" | "label">): string {
   const label = connection.label?.trim();
@@ -284,6 +297,10 @@ export function connectEventStream(url: string, token: string, handlers: EventSt
     if (closed) return;
     try {
       const response = await fetch(`${url}/events`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
+      if (closed) {
+        void response.body?.cancel().catch(() => undefined);
+        return;
+      }
       if (!response.ok) throw remoteErrorFrom(response.status, await response.text());
       // No body means this webview cannot stream fetch responses at all:
       // surface once, then keep the (pointless) retries quiet.

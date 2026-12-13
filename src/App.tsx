@@ -8,7 +8,7 @@ import { Blocks, ChevronsLeft, Clock, Download, FileCheck, FolderGit2, MessageSq
 import { createNavigationHistory, DEFAULT_PORTAL_FILTERS, sameReviewTarget, type AppLocation, type BranchInventory, type BranchSummary, type ChangedFile, type CommitDetail, type CommitInfo, type GoneSurface, type RecordedKey, type RefInventory, type ReviewIdentity, type ReviewScope, type ReviewTarget, type ReviewsStateFilter, type SurfaceListing, type ThreadsStateFilter, type ThreadsVoiceFilter, type Worktree } from "./navigation";
 import { autoReviewBase, workingChangesBase, type WorktreeReviewPreset } from "./reviewPresets";
 import { arrivalChangeLabel, arrivalProjectLabel, arrivalSentenceBody, canDeliverArrival, olderArrivalsSuffix, type SettingsLoadState } from "./arrivals";
-import { call, connectEventStream, connectionLabel, connectionSources, mergeAttention, mergePortalActivity, mergePortalReviews, mergePortalThreadGroups, mergeSearchMatches, parseRepoStateKey, repoNameFromPath, repoStateKey, resolveSource, sourceForConnection, type RemoteSource, type ServerConnectionRow, type SourceResolver } from "./remote";
+import { call, connectEventStream, connectionLabel, connectionSources, fallbackActiveRepo, mergeAttention, mergePortalActivity, mergePortalReviews, mergePortalThreadGroups, mergeSearchMatches, parseRepoStateKey, repoNameFromPath, repoStateKey, resolveSource, sourceForConnection, type RemoteSource, type ServerConnectionRow, type SourceResolver } from "./remote";
 import { SettingsPage, addServerProject, applyTextScale, applyTheme, defaultSettings, getSettings, installSkillTarget, listServerConnections, listSkillTargets, persistSettings, removeServerProject, setServerProjectPinned, setSkillPrompt, MAX_PANE_WIDTH, MIN_PANE_WIDTH, type ChangedFilesView, type Settings } from "./settings";
 import { skillPromptOf, type SkillTarget } from "./skillTargets";
 import { DEFAULT_ZOOM, snapZoom, stepZoom, zoomShortcut } from "./zoom";
@@ -162,7 +162,11 @@ function tagAttention(queue: AttentionQueue, source: RemoteSource): AttentionQue
 
 function App() {
   const [repos, setRepos] = useState<Repo[]>([]); const [activeRepoPath, setActiveRepoPath] = useState(""); const [activeRepoConnectionId, setActiveRepoConnectionId] = useState<number | null>(null); const [selectedWorktreePath, setSelectedWorktreePath] = useState("");
+  const activeRepoPathRef = useRef(activeRepoPath);
+  const activeRepoConnectionIdRef = useRef(activeRepoConnectionId);
   function selectActiveRepo(repoPath: string, connectionId: number | null = null) {
+    activeRepoPathRef.current = repoPath;
+    activeRepoConnectionIdRef.current = connectionId;
     setActiveRepoPath(repoPath);
     setActiveRepoConnectionId(connectionId);
   }
@@ -194,6 +198,7 @@ function App() {
   const settingsRef = useRef<Settings>(defaultSettings);
   const confirmedSettingsRef = useRef<Settings>(defaultSettings);
   const settingsSaveTailRef = useRef<Promise<void>>(Promise.resolve());
+  const settingsWriteGenRef = useRef(0);
   // Arrivals wait for startup settings to settle before reading the master
   // toggle, and fail closed if the initial load fails until a save succeeds.
   const [settingsLoadState, setSettingsLoadState] = useState<SettingsLoadState>("pending");
@@ -644,7 +649,7 @@ function App() {
   const comments = useReviewComments(commentIdentity, reviewIndex, commentFile, reversed, sourceResolverFor(commentIdentity?.connectionId));
   // The event listeners read the live comment layer and open repo path
   // through refs, so they subscribe once and never hold stale closures.
-  const commentsRef = useRef(comments); const activeRepoPathRef = useRef(activeRepoPath); const activeRepoConnectionIdRef = useRef(activeRepoConnectionId); const reposRef = useRef(repos);
+  const commentsRef = useRef(comments); const reposRef = useRef(repos);
 
   useEffect(() => {
     let mounted = true;
@@ -1224,18 +1229,20 @@ function App() {
             resolveRepoSourceFor(identity.repoPath, connectionId),
           ),
         );
-        if (!mountedRef.current || refsGen !== refsGenerationRef.current || !reviewLoadsMatch(identity)) {
-          if (refsGen === refsGenerationRef.current) refsScopeRef.current = null;
+        const live = nav.current();
+        const ownsScope = mountedRef.current && refsGen === refsGenerationRef.current && live.kind === "review" && refsScopeKey(live.identity) === scopeKey;
+        if (!ownsScope) {
+          if (refsGen === refsGenerationRef.current && refsScopeRef.current?.key === scopeKey) refsScopeRef.current = null;
           return;
         }
         if (!load.data) {
-          refsScopeRef.current = null;
+          if (refsScopeRef.current?.key === scopeKey) refsScopeRef.current = null;
           return;
         }
         setRefs(load.data);
         refsScopeRef.current = { key: scopeKey, repoKey, status: "loaded" };
       } catch {
-        if (refsGen === refsGenerationRef.current) refsScopeRef.current = null;
+        if (refsGen === refsGenerationRef.current && refsScopeRef.current?.key === scopeKey) refsScopeRef.current = null;
       }
     })();
   }, [reviewRefsScopeKey, reviewBase]);
@@ -1350,29 +1357,37 @@ function App() {
     setRefs({ heads: [], remotes: [], tags: [], default_base: null }); setReviewIndex(null); setPatch(null); setPatchError(""); setOperationError(""); setReviewLoading(true); setPatchLoading(false); setFileContent(null); setFileContentError(""); setFileContentLoading(false); setFileImage(null); setFileImageError(""); setFileImageLoading(false);
     try {
       const load = adoptLoad(repoPath, await call<RefInventory | RemoteLoad<RefInventory>>("list_refs", { path: repoPath, worktreeBranch: target.kind === "worktree" ? target.worktree.branch : null, targetRef: target.kind === "ref" ? target.name : null }, resolveRepoSourceFor(repoPath, connectionId)));
-      if (generation !== indexGenerationRef.current || !reviewLoadsMatch(identity)) {
-        if (refsGen === refsGenerationRef.current) refsScopeRef.current = null;
+      const live = nav.current();
+      const ownsRefsScope = mountedRef.current && refsGen === refsGenerationRef.current && live.kind === "review" && refsScopeKey(live.identity) === scopeKey;
+      if (ownsRefsScope) {
+        if (load.data) {
+          setRefs(load.data);
+          refsScopeRef.current = { key: scopeKey, repoKey, status: "loaded" };
+        } else if (refsScopeRef.current?.key === scopeKey) {
+          refsScopeRef.current = null;
+        }
+      } else if (refsGen === refsGenerationRef.current && refsScopeRef.current?.key === scopeKey) {
+        refsScopeRef.current = null;
+      }
+      if (!mountedRef.current || generation !== indexGenerationRef.current || !reviewLoadsMatch(identity)) {
         return;
       }
       // An offline remote load carries no inventory; the review surface
       // degrades to the envelope's actionable message.
       if (!load.data) {
-        if (refsGen === refsGenerationRef.current) refsScopeRef.current = null;
         reviewIndexSessionRef.current = session;
         setReviewIndex({ files: [], additions: 0, deletions: 0, base_sha: "", target_sha: "", error: load.failure, error_code: "" });
         return;
-      }
-      if (refsGen === refsGenerationRef.current) {
-        setRefs(load.data);
-        refsScopeRef.current = { key: scopeKey, repoKey, status: "loaded" };
       }
       const nextBase = preset?.base ?? autoReviewBase(target, load.data);
       if (!nextBase) return;
       nav.replace({ kind: "review", identity: { ...identity, base: nextBase }, selectedFile: null, focusedCommentId });
       await fetchIndex(target, nextBase, nextScope, nextReversed, repoPath, nextOriginRef, connectionId, session);
     } catch (error) {
-      if (refsGen === refsGenerationRef.current) refsScopeRef.current = null;
-      if (generation === indexGenerationRef.current && reviewLoadsMatch(identity)) {
+      if (refsGen === refsGenerationRef.current && refsScopeRef.current?.key === scopeKey && refsScopeRef.current.status === "loading") {
+        refsScopeRef.current = null;
+      }
+      if (mountedRef.current && generation === indexGenerationRef.current && reviewLoadsMatch(identity)) {
         reviewIndexSessionRef.current = session;
         setReviewIndex({ files: [], additions: 0, deletions: 0, base_sha: "", target_sha: "", error: errorMessage(error), error_code: errorCodeOf(error) });
       }
@@ -1381,7 +1396,7 @@ function App() {
       // live location; only the result above is position-sensitive. A
       // position-gated reset would wedge a review restored via history on
       // its loading skeleton forever, with no in-surface recovery.
-      if (generation === indexGenerationRef.current) setReviewLoading(false);
+      if (mountedRef.current && generation === indexGenerationRef.current) setReviewLoading(false);
     }
   }
   async function toggleRepo(repo: Repo) {
@@ -1438,21 +1453,22 @@ function App() {
         setRemoteWorktrees((current) => { const next = { ...current }; delete next[stateKey]; return next; });
       } else {
         await invoke("remove_repo", { path: repo.path });
-        const remaining = repos.filter((item) => item.path !== repo.path);
-        setRepos(remaining);
+        const remaining = localPathsRef.current.filter((path) => path !== repo.path);
+        localPathsRef.current = remaining;
+        setRepos((current) => current.filter((item) => item.path !== repo.path));
         setRemoteHealth((current) => { const next = { ...current }; delete next[repo.path]; return next; });
         setOsOpenUnavailable((current) => { const next = { ...current }; delete next[repo.path]; return next; });
+        if (activeRepoPathRef.current === repo.path && activeRepoConnectionIdRef.current === null) {
+          const fallback = fallbackActiveRepo(remaining, connectionsRef.current);
+          selectActiveRepo(fallback.path, fallback.connectionId);
+          setSelectedWorktreePath("");
+        }
       }
       setSurfaces((current) => { const next = { ...current }; delete next[stateKey]; return next; });
       setWorktreeStatuses((current) => { const next = { ...current }; delete next[stateKey]; return next; });
       setInventories((current) => { const next = { ...current }; delete next[stateKey]; return next; });
       setRepoErrors((current) => { const next = { ...current }; delete next[stateKey]; return next; });
       setExpandedRepos((current) => { const next = { ...current }; delete next[stateKey]; return next; });
-      if (activeRepoPath === repo.path && activeRepoConnectionId === (repo.connectionId ?? null)) {
-        const nextLocal = source.kind === "server" ? repos[0] : repos.find((item) => item.path !== repo.path);
-        selectActiveRepo(nextLocal?.path ?? "", null);
-        setSelectedWorktreePath("");
-      }
       setOperationError("");
       setRemoveTarget(null);
     } catch (error) {
@@ -1463,11 +1479,14 @@ function App() {
   }
   async function refreshSurfaces(repoPath: string, connectionId?: number | null) {
     const source = resolveRepoSourceFor(repoPath, connectionId);
+    if (source.kind === "unavailable") return;
     const stateKey = repoStateKey(repoPath, source.kind === "local" ? null : source.connectionId);
     try {
       const load = adoptLoad(repoPath, await call<SurfaceListing | RemoteLoad<SurfaceListing>>("list_surfaces", { path: repoPath }, source));
+      if (!mountedRef.current || resolveRepoSourceFor(repoPath, connectionId).kind === "unavailable") return;
       setSurfaces((current) => ({ ...current, [stateKey]: load.data ?? { gone: [], pinned: [] } }));
     } catch (error) {
+      if (!mountedRef.current || resolveRepoSourceFor(repoPath, connectionId).kind === "unavailable") return;
       // An unavailable project is the project page's standing state, not a
       // banner: unattended reloads (agent pings) would otherwise re-pop a
       // banner no one can permanently clear.
@@ -1716,11 +1735,16 @@ function App() {
     const stateKey = repoStateKey(repoPath, connId);
     try {
       const load = adoptLoad(repoPath, await call<Worktree[] | RemoteLoad<Worktree[]>>("list_worktrees", { path: repoPath }, source));
+      if (!mountedRef.current || resolveRepoSourceFor(repoPath, connId).kind === "unavailable") return;
       if (source.kind === "server") setRemoteWorktrees((current) => ({ ...current, [stateKey]: load.data ?? [] }));
       else if (source.kind === "local") setRepos((current) => current.map((item) => item.path === repoPath ? { ...item, worktrees: load.data ?? [] } : item));
       // Success clears a prior failure: the unattended reloads must self-heal.
       setRepoErrors((current) => { if (!(stateKey in current)) return current; const next = { ...current }; delete next[stateKey]; return next; });
-    } catch (error) { setRepoErrors((current) => ({ ...current, [stateKey]: { message: errorMessage(error), code: errorCodeOf(error) } })); }
+    } catch (error) {
+      if (!mountedRef.current || resolveRepoSourceFor(repoPath, connId).kind === "unavailable") return;
+      setRepoErrors((current) => ({ ...current, [stateKey]: { message: errorMessage(error), code: errorCodeOf(error) } }));
+    }
+    if (!mountedRef.current || resolveRepoSourceFor(repoPath, connId).kind === "unavailable") return;
     void refreshSurfaces(repoPath, connId);
     setStatusNonce((nonce) => nonce + 1);
   }
@@ -1756,15 +1780,8 @@ function App() {
           connection.id === activeConnId && connection.projects.some((project) => project.repo_path === activePath),
         );
         if (!stillPresent) {
-          const nextLocal = localPathsRef.current[0];
-          if (nextLocal) {
-            selectActiveRepo(nextLocal, null);
-          } else {
-            const nextServer = loaded.flatMap((connection) =>
-              connection.projects.map((project) => ({ path: project.repo_path, connectionId: connection.id })),
-            )[0];
-            selectActiveRepo(nextServer?.path ?? "", nextServer?.connectionId ?? null);
-          }
+          const fallback = fallbackActiveRepo(localPathsRef.current, loaded);
+          selectActiveRepo(fallback.path, fallback.connectionId);
           setSelectedWorktreePath("");
         }
       }
@@ -1899,6 +1916,7 @@ function App() {
   // The lookup reads every rendered project, so a server-backed arrival
   // opens its review the same way a local one does.
   function openArrival(entry: ArrivalEntry) {
+    const gen = ++deepLinkDispatchGenRef.current;
     const connId = entry.connectionId ?? null;
     const row: ReviewIdentityRef = {
       repo_path: entry.repo_path,
@@ -1921,14 +1939,14 @@ function App() {
     void (async () => {
       try {
         const worktrees = await ensureRepoWorktrees(entry.repo_path, connId, entry.target_key);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || gen !== deepLinkDispatchGenRef.current) return;
         if (!worktrees.some((item) => worktreeKey(item.path) === worktreeKey(entry.target_key))) {
           setOperationError("That worktree is no longer available.");
           return;
         }
         openReviewIdentity(row, null, connId, worktrees);
       } catch (error) {
-        if (mountedRef.current) setOperationError(errorMessage(error));
+        if (mountedRef.current && gen === deepLinkDispatchGenRef.current) setOperationError(errorMessage(error));
       }
     })();
   }
@@ -1943,6 +1961,7 @@ function App() {
   }
   function dismissArrivals() { setArrivals([]); }
   async function commitSettings(next: Settings, surfaceError: boolean) {
+    const writeGen = ++settingsWriteGenRef.current;
     settingsRef.current = next;
     if (surfaceError) setSettingsSaveError("");
     applyTheme(next.theme);
@@ -1958,7 +1977,7 @@ function App() {
       confirmedSettingsRef.current = persisted;
       settingsLoadStateRef.current = "loaded";
       setSettingsLoadState("loaded");
-      if (settingsRef.current === next) {
+      if (writeGen === settingsWriteGenRef.current) {
         settingsRef.current = persisted;
         setSettings(persisted);
       }
@@ -1966,7 +1985,7 @@ function App() {
       // Only the write that still owns the ref may roll it back, and always
       // to the last confirmed settings rather than an earlier failed write.
       if (!mountedRef.current) return;
-      if (settingsRef.current === next) {
+      if (writeGen === settingsWriteGenRef.current) {
         const confirmed = confirmedSettingsRef.current;
         settingsRef.current = confirmed;
         applyTheme(confirmed.theme);
@@ -2711,6 +2730,7 @@ function App() {
     setSkillInstallError(false);
     try {
       await setSkillPrompt(skillPrompt.key);
+      if (!mountedRef.current) return;
       confirmedSettingsRef.current = { ...confirmedSettingsRef.current, skill_prompt_key: skillPrompt.key };
       settingsRef.current = { ...settingsRef.current, skill_prompt_key: skillPrompt.key };
       setSettings((current) => ({ ...current, skill_prompt_key: skillPrompt.key }));
