@@ -40,7 +40,7 @@ use crate::reviews::{
 use crate::store::{
     add_server_project_in_pool, delete_server_connection_in_pool, get_settings_in_pool,
     list_server_connections_in_pool, load_repos, mark_activity_seen_in_pool, now_millis,
-    open_remote_repo_path, open_repo_path, remove_repo_in_pool, remove_server_project_in_pool,
+    open_remote_repo_path, open_repo_path_as, remove_repo_in_pool, remove_server_project_in_pool,
     save_server_connection_in_pool, set_repo_default_base_in_pool, set_repo_pinned_in_pool,
     set_server_project_pinned_in_pool, set_settings_in_pool, set_skill_prompt_key_in_pool, Repo, ServerConnection, ServerProject,
     Settings,
@@ -163,7 +163,7 @@ pub(crate) async fn open_repo(
     path: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<Repo, CommandError> {
-    open_repo_path(&path, &state.pool).await
+    open_repo_path_as(&path, &state.pool, crate::events::ACTOR_HUMAN, DESKTOP_HUMAN).await
 }
 
 // The add-project remote form's command: typed target fields in (the
@@ -178,7 +178,7 @@ pub(crate) async fn open_remote_repo(
     state: tauri::State<'_, AppState>,
 ) -> Result<Repo, CommandError> {
     let target = RemoteTarget::from_parts(user.as_deref(), &host, port, &path)?;
-    open_remote_repo_path(&state.pool, &target).await
+    open_remote_repo_path(&state.pool, &target, crate::events::ACTOR_HUMAN, DESKTOP_HUMAN).await
 }
 
 #[tauri::command]

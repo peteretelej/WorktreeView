@@ -165,7 +165,7 @@ pub(crate) async fn store_marks(
 // verbatim path. Plain-path rows win if both forms exist, matching that
 // function's repos-table precedent.
 pub(crate) async fn carry_repo_path(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     old_path: &str,
     new_path: &str,
 ) -> Result<(), sqlx::Error> {
@@ -177,11 +177,11 @@ pub(crate) async fn carry_repo_path(
     )
     .bind(new_path)
     .bind(old_path)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM log_pages WHERE repo_path = ?")
         .bind(old_path)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }

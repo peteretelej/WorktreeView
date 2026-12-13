@@ -557,7 +557,7 @@ fn worktree_label(branch: &str) -> String {
 // rewrites a verbatim path, matching the cache carry's precedent: plain
 // rows win if both forms exist.
 pub(crate) async fn carry_repo_path(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     old_path: &str,
     new_path: &str,
 ) -> Result<(), sqlx::Error> {
@@ -569,11 +569,11 @@ pub(crate) async fn carry_repo_path(
     )
     .bind(new_path)
     .bind(old_path)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM retrospected_surfaces WHERE repo_path = ?")
         .bind(old_path)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }

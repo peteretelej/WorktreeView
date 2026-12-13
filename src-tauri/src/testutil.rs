@@ -15,6 +15,45 @@ pub(crate) async fn test_pool() -> SqlitePool {
     pool
 }
 
+// Temp-file-backed multi-connection pool for concurrency tests: test_pool()
+// uses max_connections(1) on sqlite::memory:, which serializes queries in the
+// pool and cannot trigger SQLite lock races.
+pub(crate) struct TempPool {
+    pub(crate) pool: SqlitePool,
+    path: PathBuf,
+}
+
+impl TempPool {
+    pub(crate) async fn new(label: &str, max_connections: u32) -> Self {
+        let path = test_path(label).with_extension("sqlite3");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max_connections)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        Self { pool, path }
+    }
+
+    pub(crate) async fn close(self) {
+        self.pool.close().await;
+    }
+}
+
+impl Drop for TempPool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = self.path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
+    }
+}
+
 // The repo-scoped tables reference repos(path); production flows always
 // have the parent row from open_repo, so tests persisting rows for a path
 // seed it first.

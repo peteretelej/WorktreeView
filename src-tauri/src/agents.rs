@@ -101,23 +101,19 @@ pub(crate) async fn create_agent_token_in_pool(
             format!("The token name exceeds {MAX_TOKEN_NAME_CHARS} characters."),
         ));
     }
-    // Names are the review-request claim vocabulary, so live tokens must
-    // stay uniquely named; revoked names may be reused.
-    let taken: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM agent_tokens WHERE name = ? AND revoked_at IS NULL")
-            .bind(name)
-            .fetch_optional(pool)
-            .await?;
-    if taken.is_some() {
+    if name == DEFAULT_TOKEN_NAME {
         return Err(CommandError::new(
             "invalid_agent_token",
-            format!("A token named {name} already exists; token names must be unique."),
+            "The name \"agent\" is reserved for the built-in default token.",
         ));
     }
     let secret = generate_token()
         .map_err(|error| CommandError::new("persistence", error))?;
     let hash = hash_secret(&secret);
     let created_at = now_millis();
+    // Names are the review-request claim vocabulary, so live tokens stay
+    // uniquely named via the partial unique index; revoked names may be reused.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let result = sqlx::query(
         "INSERT INTO agent_tokens (name, secret_hash, is_default, created_at) \
          VALUES (?, ?, 0, ?)",
@@ -125,8 +121,16 @@ pub(crate) async fn create_agent_token_in_pool(
     .bind(name)
     .bind(hash)
     .bind(created_at)
-    .execute(pool)
-    .await?;
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Database(db_err) if db_err.is_unique_violation() => CommandError::new(
+            "invalid_agent_token",
+            format!("A token named {name} already exists; token names must be unique."),
+        ),
+        other => CommandError::from(other),
+    })?;
+    tx.commit().await?;
     Ok(CreatedAgentToken {
         token: AgentToken {
             id: result.last_insert_rowid(),
@@ -212,7 +216,7 @@ pub(crate) async fn provision_default_token_in_pool(pool: &SqlitePool) -> Result
         .map_err(|error| CommandError::new("persistence", error))?;
     let hash = hash_secret(&secret);
     let now = now_millis();
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM agent_tokens WHERE revoked_at IS NOT NULL")
         .execute(&mut *tx)
         .await?;
@@ -282,10 +286,10 @@ mod tests {
     #[tokio::test]
     async fn authenticating_bumps_last_used_and_refuses_deleted_or_unknown() {
         let pool = test_pool().await;
-        let created = create_agent_token_in_pool(&pool, "agent").await.unwrap();
+        let created = create_agent_token_in_pool(&pool, "reviewer").await.unwrap();
         let identity = authenticate_token_in_pool(&pool, &created.secret).await.unwrap();
         assert_eq!(identity.token_id, created.token.id);
-        assert_eq!(identity.name, "agent");
+        assert_eq!(identity.name, "reviewer");
         let after_use: Option<i64> =
             sqlx::query_scalar("SELECT last_used_at FROM agent_tokens WHERE id = ?")
                 .bind(created.token.id)
@@ -364,5 +368,144 @@ mod tests {
             delete_agent_token_in_pool(&pool, 404).await.unwrap_err().code,
             "invalid_agent_token"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_create_agent_token_maps_unique_violation() {
+        let temp = crate::testutil::TempPool::new("agents-concurrent-create", 4).await;
+        let pool = &temp.pool;
+        for round in 0..8 {
+            let name = format!("codex-{round}");
+            let (r1, r2, r3, r4) = tokio::join!(
+                create_agent_token_in_pool(pool, &name),
+                create_agent_token_in_pool(pool, &name),
+                create_agent_token_in_pool(pool, &name),
+                create_agent_token_in_pool(pool, &name),
+            );
+            let results = [r1, r2, r3, r4];
+            let ok_count = results.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(ok_count, 1, "round {round}: expected exactly one success, got {results:?}");
+            for err in results.iter().filter_map(|r| r.as_ref().err()) {
+                assert_eq!(
+                    err.code, "invalid_agent_token",
+                    "round {round}: expected invalid_agent_token, got {err:?}"
+                );
+            }
+        }
+        temp.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_0011_resolves_duplicate_names_and_reserves_default() {
+        let path = crate::testutil::test_path("agents-m0011").with_extension("sqlite3");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        // Apply pre-0011 schema (migrations 0001-0010).
+        for sql in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_agent_tokens.sql"),
+            include_str!("../migrations/0003_review_requests.sql"),
+            include_str!("../migrations/0004_events.sql"),
+            include_str!("../migrations/0005_review_announced.sql"),
+            include_str!("../migrations/0006_remote_projects.sql"),
+            include_str!("../migrations/0007_users.sql"),
+            include_str!("../migrations/0008_connections.sql"),
+            include_str!("../migrations/0009_comment_kind.sql"),
+            include_str!("../migrations/0010_repo_default_base.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+
+        let sec_non_default_agent = generate_token().unwrap();
+        let sec_default_agent = generate_token().unwrap();
+        let sec_codex_1 = generate_token().unwrap();
+        let sec_codex_2 = generate_token().unwrap();
+        let sec_codex_revoked = generate_token().unwrap();
+        let near_max = "x".repeat(MAX_TOKEN_NAME_CHARS);
+        let sec_long_1 = generate_token().unwrap();
+        let sec_long_2 = generate_token().unwrap();
+        let sec_chain = generate_token().unwrap();
+
+        for (name, secret, is_default, created_at, revoked_at) in [
+            ("agent", sec_non_default_agent.as_str(), 0i64, 10i64, None::<i64>),
+            ("agent", sec_default_agent.as_str(), 1, 20, None),
+            ("codex", sec_codex_1.as_str(), 0, 30, None),
+            ("codex", sec_codex_2.as_str(), 0, 40, None),
+            ("codex", sec_codex_revoked.as_str(), 0, 50, Some(60)),
+            (near_max.as_str(), sec_long_1.as_str(), 0, 70, None),
+            (near_max.as_str(), sec_long_2.as_str(), 0, 80, None),
+            // Pre-existing row matching the Step 2 rename target of sec_codex_2 (id=4)
+            // exercises Step 3's secret_hash tie-breaker.
+            ("codex-4", sec_chain.as_str(), 0, 90, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO agent_tokens (name, secret_hash, is_default, created_at, revoked_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(name)
+            .bind(hash_secret(secret))
+            .bind(is_default)
+            .bind(created_at)
+            .bind(revoked_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // Apply migration 0011 directly onto the seeded legacy database.
+        sqlx::raw_sql(include_str!("../migrations/0011_agent_token_unique_name.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // All live secrets still authenticate and every live name is unique and <= 200 chars.
+        let id_non_default = authenticate_token_in_pool(&pool, &sec_non_default_agent)
+            .await
+            .unwrap();
+        assert_eq!(id_non_default.name, format!("agent-{}", id_non_default.token_id));
+        let id_default = authenticate_token_in_pool(&pool, &sec_default_agent)
+            .await
+            .unwrap();
+        assert_eq!(id_default.name, "agent");
+        let id_codex_1 = authenticate_token_in_pool(&pool, &sec_codex_1).await.unwrap();
+        assert_eq!(id_codex_1.name, "codex");
+        let id_codex_2 = authenticate_token_in_pool(&pool, &sec_codex_2).await.unwrap();
+        assert_eq!(id_codex_2.name, format!("codex-{}", id_codex_2.token_id));
+        assert!(authenticate_token_in_pool(&pool, &sec_codex_revoked).await.is_none());
+        let id_long_1 = authenticate_token_in_pool(&pool, &sec_long_1).await.unwrap();
+        assert_eq!(id_long_1.name, near_max);
+        let id_long_2 = authenticate_token_in_pool(&pool, &sec_long_2).await.unwrap();
+        assert!(id_long_2.name.chars().count() <= MAX_TOKEN_NAME_CHARS);
+        assert_ne!(id_long_2.name, near_max);
+        assert!(id_long_2.name.ends_with(&format!("-{}", id_long_2.token_id)));
+        let id_chain = authenticate_token_in_pool(&pool, &sec_chain).await.unwrap();
+        assert!(id_chain.name.chars().count() <= MAX_TOKEN_NAME_CHARS);
+        assert_ne!(id_chain.name, id_codex_2.name);
+
+        // Provisioning a fresh default token succeeds and reserving "agent" is enforced.
+        provision_default_token_in_pool(&pool).await.unwrap();
+        assert_eq!(
+            create_agent_token_in_pool(&pool, "agent").await.unwrap_err().code,
+            "invalid_agent_token"
+        );
+        assert_eq!(
+            create_agent_token_in_pool(&pool, "codex").await.unwrap_err().code,
+            "invalid_agent_token"
+        );
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+        }
     }
 }

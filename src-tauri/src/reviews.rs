@@ -272,13 +272,16 @@ fn validate_anchor_with(draft: &CommentDraft, lines: AnchorLines) -> Result<Anch
     })
 }
 
-async fn find_review_id(
-    pool: &SqlitePool,
+async fn find_review_id<'e, E>(
+    executor: E,
     repo_path: &str,
     base_sha: &str,
     target_key: &str,
     target_kind: &str,
-) -> Result<Option<i64>, sqlx::Error> {
+) -> Result<Option<i64>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let base_sha = canonical_base_sha(base_sha);
     sqlx::query_scalar(
         "SELECT id FROM reviews \
@@ -288,14 +291,14 @@ async fn find_review_id(
     .bind(base_sha)
     .bind(target_key)
     .bind(target_kind)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
 }
 
 // Reviews are keyed on resolved SHAs (worktree targets on the worktree
 // path), so a moved branch naturally starts a new comment session.
 async fn resolve_review_id(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     repo_path: &str,
     base_sha: &str,
     target_key: &str,
@@ -304,7 +307,7 @@ async fn resolve_review_id(
     // The identity keys on the reserved literal, so an agent that still
     // carries the computed empty-tree hash lands on the same review row.
     let base_sha = canonical_base_sha(base_sha);
-    if let Some(id) = find_review_id(pool, repo_path, base_sha, target_key, target_kind).await? {
+    if let Some(id) = find_review_id(&mut *conn, repo_path, base_sha, target_key, target_kind).await? {
         return Ok(id);
     }
     sqlx::query(
@@ -317,9 +320,9 @@ async fn resolve_review_id(
     .bind(target_key)
     .bind(target_kind)
     .bind(now_millis())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
-    find_review_id(pool, repo_path, base_sha, target_key, target_kind)
+    find_review_id(&mut *conn, repo_path, base_sha, target_key, target_kind)
         .await?
         .ok_or_else(|| CommandError::new("persistence", "The review could not be recorded."))
 }
@@ -350,7 +353,10 @@ fn comment_from_row(row: &sqlx::sqlite::SqliteRow) -> sqlx::Result<Comment> {
     })
 }
 
-async fn load_comment(pool: &SqlitePool, id: i64) -> Result<Option<Comment>, sqlx::Error> {
+async fn load_comment<'e, E>(executor: E, id: i64) -> Result<Option<Comment>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query(
         "SELECT id, review_id, parent_id, author_kind, author_name, author_model, body, \
                 file_path, side, start_line, end_line, anchor_hash, snippet, severity, \
@@ -358,7 +364,7 @@ async fn load_comment(pool: &SqlitePool, id: i64) -> Result<Option<Comment>, sql
          FROM comments WHERE id = ?",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?
     .map(|row| comment_from_row(&row))
     .transpose()
@@ -369,19 +375,15 @@ fn comment_not_found() -> CommandError {
 }
 
 // An agent may edit or delete only comments it authored through its own
-// token; human comments and legacy unowned comments are never
-// agent-mutable. Humans may edit or delete any human-authored comment
-// (the team's all-members-equal decision) and never an agent-owned one.
+// token; human comments and legacy or detached unowned comments are never
+// agent-mutable. Humans may edit or delete any comment (including
+// agent-authored comments before or after token deletion or rotation).
 // The error code is distinct from shape errors so clients can tell
 // "not your comment" from a malformed request.
 fn ensure_agent_may_mutate(actor: &Actor, author_token_id: Option<i64>) -> Result<(), CommandError> {
     match actor {
-        Actor::Human(_) if author_token_id.is_none() => Ok(()),
+        Actor::Human(_) => Ok(()),
         Actor::Agent(identity) if author_token_id == Some(identity.token_id) => Ok(()),
-        Actor::Human(_) => Err(CommandError::new(
-            "not_comment_owner",
-            "Agent-owned comments can only be edited or deleted by the agent token that authored them.",
-        )),
         Actor::Agent(_) => Err(CommandError::new(
             "not_comment_owner",
             "Only the agent token that authored a comment can edit or delete it.",
@@ -406,17 +408,20 @@ pub(crate) struct ReviewIdentity {
     pub(crate) target_kind: String,
 }
 
-pub(crate) async fn review_identity_of_comment(
-    pool: &SqlitePool,
+pub(crate) async fn review_identity_of_comment<'e, E>(
+    executor: E,
     comment_id: i64,
-) -> Result<Option<ReviewIdentity>, sqlx::Error> {
+) -> Result<Option<ReviewIdentity>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let row: Option<(String, String, String, String)> = sqlx::query_as(
         "SELECT reviews.repo_path, reviews.base_sha, reviews.target_key, reviews.target_kind \
          FROM comments JOIN reviews ON reviews.id = comments.review_id \
          WHERE comments.id = ?",
     )
     .bind(comment_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     Ok(row.map(|(repo_path, base_sha, target_key, target_kind)| ReviewIdentity {
         repo_path,
@@ -426,26 +431,29 @@ pub(crate) async fn review_identity_of_comment(
     }))
 }
 
-// One event per successful comment mutation, written after the comment
-// commits; a failed insert fails the mutation. Human authors narrate under
-// their display name, exactly as agents do. The ingest's
-// delivery event is the exception: it rides the ingest transaction, and
-// the finding comments it auto-creates emit nothing.
-async fn emit_comment_event(
-    pool: &SqlitePool,
+// One event per successful comment mutation, written on the caller's
+// transaction so comment and event commit atomically. Human authors narrate
+// under their display name, exactly as agents do. The ingest's delivery
+// event rides the ingest transaction, and the finding comments it
+// auto-creates emit nothing.
+async fn emit_comment_event<'e, E>(
+    executor: E,
     kind: &'static str,
     identity: &ReviewIdentity,
     comment_id: i64,
     actor: &Actor,
     action: &str,
-) -> Result<(), CommandError> {
+) -> Result<(), CommandError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let (actor_kind, actor_name) = match actor {
         Actor::Human(name) => (events::ACTOR_HUMAN, name.clone()),
         Actor::Agent(author) => (events::ACTOR_AGENT, author.name.clone()),
     };
     let summary = format!("{action} by {actor_name}");
     events::record_event(
-        pool,
+        executor,
         events::NewEvent {
             repo_path: identity.repo_path.clone(),
             kind,
@@ -488,7 +496,7 @@ pub(crate) fn validate_kind(kind: &Option<String>) -> Result<Option<String>, Com
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_comment(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     review_id: i64,
     parent_id: Option<i64>,
     actor: &Actor,
@@ -534,9 +542,9 @@ async fn insert_comment(
     .bind(severity)
     .bind(kind)
     .bind(now_millis())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
-    load_comment(pool, result.last_insert_rowid())
+    load_comment(&mut *conn, result.last_insert_rowid())
         .await?
         .ok_or_else(comment_not_found)
 }
@@ -552,8 +560,7 @@ async fn create_comment_with_anchor(
     actor: &Actor,
     author_model: Option<&str>,
 ) -> Result<Comment, CommandError> {
-    let review_id =
-        resolve_review_id(pool, repo_path, base_sha, target_key, target_kind).await?;
+    let kind = validate_kind(&draft.kind)?;
     let (file_path, side, start_line, end_line) = match &anchor {
         Anchor::Review => (None, None, None, None),
         Anchor::File { file_path } => (Some(file_path.clone()), None, None, None),
@@ -569,8 +576,11 @@ async fn create_comment_with_anchor(
             Some(*end_line),
         ),
     };
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let review_id =
+        resolve_review_id(&mut *tx, repo_path, base_sha, target_key, target_kind).await?;
     let comment = insert_comment(
-        pool,
+        &mut *tx,
         review_id,
         None,
         actor,
@@ -582,7 +592,7 @@ async fn create_comment_with_anchor(
         start_line,
         end_line,
         Some(anchor),
-        validate_kind(&draft.kind)?,
+        kind,
     )
     .await?;
     // The lookup above resolves through the canonicalizing identity, so the
@@ -595,7 +605,7 @@ async fn create_comment_with_anchor(
         target_kind: target_kind.to_string(),
     };
     emit_comment_event(
-        pool,
+        &mut *tx,
         events::COMMENT_POSTED,
         &identity,
         comment.id,
@@ -603,6 +613,7 @@ async fn create_comment_with_anchor(
         "comment posted",
     )
     .await?;
+    tx.commit().await?;
     Ok(comment)
 }
 
@@ -739,7 +750,8 @@ pub(crate) async fn reply_comment_in_pool(
 ) -> Result<Comment, CommandError> {
     require_body(body)?;
     validate_severity(&severity)?;
-    let parent = load_comment(pool, parent_id).await?.ok_or_else(comment_not_found)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let parent = load_comment(&mut *tx, parent_id).await?.ok_or_else(comment_not_found)?;
     if parent.parent_id.is_some() {
         return Err(CommandError::new(
             "invalid_comment",
@@ -747,7 +759,7 @@ pub(crate) async fn reply_comment_in_pool(
         ));
     }
     let comment = insert_comment(
-        pool,
+        &mut *tx,
         parent.review_id,
         Some(parent.id),
         actor,
@@ -764,9 +776,9 @@ pub(crate) async fn reply_comment_in_pool(
     .await?;
     // The parent's review row exists (its comment does, and the FK
     // cascades), so the identity join always answers here.
-    if let Some(identity) = review_identity_of_comment(pool, parent.id).await? {
+    if let Some(identity) = review_identity_of_comment(&mut *tx, parent.id).await? {
         emit_comment_event(
-            pool,
+            &mut *tx,
             events::COMMENT_REPLIED,
             &identity,
             comment.id,
@@ -775,6 +787,7 @@ pub(crate) async fn reply_comment_in_pool(
         )
         .await?;
     }
+    tx.commit().await?;
     Ok(comment)
 }
 
@@ -786,7 +799,8 @@ pub(crate) async fn set_comment_resolved_in_pool(
     resolved: bool,
     actor: &Actor,
 ) -> Result<Comment, CommandError> {
-    let comment = load_comment(pool, comment_id).await?.ok_or_else(comment_not_found)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let comment = load_comment(&mut *tx, comment_id).await?.ok_or_else(comment_not_found)?;
     if comment.parent_id.is_some() {
         return Err(CommandError::new(
             "invalid_comment",
@@ -797,17 +811,19 @@ pub(crate) async fn set_comment_resolved_in_pool(
     sqlx::query("UPDATE comments SET resolved_at = ? WHERE id = ?")
         .bind(resolved_at)
         .bind(comment_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    if let Some(identity) = review_identity_of_comment(pool, comment_id).await? {
+    if let Some(identity) = review_identity_of_comment(&mut *tx, comment_id).await? {
         let (kind, action) = if resolved {
             (events::COMMENT_RESOLVED, "thread resolved")
         } else {
             (events::COMMENT_REOPENED, "thread reopened")
         };
-        emit_comment_event(pool, kind, &identity, comment_id, actor, action).await?;
+        emit_comment_event(&mut *tx, kind, &identity, comment_id, actor, action).await?;
     }
-    load_comment(pool, comment_id).await?.ok_or_else(comment_not_found)
+    let updated = load_comment(&mut *tx, comment_id).await?.ok_or_else(comment_not_found)?;
+    tx.commit().await?;
+    Ok(updated)
 }
 
 // Edits are last-write-wins on the body; no history is kept.
@@ -1109,11 +1125,12 @@ pub(crate) async fn ingest_submission_in_pool(
         Actor::Agent(identity) => Some(identity.token_id),
     };
     validate_submission(payload)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     // The target repository must exist before anything is written; reviews
     // key on a repos row that cascades away with it.
     let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos WHERE path = ?")
         .bind(repo_path)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
     if known == 0 {
         return Err(CommandError::new(
@@ -1122,8 +1139,7 @@ pub(crate) async fn ingest_submission_in_pool(
         ));
     }
     let review_id =
-        resolve_review_id(pool, repo_path, base_sha, target_key, target_kind).await?;
-    let mut tx = pool.begin().await?;
+        resolve_review_id(&mut *tx, repo_path, base_sha, target_key, target_kind).await?;
     let result = sqlx::query(
         "INSERT INTO submissions (review_id, agent_name, agent_model, command_context, \
                 sections_json, created_at) \
@@ -1314,11 +1330,22 @@ mod tests {
         }
     }
 
+    async fn resolve_review_id_in_pool(
+        pool: &SqlitePool,
+        repo_path: &str,
+        base_sha: &str,
+        target_key: &str,
+        target_kind: &str,
+    ) -> Result<i64, CommandError> {
+        let mut conn = pool.acquire().await.unwrap();
+        resolve_review_id(&mut conn, repo_path, base_sha, target_key, target_kind).await
+    }
+
     #[tokio::test]
     async fn review_ids_collapse_empty_tree_spellings() {
         let pool = test_pool().await;
         seed_repo(&pool, "/demo").await;
-        let by_hash = resolve_review_id(
+        let by_hash = resolve_review_id_in_pool(
             &pool,
             "/demo",
             "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -1327,7 +1354,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let by_literal = resolve_review_id(&pool, "/demo", "empty-tree", "4e8cf98", "head")
+        let by_literal = resolve_review_id_in_pool(&pool, "/demo", "empty-tree", "4e8cf98", "head")
             .await
             .unwrap();
         assert_eq!(by_hash, by_literal);
@@ -1343,7 +1370,7 @@ mod tests {
     async fn comments_round_trip_through_the_store() {
         let pool = test_pool().await;
         seed_repo(&pool, "/demo").await;
-        let review = resolve_review_id(&pool, "/demo", "base", "/demo", "worktree")
+        let review = resolve_review_id_in_pool(&pool, "/demo", "base", "/demo", "worktree")
             .await
             .unwrap();
         create_comment_in_pool(&pool, "/demo", "base", "/demo", "worktree", &draft("review note"), &human(), None)
@@ -1435,18 +1462,18 @@ mod tests {
     async fn review_identity_reuses_rows_and_separates_targets() {
         let pool = test_pool().await;
         seed_repo(&pool, "/demo").await;
-        let first = resolve_review_id(&pool, "/demo", "base", "/demo", "worktree")
+        let first = resolve_review_id_in_pool(&pool, "/demo", "base", "/demo", "worktree")
             .await
             .unwrap();
-        let again = resolve_review_id(&pool, "/demo", "base", "/demo", "worktree")
+        let again = resolve_review_id_in_pool(&pool, "/demo", "base", "/demo", "worktree")
             .await
             .unwrap();
         assert_eq!(first, again);
-        let head = resolve_review_id(&pool, "/demo", "base", "a".repeat(40).as_str(), "head")
+        let head = resolve_review_id_in_pool(&pool, "/demo", "base", "a".repeat(40).as_str(), "head")
             .await
             .unwrap();
         assert_ne!(first, head);
-        let moved = resolve_review_id(&pool, "/demo", "base2", "/demo", "worktree")
+        let moved = resolve_review_id_in_pool(&pool, "/demo", "base2", "/demo", "worktree")
             .await
             .unwrap();
         assert_ne!(first, moved);
@@ -2294,33 +2321,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn humans_edit_and_delete_only_human_authored_comments() {
+    async fn humans_edit_and_delete_human_and_agent_comments_including_detached() {
         let pool = test_pool().await;
         seed_repo(&pool, "/demo").await;
-        let author = agent_actor(&pool, "agent-a").await;
-        let agent_comment = create_comment_in_pool(&pool, "/demo", "base", "/demo", "worktree", &draft("agent note"), &author, None)
+        let author_created = crate::agents::create_agent_token_in_pool(&pool, "agent-a")
             .await
             .unwrap();
-        let human_comment = create_comment_in_pool(&pool, "/demo", "base", "/demo", "worktree", &draft("human note"), &human(), None)
-            .await
-            .unwrap();
+        let author = Actor::Agent(AgentIdentity {
+            token_id: author_created.token.id,
+            name: author_created.token.name.clone(),
+        });
+        let foreign = agent_actor(&pool, "agent-b").await;
 
-        let edited = edit_comment_in_pool(&pool, human_comment.id, "human note, edited", &human())
+        let human_comment = create_comment_in_pool(
+            &pool, "/demo", "base", "/demo", "worktree", &draft("human note"), &human(), None,
+        )
+        .await
+        .unwrap();
+        let active_agent_comment = create_comment_in_pool(
+            &pool, "/demo", "base", "/demo", "worktree", &draft("active agent note"), &author, None,
+        )
+        .await
+        .unwrap();
+        let deleted_token_comment = create_comment_in_pool(
+            &pool, "/demo", "base", "/demo", "worktree", &draft("deleted token note"), &author, None,
+        )
+        .await
+        .unwrap();
+
+        // Provision a default token, post a comment with it, then rotate the
+        // default token so its author_token_id becomes NULL.
+        let default_secret = crate::agents::provision_default_token_in_pool(&pool)
             .await
             .unwrap();
-        assert_eq!(edited.body, "human note, edited");
-        let denied = edit_comment_in_pool(&pool, agent_comment.id, "hijack", &human()).await;
-        assert_eq!(denied.unwrap_err().code, "not_comment_owner");
+        let default_identity = crate::agents::authenticate_token_in_pool(&pool, &default_secret)
+            .await
+            .unwrap();
+        let default_actor = Actor::Agent(default_identity);
+        let rotated_default_comment = create_comment_in_pool(
+            &pool,
+            "/demo",
+            "base",
+            "/demo",
+            "worktree",
+            &draft("rotated default note"),
+            &default_actor,
+            None,
+        )
+        .await
+        .unwrap();
 
-        delete_comment_in_pool(&pool, human_comment.id, &human()).await.unwrap();
+        // Humans can edit and delete human comments and active agent comments.
+        let edited_human = edit_comment_in_pool(&pool, human_comment.id, "human edited", &human())
+            .await
+            .unwrap();
+        assert_eq!(edited_human.body, "human edited");
+        let edited_active =
+            edit_comment_in_pool(&pool, active_agent_comment.id, "agent edited by human", &human())
+                .await
+                .unwrap();
+        assert_eq!(edited_active.body, "agent edited by human");
+
+        // Foreign agent is still refused on active agent comment.
         assert_eq!(
-            delete_comment_in_pool(&pool, agent_comment.id, &human()).await.unwrap_err().code,
+            edit_comment_in_pool(&pool, active_agent_comment.id, "hijack", &foreign)
+                .await
+                .unwrap_err()
+                .code,
             "not_comment_owner"
         );
+        assert_eq!(
+            delete_comment_in_pool(&pool, active_agent_comment.id, &foreign)
+                .await
+                .unwrap_err()
+                .code,
+            "not_comment_owner"
+        );
+
+        delete_comment_in_pool(&pool, human_comment.id, &human()).await.unwrap();
+        delete_comment_in_pool(&pool, active_agent_comment.id, &human()).await.unwrap();
+
+        // Delete named token and rotate default token to detach remaining rows.
+        crate::agents::delete_agent_token_in_pool(&pool, author_created.token.id)
+            .await
+            .unwrap();
+        crate::agents::provision_default_token_in_pool(&pool).await.unwrap();
+
+        // Any agent is refused on detached comments.
+        for detached_id in [deleted_token_comment.id, rotated_default_comment.id] {
+            let owner: Option<i64> =
+                sqlx::query_scalar("SELECT author_token_id FROM comments WHERE id = ?")
+                    .bind(detached_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(owner, None);
+            assert_eq!(
+                edit_comment_in_pool(&pool, detached_id, "agent hijack", &foreign)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "not_comment_owner"
+            );
+            assert_eq!(
+                delete_comment_in_pool(&pool, detached_id, &foreign)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "not_comment_owner"
+            );
+            let edited = edit_comment_in_pool(&pool, detached_id, "cleaned up by human", &human())
+                .await
+                .unwrap();
+            assert_eq!(edited.body, "cleaned up by human");
+            delete_comment_in_pool(&pool, detached_id, &human()).await.unwrap();
+        }
+
         let remaining = list_comments_in_pool(&pool, "/demo", "base", "/demo", "worktree")
             .await
             .unwrap();
-        assert_eq!(remaining.len(), 1, "only the human-authored comment was deleted");
+        assert!(remaining.is_empty());
     }
 
     #[tokio::test]
