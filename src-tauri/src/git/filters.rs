@@ -2,7 +2,7 @@ use super::exec::{git_execution_error, repo_stdin_git_command, run_git, run_git_
 use crate::CommandError;
 use std::path::Path;
 
-pub(crate) fn unsupported_filter_error() -> CommandError {
+fn unsupported_filter_error() -> CommandError {
     CommandError::new(
         "git_filter_unsupported",
         "This review cannot run because Git conversion filters apply to files in this review.",
@@ -97,25 +97,53 @@ pub(crate) async fn reject_applicable_filters(
     if exit_code != 0 {
         return Err(git_execution_error(&stderr));
     }
-    let applicable = parse_applicable_filter_paths(&stdout, configured);
-    if applicable.is_empty() {
-        return Ok(());
-    }
-    Err(unsupported_filter_error())
+    ensure_no_applicable_filters(&stdout, files.len(), configured)
 }
 
-pub(crate) fn parse_applicable_filter_paths(output: &[u8], configured: &[String]) -> Vec<String> {
-    let mut fields = output.split(|byte| *byte == 0);
+fn malformed_filter_output() -> CommandError {
+    CommandError::new(
+        "git_output_malformed",
+        "Git returned malformed attribute data.",
+    )
+}
+
+pub(crate) fn ensure_no_applicable_filters(
+    output: &[u8],
+    expected_paths: usize,
+    configured: &[String],
+) -> Result<(), CommandError> {
+    let applicable = parse_applicable_filter_paths(output, expected_paths, configured)?;
+    if applicable.is_empty() {
+        Ok(())
+    } else {
+        Err(unsupported_filter_error())
+    }
+}
+
+pub(crate) fn parse_applicable_filter_paths(
+    output: &[u8],
+    expected_paths: usize,
+    configured: &[String],
+) -> Result<Vec<String>, CommandError> {
+    if expected_paths == 0 {
+        return if output.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(malformed_filter_output())
+        };
+    }
+    let Some(body) = output.strip_suffix(b"\0") else {
+        return Err(malformed_filter_output());
+    };
+    let fields: Vec<&[u8]> = body.split(|byte| *byte == 0).collect();
+    let (triplets, remainder) = fields.as_chunks::<3>();
+    if !remainder.is_empty() || triplets.len() != expected_paths {
+        return Err(malformed_filter_output());
+    }
     let mut applicable = Vec::new();
-    while let Some(path) = fields.next() {
-        let Some(attribute) = fields.next() else {
-            break;
-        };
-        let Some(value) = fields.next() else {
-            break;
-        };
+    for &[path, attribute, value] in triplets {
         if attribute != b"filter" {
-            continue;
+            return Err(malformed_filter_output());
         }
         let Ok(value) = std::str::from_utf8(value) else {
             continue;
@@ -124,12 +152,10 @@ pub(crate) fn parse_applicable_filter_paths(output: &[u8], configured: &[String]
             continue;
         }
         if configured.iter().any(|name| name == value) {
-            if let Ok(path) = std::str::from_utf8(path) {
-                applicable.push(path.to_string());
-            }
+            applicable.push(String::from_utf8_lossy(path).into_owned());
         }
     }
-    applicable
+    Ok(applicable)
 }
 
 #[cfg(test)]
@@ -196,12 +222,51 @@ mod tests {
         assert_eq!(
             parse_applicable_filter_paths(
                 b"a.bin\0filter\0lfs\0b.txt\0filter\0unspecified\0c.txt\0filter\0set\0d.txt\0filter\0unset\0",
+                4,
                 &configured
-            ),
+            )
+            .unwrap(),
             ["a.bin"]
         );
-        assert!(parse_applicable_filter_paths(b"a.txt\0filter\0crypt\0", &configured).is_empty());
-        assert!(parse_applicable_filter_paths(b"trailing\0filter\0", &configured).is_empty());
+        assert!(
+            parse_applicable_filter_paths(b"a.txt\0filter\0crypt\0", 1, &configured)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_applicable_filter_paths(b"", 0, &configured)
+            .unwrap()
+            .is_empty());
+
+        // Empty, truncated, count-mismatched, or wrong-attribute output fails closed.
+        for (output, expected) in [
+            (b"".as_slice(), 1),
+            (b"\0".as_slice(), 1),
+            (b"trailing\0filter\0".as_slice(), 1),
+            (b"a.txt\0filter\0unspecified".as_slice(), 1),
+            (b"a.txt\0filter\0unspecified\0".as_slice(), 2),
+            (b"a.txt\0filter\0unspecified\0b.txt\0filter\0unspecified\0".as_slice(), 1),
+            (b"a.txt\0diff\0unset\0".as_slice(), 1),
+            (b"a.txt\0filter\0unspecified\0".as_slice(), 0),
+        ] {
+            let err = parse_applicable_filter_paths(output, expected, &configured).unwrap_err();
+            assert_eq!(err.code, "git_output_malformed", "output={output:?} expected={expected}");
+        }
+
+        assert!(
+            ensure_no_applicable_filters(b"a.txt\0filter\0unspecified\0", 1, &configured).is_ok()
+        );
+        assert_eq!(
+            ensure_no_applicable_filters(b"a.bin\0filter\0lfs\0", 1, &configured)
+                .unwrap_err()
+                .code,
+            "git_filter_unsupported"
+        );
+        assert_eq!(
+            ensure_no_applicable_filters(b"", 1, &configured)
+                .unwrap_err()
+                .code,
+            "git_output_malformed"
+        );
     }
 
     #[tokio::test]

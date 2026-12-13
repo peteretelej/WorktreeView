@@ -333,7 +333,7 @@ mod tests {
         let sha = "a".repeat(40);
         let first = [commit(&sha, "original")];
         store_log_page(&pool, "/repo", &sha, "", 0, 1, &first, false).await;
-        let reworded = [commit(&sha, "original")];
+        let reworded = [commit(&sha, "reworded")];
         store_log_page(&pool, "/repo", &sha, "", 0, 1, &reworded, true).await;
 
         let cached = lookup_log_page(&pool, "/repo", &sha, "", 0, 1)

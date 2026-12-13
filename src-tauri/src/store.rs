@@ -287,6 +287,159 @@ pub(crate) async fn list_repo_rows_in_pool(pool: &SqlitePool) -> Result<Vec<Repo
         .map_err(Into::into)
 }
 
+// Atomically carry one repository row and every repo-scoped table from
+// `old_path` onto `new_path`, preserving any existing pin and re-parenting
+// colliding review comments/submissions before removing `old_path`.
+// `normalize_local_worktrees` strips Windows verbatim `\\?\` prefixes on
+// local worktree keys; remote rows pass `false` so POSIX strings stay exact.
+async fn carry_repo_row(
+    conn: &mut sqlx::SqliteConnection,
+    old_path: &str,
+    new_path: &str,
+    normalize_local_worktrees: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO repos (path, name, remote, last_opened_at, created_at, pinned_at) \
+         SELECT ?1, name, remote, last_opened_at, created_at, pinned_at FROM repos WHERE path = ?2",
+    )
+    .bind(new_path)
+    .bind(old_path)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE repos \
+         SET pinned_at = COALESCE(pinned_at, (SELECT pinned_at FROM repos WHERE path = ?2)) \
+         WHERE path = ?1",
+    )
+    .bind(new_path)
+    .bind(old_path)
+    .execute(&mut *conn)
+    .await?;
+    crate::cache::carry_repo_path(&mut *conn, old_path, new_path).await?;
+    crate::retrospection::carry_repo_path(
+        &mut *conn,
+        old_path,
+        new_path,
+        normalize_local_worktrees,
+    )
+    .await?;
+
+    let reviews: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, base_sha, target_key, target_kind FROM reviews WHERE repo_path = ?",
+    )
+    .bind(old_path)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (review_id, base_sha, target_key, target_kind) in reviews {
+        let new_target_key = if normalize_local_worktrees && target_kind == "worktree" {
+            plain_path(Path::new(&target_key))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            target_key
+        };
+        let existing_id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM reviews \
+             WHERE repo_path = ?1 AND base_sha = ?2 AND target_key = ?3 AND target_kind = ?4",
+        )
+        .bind(new_path)
+        .bind(&base_sha)
+        .bind(&new_target_key)
+        .bind(&target_kind)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(existing_id) = existing_id {
+            sqlx::query("UPDATE submissions SET review_id = ?1 WHERE review_id = ?2")
+                .bind(existing_id)
+                .bind(review_id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("UPDATE comments SET review_id = ?1 WHERE review_id = ?2")
+                .bind(existing_id)
+                .bind(review_id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("DELETE FROM reviews WHERE id = ?")
+                .bind(review_id)
+                .execute(&mut *conn)
+                .await?;
+        } else {
+            sqlx::query("UPDATE reviews SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
+                .bind(new_path)
+                .bind(&new_target_key)
+                .bind(review_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+
+    let requests: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, target_key, target_kind FROM review_requests WHERE repo_path = ?",
+    )
+    .bind(old_path)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (request_id, target_key, target_kind) in requests {
+        let new_target_key = if normalize_local_worktrees && target_kind == "worktree" {
+            plain_path(Path::new(&target_key))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            target_key
+        };
+        sqlx::query("UPDATE review_requests SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
+            .bind(new_path)
+            .bind(&new_target_key)
+            .bind(request_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO repo_default_base (repo_path, branch) \
+         SELECT ?1, branch FROM repo_default_base WHERE repo_path = ?2",
+    )
+    .bind(new_path)
+    .bind(old_path)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM repo_default_base WHERE repo_path = ?")
+        .bind(old_path)
+        .execute(&mut *conn)
+        .await?;
+
+    let events: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, target_key, target_kind FROM events WHERE repo_path = ?",
+    )
+    .bind(old_path)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (event_id, target_key, target_kind) in events {
+        let new_target_key = if normalize_local_worktrees {
+            match (target_kind.as_deref(), target_key) {
+                (Some("worktree"), Some(key)) => {
+                    Some(plain_path(Path::new(&key)).to_string_lossy().into_owned())
+                }
+                (_, other) => other,
+            }
+        } else {
+            target_key
+        };
+        sqlx::query("UPDATE events SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
+            .bind(new_path)
+            .bind(new_target_key)
+            .bind(event_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    sqlx::query("DELETE FROM repos WHERE path = ?")
+        .bind(old_path)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 // Older versions stored Windows verbatim paths (\\?\C:\...) on open; move
 // them to plain paths atomically so every repo-scoped table survives and
 // the UI shows what the user selected. A plain-path row wins if both forms
@@ -306,124 +459,29 @@ pub(crate) async fn normalize_stored_paths(pool: &SqlitePool) -> Result<(), sqlx
         if simplified == path {
             continue;
         }
-        sqlx::query(
-            "INSERT OR IGNORE INTO repos (path, name, last_opened_at, created_at, pinned_at) \
-             SELECT ?1, name, last_opened_at, created_at, pinned_at FROM repos WHERE path = ?2",
-        )
-        .bind(simplified)
-        .bind(&path)
-        .execute(&mut *tx)
-        .await?;
-        crate::cache::carry_repo_path(&mut *tx, &path, simplified).await?;
-        crate::retrospection::carry_repo_path(&mut *tx, &path, simplified).await?;
-
-        let reviews: Vec<(i64, String, String, String)> = sqlx::query_as(
-            "SELECT id, base_sha, target_key, target_kind FROM reviews WHERE repo_path = ?",
-        )
-        .bind(&path)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (review_id, base_sha, target_key, target_kind) in reviews {
-            let new_target_key = if target_kind == "worktree" {
-                plain_path(Path::new(&target_key)).to_string_lossy().into_owned()
-            } else {
-                target_key
-            };
-            let existing_id: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM reviews \
-                 WHERE repo_path = ?1 AND base_sha = ?2 AND target_key = ?3 AND target_kind = ?4",
-            )
-            .bind(simplified)
-            .bind(&base_sha)
-            .bind(&new_target_key)
-            .bind(&target_kind)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(existing_id) = existing_id {
-                sqlx::query("UPDATE submissions SET review_id = ?1 WHERE review_id = ?2")
-                    .bind(existing_id)
-                    .bind(review_id)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("UPDATE comments SET review_id = ?1 WHERE review_id = ?2")
-                    .bind(existing_id)
-                    .bind(review_id)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("DELETE FROM reviews WHERE id = ?")
-                    .bind(review_id)
-                    .execute(&mut *tx)
-                    .await?;
-            } else {
-                sqlx::query("UPDATE reviews SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
-                    .bind(simplified)
-                    .bind(&new_target_key)
-                    .bind(review_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-
-        let requests: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT id, target_key, target_kind FROM review_requests WHERE repo_path = ?",
-        )
-        .bind(&path)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (request_id, target_key, target_kind) in requests {
-            let new_target_key = if target_kind == "worktree" {
-                plain_path(Path::new(&target_key)).to_string_lossy().into_owned()
-            } else {
-                target_key
-            };
-            sqlx::query("UPDATE review_requests SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
-                .bind(simplified)
-                .bind(&new_target_key)
+        carry_repo_row(&mut tx, &path, simplified, true).await?;
+    }
+    crate::retrospection::normalize_worktree_keys(&mut tx).await?;
+    let verbatim_requests: Vec<(i64, String)> = sqlx::query_as(
+        r"SELECT id, target_key FROM review_requests
+          WHERE target_kind = 'worktree'
+            AND repo_path IN (SELECT path FROM repos WHERE remote = 0)
+            AND target_key LIKE '\\?\%'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (request_id, target_key) in verbatim_requests {
+        let normalized = plain_path(Path::new(&target_key))
+            .to_string_lossy()
+            .into_owned();
+        if normalized != target_key {
+            sqlx::query("UPDATE review_requests SET target_key = ?1 WHERE id = ?2")
+                .bind(&normalized)
                 .bind(request_id)
                 .execute(&mut *tx)
                 .await?;
         }
-
-        sqlx::query(
-            "INSERT OR IGNORE INTO repo_default_base (repo_path, branch) \
-             SELECT ?1, branch FROM repo_default_base WHERE repo_path = ?2",
-        )
-        .bind(simplified)
-        .bind(&path)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM repo_default_base WHERE repo_path = ?")
-            .bind(&path)
-            .execute(&mut *tx)
-            .await?;
-
-        let events: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, target_key, target_kind FROM events WHERE repo_path = ?",
-        )
-        .bind(&path)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (event_id, target_key, target_kind) in events {
-            let new_target_key = match (target_kind.as_deref(), target_key) {
-                (Some("worktree"), Some(key)) => {
-                    Some(plain_path(Path::new(&key)).to_string_lossy().into_owned())
-                }
-                (_, other) => other,
-            };
-            sqlx::query("UPDATE events SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
-                .bind(simplified)
-                .bind(new_target_key)
-                .bind(event_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        sqlx::query("DELETE FROM repos WHERE path = ?")
-            .bind(&path)
-            .execute(&mut *tx)
-            .await?;
     }
-    crate::retrospection::normalize_worktree_keys(&mut tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -529,20 +587,36 @@ pub(crate) async fn open_remote_repo_path_with(
     actor_kind: &'static str,
     actor_name: &str,
 ) -> Result<Repo, CommandError> {
+    let requested_identity = target.identity();
     let resolved_path = crate::git::resolve_work_tree_with(spawner, target).await?;
     let mut canonical = target.clone();
     canonical.path = resolved_path;
     let identity = canonical.identity();
     let name = canonical.name();
     // Only a genuinely new registry row narrates: re-opening an existing
-    // repository refreshes it in place, and no add happened.
+    // repository (or carrying a legacy relative/symlinked identity) refreshes
+    // it in place, and no add happened.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos WHERE path = ?")
         .bind(&identity)
         .fetch_one(&mut *tx)
         .await?;
+    let carried_legacy = if requested_identity != identity {
+        let legacy_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos WHERE path = ?")
+            .bind(&requested_identity)
+            .fetch_one(&mut *tx)
+            .await?;
+        if legacy_exists > 0 {
+            carry_repo_row(&mut tx, &requested_identity, &identity, false).await?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     upsert_remote_repo(&mut *tx, &identity, name, now_millis()).await?;
-    if existing == 0 {
+    if existing == 0 && !carried_legacy {
         events::record_event(
             &mut *tx,
             events::NewEvent {
@@ -2666,5 +2740,333 @@ mod tests {
                 panic!("expected remote worktree target, got local {other:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn normalization_sweeps_verbatim_review_request_targets_and_retains_removed_worktree_status()
+    {
+        let pool = test_pool().await;
+        let plain_repo = r"C:\migrated-req";
+        let remote_repo = "dev@host.example:/srv/repo";
+        let gone_verbatim = r"\\?\C:\gone-wt";
+        let gone_plain = r"C:\gone-wt";
+        let remote_verbatim = r"\\?\C:\remote-wt";
+        let base_sha = "1".repeat(40);
+        let reviewed_sha = "2".repeat(40);
+        let moved_sha = "3".repeat(40);
+
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at) \
+             VALUES (?, 'migrated-req', 0, 50, 40), (?, 'remote', 1, 60, 41)",
+        )
+        .bind(plain_repo)
+        .bind(remote_repo)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO retrospected_surfaces \
+             (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
+             VALUES (?, 'worktree', ?, 'feature/gone', ?, ?, 100, NULL, 'review')",
+        )
+        .bind(plain_repo)
+        .bind(gone_verbatim)
+        .bind(gone_verbatim)
+        .bind(&moved_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let local_req_id: i64 = sqlx::query_scalar(
+            "INSERT INTO review_requests \
+             (repo_path, base_sha, target_key, target_kind, status, note, lenses, reviewers, max_rounds, round, head_sha, created_at, updated_at) \
+             VALUES (?, ?, ?, 'worktree', 'requested', 'n', '[]', '[]', 2, 0, ?, 1, 1) RETURNING id",
+        )
+        .bind(plain_repo)
+        .bind(&base_sha)
+        .bind(gone_verbatim)
+        .bind(&reviewed_sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let remote_req_id: i64 = sqlx::query_scalar(
+            "INSERT INTO review_requests \
+             (repo_path, base_sha, target_key, target_kind, status, note, lenses, reviewers, max_rounds, round, head_sha, created_at, updated_at) \
+             VALUES (?, ?, ?, 'worktree', 'requested', 'n', '[]', '[]', 2, 0, ?, 1, 1) RETURNING id",
+        )
+        .bind(remote_repo)
+        .bind(&base_sha)
+        .bind(remote_verbatim)
+        .bind(&reviewed_sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        normalize_stored_paths(&pool).await.unwrap();
+        normalize_stored_paths(&pool).await.unwrap();
+
+        let local_target: String =
+            sqlx::query_scalar("SELECT target_key FROM review_requests WHERE id = ?")
+                .bind(local_req_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(local_target, gone_plain);
+
+        let remote_target: String =
+            sqlx::query_scalar("SELECT target_key FROM review_requests WHERE id = ?")
+                .bind(remote_req_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remote_target, remote_verbatim);
+
+        let heads = crate::retrospection::recorded_surface_heads_in_pool(&pool)
+            .await
+            .unwrap();
+        for lookup_key in [local_target.as_str(), gone_verbatim] {
+            let head = crate::retrospection::recorded_worktree_head(&heads, plain_repo, lookup_key)
+                .expect("removed worktree head must resolve");
+            assert_eq!(head.head_sha, moved_sha);
+            assert_eq!(
+                crate::requests::identity_change_label("worktree", lookup_key, Some(head)),
+                "feature/gone"
+            );
+            assert!(crate::requests::surface_head_moved(
+                Some(head),
+                Some(&reviewed_sha)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn open_remote_repo_path_migrates_and_merges_legacy_remote_identities() {
+        let pool = test_pool().await;
+        let legacy_identity = "dev@host.example:repos/demo";
+        let canonical_identity = "dev@host.example:/home/dev/repos/demo";
+        let base_sha = "a".repeat(40);
+        let head_sha = "b".repeat(40);
+
+        // (a) Reopening a legacy relative remote repo migrates pinned_at, reviews/comments,
+        //     review_requests, retrospected_surfaces, cache, default base, and events onto the
+        //     canonical row with 1 repos row and no duplicate REPO_ADDED event.
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at, pinned_at) \
+             VALUES (?, 'demo', 1, 50, 40, 77)",
+        )
+        .bind(legacy_identity)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let legacy_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, '/home/dev/repos/demo', 'worktree', 10) RETURNING id",
+        )
+        .bind(legacy_identity)
+        .bind(&base_sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO comments (review_id, author_kind, author_name, body, created_at) \
+             VALUES (?, 'human', 'you', 'legacy comment', 11)",
+        )
+        .bind(legacy_review_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let req_id: i64 = sqlx::query_scalar(
+            "INSERT INTO review_requests \
+             (repo_path, base_sha, target_key, target_kind, status, note, lenses, reviewers, max_rounds, round, created_at, updated_at) \
+             VALUES (?, ?, '/home/dev/repos/demo', 'worktree', 'requested', 'check', '[]', '[]', 2, 0, 12, 12) RETURNING id",
+        )
+        .bind(legacy_identity)
+        .bind(&base_sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        crate::retrospection::record_surface_open(
+            &pool,
+            legacy_identity,
+            "worktree",
+            r"\\?\C:\remote-verbatim-like",
+            "main",
+            r"\\?\C:\remote-verbatim-like",
+            &head_sha,
+        )
+        .await;
+        sqlx::query("INSERT INTO repo_default_base (repo_path, branch) VALUES (?, 'refs/heads/main')")
+            .bind(legacy_identity)
+            .execute(&pool)
+            .await
+            .unwrap();
+        events::record_event(
+            &pool,
+            events::NewEvent {
+                repo_path: legacy_identity.into(),
+                kind: events::REPO_ADDED,
+                base_sha: None,
+                target_key: None,
+                target_kind: None,
+                request_id: None,
+                comment_id: None,
+                actor_kind: events::ACTOR_HUMAN,
+                actor_name: "you".into(),
+                summary: "repo added".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let rel_target = RemoteTarget::parse_identity(legacy_identity).unwrap();
+        let (spawner, _) = crate::git::batch_fake_spawner(vec![vec![(
+            0,
+            b"true\n/home/dev/repos/demo\n".to_vec(),
+        )]]);
+        let opened = open_remote_repo_path_with(
+            &spawner,
+            &pool,
+            &rel_target,
+            events::ACTOR_HUMAN,
+            "you",
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.path, canonical_identity);
+        assert_eq!(opened.pinned_at, Some(77));
+
+        let repo_paths: Vec<String> = sqlx::query_scalar("SELECT path FROM repos")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(repo_paths, [canonical_identity]);
+
+        let added_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE repo_path = ? AND kind = ?",
+        )
+        .bind(canonical_identity)
+        .bind(events::REPO_ADDED)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(added_events, 1);
+
+        let comment_bodies: Vec<String> = sqlx::query_scalar(
+            "SELECT c.body FROM comments c JOIN reviews r ON r.id = c.review_id WHERE r.repo_path = ?",
+        )
+        .bind(canonical_identity)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(comment_bodies, ["legacy comment"]);
+
+        let req_repo: String =
+            sqlx::query_scalar("SELECT repo_path FROM review_requests WHERE id = ?")
+                .bind(req_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(req_repo, canonical_identity);
+
+        // Remote worktree identity_key/detail must never be passed through Windows plain_path.
+        let surface_keys: Vec<(String, String)> = sqlx::query_as(
+            "SELECT identity_key, detail FROM retrospected_surfaces WHERE repo_path = ?",
+        )
+        .bind(canonical_identity)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            surface_keys,
+            [(
+                r"\\?\C:\remote-verbatim-like".into(),
+                r"\\?\C:\remote-verbatim-like".into()
+            )]
+        );
+        assert_eq!(
+            repo_default_base_in_pool(&pool, canonical_identity)
+                .await
+                .as_deref(),
+            Some("refs/heads/main")
+        );
+
+        // (b) Reopening when both legacy and canonical rows already exist merges colliding
+        //     reviews/comments and preserves a non-null pin from the legacy row.
+        let symlink_identity = "dev@host.example:/srv/link-demo";
+        sqlx::query("UPDATE repos SET pinned_at = NULL WHERE path = ?")
+            .bind(canonical_identity)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at, pinned_at) \
+             VALUES (?, 'link-demo', 1, 55, 45, 99)",
+        )
+        .bind(symlink_identity)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let colliding_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, '/home/dev/repos/demo', 'worktree', 20) RETURNING id",
+        )
+        .bind(symlink_identity)
+        .bind(&base_sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO comments (review_id, author_kind, author_name, body, created_at) \
+             VALUES (?, 'human', 'you', 'symlink comment', 21)",
+        )
+        .bind(colliding_review_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let symlink_target = RemoteTarget::parse_identity(symlink_identity).unwrap();
+        let (merge_spawner, _) = crate::git::batch_fake_spawner(vec![vec![(
+            0,
+            b"true\n/home/dev/repos/demo\n".to_vec(),
+        )]]);
+        let merged = open_remote_repo_path_with(
+            &merge_spawner,
+            &pool,
+            &symlink_target,
+            events::ACTOR_HUMAN,
+            "you",
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged.path, canonical_identity);
+        assert_eq!(merged.pinned_at, Some(99));
+
+        let repo_paths: Vec<String> = sqlx::query_scalar("SELECT path FROM repos")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(repo_paths, [canonical_identity]);
+
+        let merged_comments: Vec<String> = sqlx::query_scalar(
+            "SELECT c.body FROM comments c JOIN reviews r ON r.id = c.review_id \
+             WHERE r.repo_path = ? ORDER BY c.created_at ASC",
+        )
+        .bind(canonical_identity)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(merged_comments, ["legacy comment", "symlink comment"]);
+
+        let added_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE repo_path = ? AND kind = ?",
+        )
+        .bind(canonical_identity)
+        .bind(events::REPO_ADDED)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(added_events, 1);
     }
 }

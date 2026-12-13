@@ -317,7 +317,12 @@ pub(crate) fn primary_branch(branches: &[String]) -> Option<&str> {
 async fn has_promisor_remote(path: &Path) -> bool {
     let Ok((exit_code, stdout, _)) = run_git_with_env(
         path,
-        &["config", "--get-regexp", r"^remote\..*\.promisor$"],
+        &[
+            "config",
+            "--type=bool",
+            "--get-regexp",
+            r"^remote\..*\.promisor$",
+        ],
         DIAGNOSTIC_ENV,
     )
     .await
@@ -867,6 +872,26 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "unresolvable_ref");
         assert!(error.message.contains("refs/heads/missing"));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn has_promisor_remote_normalizes_git_boolean_values() {
+        let repo = test_repo("promisor-bool-values");
+        assert!(!has_promisor_remote(&repo).await);
+
+        test_git(&repo, &["config", "remote.origin.promisor", "on"]);
+        assert!(has_promisor_remote(&repo).await);
+
+        test_git(&repo, &["config", "remote.origin.promisor", "true"]);
+        assert!(has_promisor_remote(&repo).await);
+
+        test_git(&repo, &["config", "remote.origin.promisor", "false"]);
+        assert!(!has_promisor_remote(&repo).await);
+
+        test_git(&repo, &["config", "remote.origin.promisor", "off"]);
+        assert!(!has_promisor_remote(&repo).await);
+
         std::fs::remove_dir_all(repo).unwrap();
     }
 }

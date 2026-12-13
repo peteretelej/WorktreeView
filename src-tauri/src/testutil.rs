@@ -76,13 +76,26 @@ pub(crate) fn test_path(label: &str) -> PathBuf {
     ))
 }
 
+const GIT_ENV_OVERRIDES: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn clean_git_command(path: &Path) -> StdCommand {
+    let mut command = StdCommand::new("git");
+    for key in GIT_ENV_OVERRIDES {
+        command.env_remove(key);
+    }
+    command.arg("-C").arg(path);
+    command
+}
+
 pub(crate) fn test_git(path: &Path, args: &[&str]) {
-    let output = StdCommand::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .output()
-        .unwrap();
+    let output = clean_git_command(path).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "git {args:?} failed: {}",
@@ -103,9 +116,7 @@ pub(crate) fn test_repo(label: &str) -> PathBuf {
 }
 
 pub(crate) fn test_rev_parse(path: &Path, revision: &str) -> String {
-    let output = StdCommand::new("git")
-        .arg("-C")
-        .arg(path)
+    let output = clean_git_command(path)
         .args(["rev-parse", revision])
         .output()
         .unwrap();

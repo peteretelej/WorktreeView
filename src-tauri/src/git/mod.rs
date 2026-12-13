@@ -24,9 +24,11 @@ pub(crate) use remote::tests::{
 #[cfg(test)]
 pub(crate) use remote::{REMOTE_FETCH_TIMEOUT, REMOTE_TIMEOUT};
 pub(crate) use filters::{
-    configured_filter_names, filter_override_args, parse_applicable_filter_paths,
-    parse_configured_filter_names, reject_applicable_filters, unsupported_filter_error,
+    configured_filter_names, ensure_no_applicable_filters, filter_override_args,
+    parse_configured_filter_names, reject_applicable_filters,
 };
+#[cfg(test)]
+pub(crate) use filters::parse_applicable_filter_paths;
 pub(crate) use parse::{
     parse_branch_records, parse_commits, parse_name_status, parse_numstat, parse_status_count,
     parse_untracked_paths, parse_worktrees, BranchRecord, BranchSummary, ChangedFile, CommitInfo,

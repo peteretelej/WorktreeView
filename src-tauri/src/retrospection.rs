@@ -277,10 +277,13 @@ pub(crate) fn recorded_worktree_head<'a>(
     target_key: &str,
 ) -> Option<&'a SurfaceHead> {
     let key = live_worktree_key(target_key);
+    let plain = plain_worktree_str(target_key);
     heads.iter().find(|head| {
         head.kind == "worktree"
             && head.repo_path == repo_path
-            && (head.identity_key == key || head.identity_key == target_key)
+            && (head.identity_key == key
+                || head.identity_key == target_key
+                || head.identity_key == plain)
     })
 }
 
@@ -614,6 +617,7 @@ pub(crate) async fn carry_repo_path(
     conn: &mut sqlx::SqliteConnection,
     old_path: &str,
     new_path: &str,
+    normalize_worktrees: bool,
 ) -> Result<(), sqlx::Error> {
     let rows: Vec<(String, String, String, String, String, i64, Option<i64>, String)> =
         sqlx::query_as(
@@ -626,15 +630,17 @@ pub(crate) async fn carry_repo_path(
         .fetch_all(&mut *conn)
         .await?;
     for (kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) in rows {
-        let (new_key, new_detail) = if kind == "worktree" {
+        let (new_key, new_detail) = if normalize_worktrees && kind == "worktree" {
             (plain_worktree_str(&identity_key), plain_worktree_str(&detail))
         } else {
             (identity_key, detail)
         };
         sqlx::query(
-            "INSERT OR IGNORE INTO retrospected_surfaces \
+            "INSERT INTO retrospected_surfaces \
              (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(repo_path, kind, identity_key) DO UPDATE SET \
+             pinned_at = COALESCE(retrospected_surfaces.pinned_at, excluded.pinned_at)",
         )
         .bind(new_path)
         .bind(&kind)
@@ -691,9 +697,11 @@ pub(crate) async fn normalize_worktree_keys(
             .await?;
         } else {
             sqlx::query(
-                "INSERT OR IGNORE INTO retrospected_surfaces \
+                "INSERT INTO retrospected_surfaces \
                  (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
-                 VALUES (?, 'worktree', ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, 'worktree', ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(repo_path, kind, identity_key) DO UPDATE SET \
+                 pinned_at = COALESCE(retrospected_surfaces.pinned_at, excluded.pinned_at)",
             )
             .bind(&repo_path)
             .bind(&new_key)
@@ -1789,7 +1797,9 @@ mod tests {
         }
         {
             let mut conn = pool.acquire().await.unwrap();
-            carry_repo_path(&mut conn, old_repo, new_repo).await.unwrap();
+            carry_repo_path(&mut conn, old_repo, new_repo, true)
+                .await
+                .unwrap();
         }
         let carried: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT kind, identity_key, label, detail FROM retrospected_surfaces \
@@ -1846,5 +1856,13 @@ mod tests {
                 (r"a:\wt".into(), r"a:\wt".into()),
             ]
         );
+
+        // A removed worktree whose stored request target_key is still verbatim \\?\
+        // continues to match the plain retrospected_surfaces.identity_key.
+        let heads = recorded_surface_heads_in_pool(&pool).await.unwrap();
+        let matched = recorded_worktree_head(&heads, new_repo, r"\\?\a:\wt").unwrap();
+        assert_eq!(matched.identity_key, r"a:\wt");
+        assert_eq!(matched.label, "plain-winner");
+        assert_eq!(matched.head_sha, sha);
     }
 }
