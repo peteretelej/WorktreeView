@@ -12,6 +12,10 @@ const installedSkill = path.join(skillsDir, "worktreeview", "SKILL.md");
 // skills folder exists and nothing is installed, one click copies it, and
 // the Settings row reflects the result.
 describe("agent skill install", () => {
+  after(() => {
+    rmSync(path.join(home, ".agents"), { recursive: true, force: true });
+  });
+
   it("offers, installs, and clears the bundled skill in one click", async () => {
     // The app mounted before this spec ran, so the skills folder appears
     // mid-session; a reload re-runs the mount-time detection.
@@ -38,7 +42,5 @@ describe("agent skill install", () => {
       const text = await browser.execute(() => document.querySelector("#settings-mcp")?.textContent ?? "");
       return text.includes("Skill installs") && text.includes(".agents") && !text.includes("Install");
     }, { timeoutMsg: "the skill installs row did not report the installed target" });
-
-    rmSync(path.join(home, ".agents"), { recursive: true, force: true });
   });
 });
