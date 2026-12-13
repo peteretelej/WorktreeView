@@ -45,7 +45,6 @@ impl RemoteTarget {
             return Err(malformed("The port must be between 1 and 65535."));
         }
         let port = port.filter(|port| *port != DEFAULT_PORT);
-        let path = path.trim();
         validate_path(path)?;
         if port.is_some() && !path.starts_with('/') && path != "~" && !path.starts_with("~/") {
             return Err(malformed(
@@ -63,10 +62,10 @@ impl RemoteTarget {
     // Parses the identity string users type (`user@host:path` or
     // `ssh://[user@]host[:port]/path`) into the canonical target.
     pub(crate) fn parse_identity(input: &str) -> Result<Self, CommandError> {
-        let input = input.trim();
-        if input.is_empty() {
+        if input.trim().is_empty() {
             return Err(malformed("Enter a remote target like user@host:path."));
         }
+        let input = input.trim_start();
         let lowered = input.to_ascii_lowercase();
         if let Some(rest) = lowered.strip_prefix("ssh://") {
             return Self::from_url(&input[input.len() - rest.len()..]);
@@ -83,7 +82,7 @@ impl RemoteTarget {
             return Err(malformed("The ssh URL needs a path after the host."));
         };
         let (authority, path) = rest.split_at(slash);
-        let path = if path.starts_with("/~") {
+        let path = if path.starts_with("//~") || path.starts_with("/~") {
             &path[1..]
         } else {
             path
@@ -117,7 +116,12 @@ impl RemoteTarget {
     pub(crate) fn identity(&self) -> String {
         let host = &self.host;
         let path = &self.path;
-        let slash = if path == "~" || path.starts_with("~/") {
+        // In ssh:// URLs, `/~...` denotes a home path (stripped of one `/` by
+        // `from_url`), so both home `~` / `~/...` and literal root `/~...`
+        // paths gain one leading `/` on non-default ports (`~/a` -> `/~/a`,
+        // `/~a` -> `//~a`). `validate_path` rejects `//...` so `//~` never
+        // collides with a multi-slash path or SCP `scheme://` parsing.
+        let slash = if path == "~" || path.starts_with("~/") || path.starts_with("/~") {
             "/"
         } else {
             ""
@@ -201,9 +205,12 @@ fn validate_host(host: &str) -> Result<(), CommandError> {
 pub(crate) fn validate_path(path: &str) -> Result<(), CommandError> {
     // Remote hosts are POSIX: a backslash means a local Windows path was
     // pasted by mistake, and refusing it beats storing a target that can
-    // never validate.
-    if path.is_empty()
+    // never validate. Leading `//` is also rejected so SCP identities never
+    // form `scheme://` strings and `ssh://...//~...` unambiguously encodes
+    // literal root `/~...` paths.
+    if path.trim().is_empty()
         || path.contains('\\')
+        || path.starts_with("//")
         || path.chars().any(|character| character.is_control())
     {
         return Err(malformed(
@@ -214,7 +221,7 @@ pub(crate) fn validate_path(path: &str) -> Result<(), CommandError> {
         return Err(malformed("Only '~' and '~/...' home paths are supported."));
     }
     let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
+    if trimmed.trim().is_empty() {
         return Err(malformed("The path must name a repository folder."));
     }
     Ok(())
@@ -591,7 +598,7 @@ fn valid_control_dir(dir: &str) -> bool {
     dir.starts_with('/')
         && !dir
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''))
 }
 
 #[cfg(any(unix, test))]
@@ -2988,9 +2995,26 @@ pub(crate) fn batch_fake_spawner(
             "user@host:~otheruser/repo",
             "user@host:~otheruser",
             "ssh://user@host:2200/~bob/repo",
+            "ssh://user@host:2200///~demo",
+            "ssh://user@host:2200//srv/repo",
+            "user@host:   ",
+            "user@host:   /",
+            "user@host:/srv/repo\n",
+            "ssh://user@host:2200/srv/repo\r",
         ] {
             let error = RemoteTarget::parse_identity(bad).unwrap_err();
             assert_eq!(error.code, "invalid_remote_target", "{bad}");
+        }
+        for blank_or_double_slash in ["", "   ", "/", "   /", "//~demo", "//srv/repo"] {
+            for port in [None, Some(2200)] {
+                let error = RemoteTarget::from_parts(Some("user"), "host", port, blank_or_double_slash)
+                    .unwrap_err();
+                assert_eq!(
+                    error.code,
+                    "invalid_remote_target",
+                    "port={port:?} path={blank_or_double_slash:?}"
+                );
+            }
         }
         let port_relative =
             RemoteTarget::from_parts(Some("user"), "host", Some(2200), "repos/demo").unwrap_err();
@@ -2999,6 +3023,63 @@ pub(crate) fn batch_fake_spawner(
         let default_port_relative =
             RemoteTarget::from_parts(Some("user"), "host", Some(22), "repos/demo").unwrap();
         assert_eq!(default_port_relative.identity(), "user@host:repos/demo");
+
+        // Round-trip home paths, literal root `/~...` paths, normal paths, and
+        // trailing-space paths across default and non-default ports without
+        // collisions.
+        for port in [None, Some(2200)] {
+            for path in [
+                "~",
+                "~/repos/demo",
+                "/~",
+                "/~demo",
+                "/~/demo",
+                "/srv/repo",
+                "/home/dev/my repo ",
+            ] {
+                let built = RemoteTarget::from_parts(Some("dev"), "host", port, path).unwrap();
+                let identity = built.identity();
+                let reparsed = RemoteTarget::parse_identity(&identity).unwrap();
+                assert_eq!(reparsed, built, "port={port:?} path={path:?} identity={identity:?}");
+                assert_eq!(reparsed.identity(), identity, "port={port:?} path={path:?}");
+            }
+        }
+        assert_eq!(
+            RemoteTarget::from_parts(Some("dev"), "host", Some(2200), "/~demo")
+                .unwrap()
+                .identity(),
+            "ssh://dev@host:2200//~demo"
+        );
+        assert_eq!(
+            RemoteTarget::from_parts(Some("dev"), "host", Some(2200), "/~/demo")
+                .unwrap()
+                .identity(),
+            "ssh://dev@host:2200//~/demo"
+        );
+        assert_eq!(
+            RemoteTarget::parse_identity("ssh://dev@host:22//~demo")
+                .unwrap()
+                .identity(),
+            "dev@host:/~demo"
+        );
+        assert_eq!(
+            RemoteTarget::from_parts(Some("dev"), "host", Some(2200), "/home/dev/my repo ")
+                .unwrap()
+                .identity(),
+            "ssh://dev@host:2200/home/dev/my repo "
+        );
+        assert_ne!(
+            RemoteTarget::parse_identity("ssh://dev@host:2200/~/demo").unwrap(),
+            RemoteTarget::parse_identity("ssh://dev@host:2200//~/demo").unwrap()
+        );
+        assert_ne!(
+            RemoteTarget::parse_identity("dev@host:/srv/repo").unwrap(),
+            RemoteTarget::parse_identity("dev@host:/srv/repo ").unwrap()
+        );
+        let leading_trimmed =
+            RemoteTarget::parse_identity("  dev@host:/home/dev/my repo ").unwrap();
+        assert_eq!(leading_trimmed.path, "/home/dev/my repo ");
+        assert_eq!(leading_trimmed.identity(), "dev@host:/home/dev/my repo ");
     }
 
     #[tokio::test]
@@ -3407,6 +3488,8 @@ pub(crate) fn batch_fake_spawner(
             "",
             "/tmp/with space",
             "/tmp/with\"quote",
+            "/tmp/user's/wtv",
+            "/tmp/'a'/wtv",
             "/tmp/with\nnewline",
             "/tmp/with\ttab",
         ] {

@@ -2616,10 +2616,12 @@ mod tests {
         .unwrap();
         assert_eq!(event_count, 1);
 
-        // Non-default port tilde target canonicalizes to ssh://...:<port>/abs/path.
+        // Non-default port tilde target canonicalizes to ssh://...:<port>/abs/path
+        // and preserves trailing spaces through parse_identity and read_target.
         let port_target =
             RemoteTarget::parse_identity("ssh://dev@host.example:2200/~/repos/my repo ").unwrap();
-        let (port_spawner, _) = crate::git::batch_fake_spawner(vec![vec![(
+        assert_eq!(port_target.path, "~/repos/my repo ");
+        let (port_spawner, port_scripts) = crate::git::batch_fake_spawner(vec![vec![(
             0,
             b"true\n/home/dev/repos/my repo \n".to_vec(),
         )]]);
@@ -2632,10 +2634,37 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(port_scripts.lock().unwrap()[0].contains("\"${HOME:?}\"/'repos/my repo '"));
         assert_eq!(
             opened_port.path,
             "ssh://dev@host.example:2200/home/dev/repos/my repo "
         );
         assert_eq!(opened_port.name, "my repo ");
+
+        let reparsed = RemoteTarget::parse_identity(&opened_port.path).unwrap();
+        assert_eq!(reparsed.path, "/home/dev/repos/my repo ");
+        assert_eq!(reparsed.identity(), opened_port.path);
+
+        match crate::git::read_target(&pool, &opened_port.path).await.unwrap() {
+            crate::git::ReadTarget::Remote(target) => {
+                assert_eq!(target.path, "/home/dev/repos/my repo ");
+                assert_eq!(target.identity(), opened_port.path);
+            }
+            crate::git::ReadTarget::Local(other) => {
+                panic!("expected remote read target, got local {other:?}");
+            }
+        }
+        match crate::git::read_worktree_target(&pool, &opened_port.path, &opened_port.path)
+            .await
+            .unwrap()
+        {
+            crate::git::ReadTarget::Remote(target) => {
+                assert_eq!(target.path, "/home/dev/repos/my repo ");
+                assert_eq!(target.identity(), opened_port.path);
+            }
+            crate::git::ReadTarget::Local(other) => {
+                panic!("expected remote worktree target, got local {other:?}");
+            }
+        }
     }
 }

@@ -6386,11 +6386,14 @@ repo.to_str().unwrap().into(),
         };
         let seed = test_repo("partial-clone-seed");
         std::fs::write(seed.join("file.txt"), "v1\n").unwrap();
-        test_git(&seed, &["add", "file.txt"]);
+        std::fs::create_dir_all(seed.join("a/b")).unwrap();
+        std::fs::write(seed.join("a/b/nested.txt"), "v1\n").unwrap();
+        test_git(&seed, &["add", "file.txt", "a/b/nested.txt"]);
         test_git(&seed, &["commit", "--quiet", "-m", "v1"]);
         let base_sha = test_rev_parse(&seed, "HEAD");
         std::fs::write(seed.join("file.txt"), "v2\n").unwrap();
-        test_git(&seed, &["add", "file.txt"]);
+        std::fs::write(seed.join("a/b/nested.txt"), "v2\n").unwrap();
+        test_git(&seed, &["add", "file.txt", "a/b/nested.txt"]);
         test_git(&seed, &["commit", "--quiet", "-m", "v2"]);
         let head_sha = test_rev_parse(&seed, "HEAD");
 
@@ -6467,6 +6470,36 @@ repo.to_str().unwrap().into(),
             .unwrap_err();
         assert_eq!(tree_err.code, "partial_clone_content");
 
+        // (b2) Depth-filtered partial clone (`--filter=tree:1`): root tree is
+        // present, but read_committed_file classifies missing nested subtrees
+        // (`error: Could not read <oid>`) as partial_clone_content.
+        let depth_filtered = test_path("partial-clone-tree1");
+        let cloned = StdCommand::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                "--filter=tree:1",
+                "--no-checkout",
+                &origin_url,
+            ])
+            .arg(&depth_filtered)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        let nested_tree_err = read_committed_file(&depth_filtered, &head_sha, "a/b/nested.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(nested_tree_err.code, "partial_clone_content");
+        let bogus_depth_filtered =
+            read_committed_file(&depth_filtered, "refs/heads/does-not-exist", "a/b/nested.txt")
+                .await
+                .unwrap_err();
+        assert_eq!(bogus_depth_filtered.code, "git_execution");
+
         // (c) Negative assertions: nonexistent ref in promisor repo and failures
         // in a non-promisor repo stay git_execution.
         let bogus_promisor = read_committed_file(&treeless, "refs/heads/does-not-exist", "file.txt")
@@ -6482,6 +6515,7 @@ repo.to_str().unwrap().into(),
         let _ = std::fs::remove_dir_all(&origin);
         let _ = std::fs::remove_dir_all(&blobless);
         let _ = std::fs::remove_dir_all(&treeless);
+        let _ = std::fs::remove_dir_all(&depth_filtered);
     }
 
     #[tokio::test]

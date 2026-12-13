@@ -374,8 +374,10 @@ pub(crate) async fn partial_clone_blob_failure(path: &Path, sha: &str) -> Option
 }
 
 // `git ls-tree -z <rev> -- <file>` exits 128 with `fatal: not a tree object`
-// both on treeless partial clones and on nonexistent refs, so classify only
-// after confirming `<rev>^{commit}` resolves to a real commit.
+// on `--filter=tree:0` clones (and on nonexistent refs) or exits 1 with
+// `error: Could not read <oid>` on depth-filtered (`--filter=tree:1`) clones
+// with unfetched subtrees, so classify only after confirming `<rev>^{commit}`
+// resolves to a real commit.
 pub(crate) async fn partial_clone_tree_failure(
     path: &Path,
     rev: &str,
@@ -402,10 +404,12 @@ pub(crate) async fn partial_clone_tree_failure(
     if exit_code == 0 {
         return None;
     }
+    let text = String::from_utf8_lossy(&rerun_stderr).to_ascii_lowercase();
     let is_missing_tree = is_promisor_failure(&rerun_stderr)
-        || String::from_utf8_lossy(&rerun_stderr)
-            .to_ascii_lowercase()
-            .contains("not a tree object");
+        || text.contains("not a tree object")
+        || text
+            .lines()
+            .any(|line| line.starts_with("error: could not read "));
     is_missing_tree.then(partial_clone_error)
 }
 
@@ -724,7 +728,9 @@ mod tests {
         };
         let seed = test_repo("validate-partial-seed");
         std::fs::write(seed.join("file.txt"), "hello\n").unwrap();
-        test_git(&seed, &["add", "file.txt"]);
+        std::fs::create_dir_all(seed.join("a/b")).unwrap();
+        std::fs::write(seed.join("a/b/nested.txt"), "nested\n").unwrap();
+        test_git(&seed, &["add", "file.txt", "a/b/nested.txt"]);
         test_git(&seed, &["commit", "--quiet", "-m", "add file"]);
         let head_sha = test_rev_parse(&seed, "HEAD");
         let blob_sha = test_rev_parse(&seed, "HEAD:file.txt");
@@ -790,6 +796,33 @@ mod tests {
             .await
             .is_none());
 
+        let depth_filtered = test_path("validate-partial-tree1");
+        let cloned = StdCommand::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                "--filter=tree:1",
+                "--no-checkout",
+                &origin_url,
+            ])
+            .arg(&depth_filtered)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        let nested_err = partial_clone_tree_failure(&depth_filtered, &head_sha, "a/b/nested.txt")
+            .await
+            .unwrap();
+        assert_eq!(nested_err.code, "partial_clone_content");
+        assert!(
+            partial_clone_tree_failure(&depth_filtered, "refs/heads/missing", "a/b/nested.txt")
+                .await
+                .is_none()
+        );
+
         // Non-promisor repos stay unclassified.
         assert!(partial_clone_blob_failure(&seed, &"0".repeat(40)).await.is_none());
         assert!(partial_clone_tree_failure(&seed, &head_sha, "file.txt")
@@ -800,6 +833,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&origin);
         let _ = std::fs::remove_dir_all(&blobless);
         let _ = std::fs::remove_dir_all(&treeless);
+        let _ = std::fs::remove_dir_all(&depth_filtered);
     }
 
     #[test]
