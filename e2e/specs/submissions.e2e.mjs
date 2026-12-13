@@ -137,10 +137,18 @@ describe("desktop agent submissions", () => {
         '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="teal"/></svg>',
       ).toString("base64");
       const htmlBody = [
+        "<style>html,body{margin:0;padding:0}</style>",
+        `<meta http-equiv="refresh" content="0;url=http://127.0.0.1:${probe.port}/refresh">`,
+        `<a id="probe-ping" href="#anchored" ping="http://127.0.0.1:${probe.port}/ping" style="display:block;height:32px;width:100%">ping probe</a>`,
+        `<a id="probe-nav" href="http://127.0.0.1:${probe.port}/nav" style="display:block;height:32px;width:100%">nav probe</a>`,
         "<p>static canvas</p>",
         '<img src="https://e2e.example.invalid/track.png" alt="external">',
         `<img src="http://127.0.0.1:${probe.port}/probe.png" alt="probe">`,
         `<img src="data:image/svg+xml;base64,${dataImage}" alt="inline">`,
+      ].join("");
+      const navHtmlBody = [
+        "<style>html,body{margin:0;padding:0}</style>",
+        `<a id="probe-nav-only" href="http://127.0.0.1:${probe.port}/nav-only" style="display:block;height:32px;width:100%">nav only probe</a>`,
       ].join("");
       const payload = {
         jsonrpc: "2.0",
@@ -157,6 +165,7 @@ describe("desktop agent submissions", () => {
           sections: [
             { kind: "brief", title: "Summary", body: "Loopback delivery landed." },
             { kind: "html", title: "Canvas", body: htmlBody },
+            { kind: "html", title: "Canvas Nav", body: navHtmlBody },
           ],
           findings: [
             { title: "Review note", body: "Review-level finding.", file: null, start: null, end: null, priority: "P1" },
@@ -208,13 +217,75 @@ describe("desktop agent submissions", () => {
       assert.ok(sectionsText?.includes("Loopback delivery landed."), `brief body missing: ${sectionsText}`);
 
       // The html block renders badged, and its iframe carries the structural
-      // empty sandbox; the inherited CSP denies the outside images.
+      // empty sandbox, no-referrer policy, and strict meta CSP denying images,
+      // meta refresh, ping beacons, and external navigations.
       const htmlBlock = await $(".html-block");
       await htmlBlock.waitForDisplayed();
       await waitText(".html-block-badge", "client content", "html badge");
-      assert.equal(await $(".html-block iframe").getAttribute("sandbox"), "");
+      const iframes = await $$(".html-block iframe");
+      assert.equal(iframes.length, 2, `expected 2 html iframes, got ${iframes.length}`);
+      const iframe = iframes[0];
+      const navIframe = iframes[1];
+      assert.equal(await iframe.getAttribute("sandbox"), "");
+      assert.equal(await iframe.getAttribute("referrerpolicy"), "no-referrer");
+      assert.equal(await navIframe.getAttribute("sandbox"), "");
+      assert.equal(await navIframe.getAttribute("referrerpolicy"), "no-referrer");
+
+      let probeTriggerPath = null;
+      try {
+        await browser.switchFrame(iframe);
+        try {
+          const pingBefore = await $("#probe-ping").isExisting();
+          const navBefore = await $("#probe-nav").isExisting();
+          console.log(`submissions-e2e: iframe[0] initial probes ping=${pingBefore} nav=${navBefore}`);
+          assert.ok(pingBefore, "expected #probe-ping in iframe[0]");
+          await $("#probe-ping").click();
+        } finally {
+          await browser.switchFrame(null);
+        }
+        await browser.switchFrame(navIframe);
+        try {
+          const navOnlyBefore = await $("#probe-nav-only").isExisting();
+          console.log(`submissions-e2e: iframe[1] initial probe navOnly=${navOnlyBefore}`);
+          assert.ok(navOnlyBefore, "expected #probe-nav-only in iframe[1]");
+          await $("#probe-nav-only").click();
+        } finally {
+          await browser.switchFrame(null);
+        }
+        probeTriggerPath = "switchFrame";
+      } catch (switchError) {
+        console.log(`submissions-e2e: switchFrame fallback triggered (${switchError?.message ?? switchError})`);
+        await iframe.scrollIntoView();
+        const size = await iframe.getSize();
+        assert.ok(size.width > 0 && size.height >= 64, `iframe too small for probe clicks: ${JSON.stringify(size)}`);
+        const yOffsetPing = Math.round(16 - size.height / 2);
+        const yOffsetNav = Math.round(48 - size.height / 2);
+        try {
+          await browser.action("pointer")
+            .move({ origin: iframe, x: 0, y: yOffsetPing })
+            .down()
+            .up()
+            .move({ origin: iframe, x: 0, y: yOffsetNav })
+            .down()
+            .up()
+            .perform();
+          probeTriggerPath = "pointer-actions";
+        } catch (pointerError) {
+          console.log(`submissions-e2e: pointer actions fallback triggered (${pointerError?.message ?? pointerError})`);
+          await iframe.click({ x: 0, y: yOffsetPing });
+          await iframe.click({ x: 0, y: yOffsetNav });
+          probeTriggerPath = "element-offset-click";
+        }
+      }
+      assert.ok(probeTriggerPath, "failed to execute interactive iframe probe clicks");
+      console.log(`submissions-e2e: executed iframe probe clicks via ${probeTriggerPath}`);
+
       await browser.pause(2000);
-      assert.deepEqual(probe.hits, [], "the sandboxed frame must not fetch the probe image");
+      assert.deepEqual(
+        probe.hits,
+        [],
+        `the sandboxed frame must not fetch probe images, pings, refreshes, or external navigations (got: ${JSON.stringify(probe.hits)})`,
+      );
     } finally {
       probe.server.close();
     }

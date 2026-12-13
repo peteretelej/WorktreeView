@@ -4,15 +4,17 @@ import { Check, ChevronDown, ChevronRight, Copy } from "lucide-react";
 import { CommentBody } from "./markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import type { ReviewKey } from "./comments.ts";
-import { formatSubmissionForCopy, sectionView, type Submission, type SubmissionSection } from "./canvas.ts";
+import { formatSubmissionForCopy, guardSubmissionHtml, sectionView, type Submission, type SubmissionSection } from "./canvas.ts";
 
 // Static client html rendered in a sandboxed iframe: the empty sandbox
-// attribute denies scripts, forms, and same-origin (opaque origin), and the
-// app CSP inherits into the srcdoc document, blocking external fetches.
+// attribute denies scripts, forms, and same-origin (opaque origin), while
+// the prepended strict <meta> CSP and no-referrer policy block external
+// fetches, pings, and base-URI overrides even when the app widens
+// connect-src for server mode.
 function HtmlBlock({ body, title }: { body: string; title: string }) {
   return <div className="html-block">
     <span className="html-block-badge">client content</span>
-    <iframe sandbox="" srcDoc={body} title={title} />
+    <iframe sandbox="" referrerPolicy="no-referrer" srcDoc={guardSubmissionHtml(body)} title={title} />
   </div>;
 }
 

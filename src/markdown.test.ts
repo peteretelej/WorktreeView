@@ -4,7 +4,18 @@ import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import rehypeSanitize from "rehype-sanitize";
-import { markdownSchema, markdownUrlTransform, rehypeNormalizeDeepLinkScheme } from "./markdown-schema.ts";
+import {
+  buildMermaidConfig,
+  classifyMermaidHref,
+  createMermaidQueue,
+  markdownSchema,
+  markdownUrlTransform,
+  MERMAID_CACHE_LIMIT,
+  rehypeNormalizeDeepLinkScheme,
+  scrubMermaidSvgElements,
+  setBoundedCacheEntry,
+  type MermaidSvgElement,
+} from "./markdown-schema.ts";
 
 const tagNames = markdownSchema.tagNames ?? [];
 const allAttributes = Object.values(markdownSchema.attributes ?? {}).flat();
@@ -118,4 +129,226 @@ test("code reference parsing accepts file-like path:line spans and rejects the r
   assert.equal(parseCodeRef("deny(\"no session\")"), null);
   assert.equal(parseCodeRef("localhost:5173"), null);
   assert.equal(parseCodeRef(""), null);
+});
+
+class FakeSvgElement implements MermaidSvgElement {
+  readonly localName: string;
+  readonly attrs = new Map<string, string>();
+  readonly nsAttrs = new Map<string, string>();
+  readonly children: FakeSvgElement[] = [];
+  parent: FakeSvgElement | null = null;
+
+  constructor(localName: string, attrs: Record<string, string> = {}, nsAttrs: Record<string, string> = {}) {
+    this.localName = localName;
+    for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
+    for (const [k, v] of Object.entries(nsAttrs)) this.nsAttrs.set(k, v);
+  }
+
+  append(...nodes: FakeSvgElement[]): this {
+    for (const node of nodes) {
+      node.parent = this;
+      this.children.push(node);
+    }
+    return this;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.has(name) ? this.attrs.get(name)! : null;
+  }
+
+  getAttributeNS(namespace: string | null, localName: string): string | null {
+    const key = `${namespace ?? ""}|${localName}`;
+    return this.nsAttrs.has(key) ? this.nsAttrs.get(key)! : null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+  }
+
+  removeAttributeNS(namespace: string | null, localName: string): void {
+    this.nsAttrs.delete(`${namespace ?? ""}|${localName}`);
+  }
+
+  remove(): void {
+    if (!this.parent) return;
+    const index = this.parent.children.indexOf(this);
+    if (index >= 0) this.parent.children.splice(index, 1);
+    this.parent = null;
+  }
+}
+
+test("buildMermaidConfig locks htmlLabels off and pins secure keys for both themes", () => {
+  for (const theme of ["default", "dark"] as const) {
+    const config = buildMermaidConfig(theme);
+    assert.equal(config.startOnLoad, false);
+    assert.equal(config.securityLevel, "strict");
+    assert.equal(config.theme, theme);
+    assert.equal(config.htmlLabels, false);
+    assert.equal(config.flowchart.htmlLabels, false);
+    assert.ok(config.secure.includes("htmlLabels"));
+    assert.ok(config.secure.includes("flowchart.htmlLabels"));
+    assert.ok(config.secure.includes("securityLevel"));
+    assert.ok(config.secure.includes("secure"));
+  }
+});
+
+test("classifyMermaidHref allowlists deep links, http(s)/mailto, and repo paths while rejecting unsafe schemes", () => {
+  assert.deepEqual(classifyMermaidHref("worktreeview://thread/42"), { kind: "deepLink", href: "worktreeview://thread/42" });
+  assert.deepEqual(classifyMermaidHref("  WORKTREEVIEW://review?path=/tmp/a  "), { kind: "deepLink", href: "WORKTREEVIEW://review?path=/tmp/a" });
+  assert.deepEqual(classifyMermaidHref("https://example.com/docs"), { kind: "external", href: "https://example.com/docs" });
+  assert.deepEqual(classifyMermaidHref("http://example.com/docs"), { kind: "external", href: "http://example.com/docs" });
+  assert.deepEqual(classifyMermaidHref("mailto:dev@example.com"), { kind: "external", href: "mailto:dev@example.com" });
+  assert.deepEqual(classifyMermaidHref("src/auth.rs:18"), {
+    kind: "codeRef",
+    raw: "src/auth.rs:18",
+    ref: { path: "src/auth.rs", start: 18, end: null, sha: null },
+  });
+  assert.deepEqual(classifyMermaidHref("src/auth.rs#L12-L20"), {
+    kind: "codeRef",
+    raw: "src/auth.rs#L12-L20",
+    ref: { path: "src/auth.rs", start: 12, end: 20, sha: null },
+  });
+
+  for (const rejected of [
+    "",
+    "   ",
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "file:///etc/passwd",
+    "vbscript:msgbox(1)",
+    "irc://chat.example/#room",
+    "worktreeview:missing-slashes",
+    "../secret.txt",
+    "/etc/passwd",
+    "#section",
+  ]) {
+    assert.equal(classifyMermaidHref(rejected), null, `expected ${rejected} to be rejected`);
+  }
+});
+
+test("scrubMermaidSvgElements removes foreignObject, strips spoofed data-mermaid-href, and rewrites anchors safely", () => {
+  const XLINK_NS = "http://www.w3.org/1999/xlink";
+  const svg = new FakeSvgElement("svg");
+  const fo1 = new FakeSvgElement("foreignObject");
+  const fo2 = new FakeSvgElement("foreignObject");
+  const spoofedGroup = new FakeSvgElement("g", { "data-mermaid-href": "https://spoof.example" });
+  const externalLink = new FakeSvgElement(
+    "a",
+    { target: "_blank", ping: "https://track.example/ping", "xlink:href": "https://example.com/guide" },
+    { [`${XLINK_NS}|href`]: "https://example.com/guide" },
+  );
+  const deepLink = new FakeSvgElement("a", { href: "worktreeview://thread/9" });
+  const codeLink = new FakeSvgElement("a", { href: "src/auth.rs:18" });
+  const badInnerNode = new FakeSvgElement("g", { class: "node default clickable" });
+  const badInnerOnlyClickable = new FakeSvgElement("rect", { class: "clickable" });
+  badInnerNode.append(badInnerOnlyClickable);
+  const badLink = new FakeSvgElement(
+    "a",
+    {
+      href: "javascript:alert(1)",
+      target: "_top",
+      ping: "https://track.example/bad",
+      class: "clickable custom",
+      role: "link",
+      tabindex: "0",
+      "aria-label": "old",
+    },
+  ).append(badInnerNode);
+
+  svg.append(fo1, fo2, spoofedGroup, externalLink, deepLink, codeLink, badLink);
+  scrubMermaidSvgElements(svg);
+
+  assert.equal(svg.children.some((child) => child.localName.toLowerCase() === "foreignobject"), false);
+  assert.equal(spoofedGroup.getAttribute("data-mermaid-href"), null);
+
+  assert.equal(externalLink.getAttribute("href"), null);
+  assert.equal(externalLink.getAttribute("xlink:href"), null);
+  assert.equal(externalLink.getAttributeNS(XLINK_NS, "href"), null);
+  assert.equal(externalLink.getAttribute("target"), null);
+  assert.equal(externalLink.getAttribute("ping"), null);
+  assert.equal(externalLink.getAttribute("data-mermaid-href"), "https://example.com/guide");
+  assert.equal(externalLink.getAttribute("role"), "link");
+  assert.equal(externalLink.getAttribute("tabindex"), "0");
+  assert.equal(externalLink.getAttribute("aria-label"), "https://example.com/guide (opens in your browser)");
+
+  assert.equal(deepLink.getAttribute("href"), null);
+  assert.equal(deepLink.getAttribute("data-mermaid-href"), "worktreeview://thread/9");
+  assert.equal(deepLink.getAttribute("aria-label"), "worktreeview://thread/9");
+
+  assert.equal(codeLink.getAttribute("href"), null);
+  assert.equal(codeLink.getAttribute("data-mermaid-href"), "src/auth.rs:18");
+  assert.equal(codeLink.getAttribute("aria-label"), "Jump to src/auth.rs:18");
+
+  assert.equal(badLink.getAttribute("href"), null);
+  assert.equal(badLink.getAttribute("target"), null);
+  assert.equal(badLink.getAttribute("ping"), null);
+  assert.equal(badLink.getAttribute("data-mermaid-href"), null);
+  assert.equal(badLink.getAttribute("role"), null);
+  assert.equal(badLink.getAttribute("tabindex"), null);
+  assert.equal(badLink.getAttribute("aria-label"), null);
+  assert.equal(badLink.getAttribute("class"), "custom");
+  assert.equal(badInnerNode.getAttribute("class"), "node default");
+  assert.equal(badInnerOnlyClickable.getAttribute("class"), null);
+});
+
+test("createMermaidQueue serializes tasks, skips pre-cancelled work, and recovers from errors", async () => {
+  const queue = createMermaidQueue();
+  const events: string[] = [];
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+  const first = queue.enqueue(async () => {
+    events.push("start:1");
+    await firstGate;
+    events.push("end:1");
+    return "svg-1";
+  }, () => false);
+
+  let secondCancelled = false;
+  const second = queue.enqueue(async () => {
+    events.push("start:2");
+    return "svg-2";
+  }, () => secondCancelled);
+  secondCancelled = true;
+
+  const third = queue.enqueue(async () => {
+    events.push("start:3");
+    throw new Error("render boom");
+  }, () => false);
+
+  const fourth = queue.enqueue(async () => {
+    events.push("start:4");
+    return "svg-4";
+  }, () => false);
+
+  releaseFirst();
+  assert.equal(await first, "svg-1");
+  assert.equal(await second, null);
+  await assert.rejects(third, /render boom/);
+  assert.equal(await fourth, "svg-4");
+  assert.deepEqual(events, ["start:1", "end:1", "start:3", "start:4"]);
+});
+
+test("setBoundedCacheEntry caps entries at MERMAID_CACHE_LIMIT and evicts oldest keys", () => {
+  assert.equal(MERMAID_CACHE_LIMIT, 128);
+  const cache = new Map<string, string>();
+  for (let i = 0; i < MERMAID_CACHE_LIMIT + 10; i++) {
+    setBoundedCacheEntry(cache, `k${i}`, `v${i}`);
+  }
+  assert.equal(cache.size, MERMAID_CACHE_LIMIT);
+  assert.equal(cache.has("k0"), false);
+  assert.equal(cache.has("k9"), false);
+  assert.equal(cache.has("k10"), true);
+  assert.equal(cache.has(`k${MERMAID_CACHE_LIMIT + 9}`), true);
+
+  // Updating an existing key refreshes its recency before evicting the next oldest.
+  setBoundedCacheEntry(cache, "k10", "v10-updated");
+  setBoundedCacheEntry(cache, "newest", "v-newest");
+  assert.equal(cache.size, MERMAID_CACHE_LIMIT);
+  assert.equal(cache.get("k10"), "v10-updated");
+  assert.equal(cache.has("k11"), false);
 });

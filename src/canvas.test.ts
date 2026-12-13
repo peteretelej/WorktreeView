@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatSubmissionForCopy, sectionView, type Submission, type SubmissionSection } from "./canvas.ts";
+import { formatSubmissionForCopy, guardSubmissionHtml, sectionView, SUBMISSION_HTML_CSP, type Submission, type SubmissionSection } from "./canvas.ts";
 
 function section(kind: string, title = "Title", body = "Body"): SubmissionSection {
   return { kind, title, body };
@@ -45,4 +45,29 @@ test("submission copy keeps author context and section titles", () => {
   assert.ok(text.includes("Command context: review the diff"));
   assert.ok(text.includes("## Brief\n\nAll good."));
   assert.ok(text.includes("## Risks\n\nTwo things"));
+});
+
+test("guardSubmissionHtml prepends strict CSP and preserves standards mode without duplicate doctypes", () => {
+  for (const directive of [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'",
+    "img-src data:",
+    "font-src data:",
+    "connect-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'",
+  ]) {
+    assert.ok(SUBMISSION_HTML_CSP.includes(directive), `missing CSP directive: ${directive}`);
+  }
+
+  const expectedPrefix = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${SUBMISSION_HTML_CSP}">`;
+
+  assert.equal(guardSubmissionHtml("<p>hello</p>"), `${expectedPrefix}<p>hello</p>`);
+
+  const withDoctype = guardSubmissionHtml("  <!DOCTYPE html>\n<html><body>ok</body></html>");
+  assert.equal(withDoctype, `${expectedPrefix}<html><body>ok</body></html>`);
+  assert.equal(withDoctype.match(/<!doctype/gi)?.length, 1);
+
+  const withLeadingComment = guardSubmissionHtml("<!-- <head> --><p>commented</p>");
+  assert.equal(withLeadingComment, `${expectedPrefix}<!-- <head> --><p>commented</p>`);
 });
