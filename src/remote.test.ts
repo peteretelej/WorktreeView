@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   activityDividerIndexForSources,
   call,
+  connectEventStream,
   connectionLabel,
   connectionSources,
   mergeAttention,
@@ -19,6 +20,7 @@ import {
   sourceForConnection,
   sourceKeyOf,
   type ServerConnectionRow,
+  type SseFrame,
 } from "./remote.ts";
 import type { AttentionQueue } from "./requests.ts";
 
@@ -260,4 +262,216 @@ test("parseSseFrames tolerates CRLF, joins data lines, and drops malformed frame
     { event: "after", data: {} },
   ]);
   assert.equal(parsed.rest, "");
+});
+
+type FakeTimer = { id: number; delay: number; fn: () => void };
+
+async function flushAsync() {
+  for (let i = 0; i < 6; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+async function withMockSseEnv(
+  fetchImpl: typeof globalThis.fetch,
+  run: (timers: { pending: FakeTimer[]; delays: number[]; cleared: number[]; fireNext: () => Promise<void> }) => Promise<void>,
+) {
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const pending: FakeTimer[] = [];
+  const delays: number[] = [];
+  const cleared: number[] = [];
+  let nextId = 1;
+
+  globalThis.fetch = fetchImpl;
+  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
+    const entry: FakeTimer = { id: nextId++, delay: Number(delay ?? 0), fn };
+    pending.push(entry);
+    delays.push(entry.delay);
+    return entry.id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof globalThis.setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    const numeric = Number(id);
+    const index = pending.findIndex((entry) => entry.id === numeric);
+    if (index !== -1) {
+      pending.splice(index, 1);
+      cleared.push(numeric);
+    }
+  }) as typeof globalThis.clearTimeout;
+
+  try {
+    await run({
+      pending,
+      delays,
+      cleared,
+      async fireNext() {
+        const entry = pending.shift();
+        assert.ok(entry, "expected a scheduled retry timer");
+        entry.fn();
+        await flushAsync();
+      },
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+}
+
+test("connectEventStream backs off exponentially without concurrent retry storms and caps delay", async () => {
+  let fetchCalls = 0;
+  const errors: Array<{ code: string; message: string }> = [];
+
+  await withMockSseEnv(
+    async () => {
+      fetchCalls += 1;
+      return { ok: false, status: 503, text: async () => "unavailable" } as Response;
+    },
+    async (timers) => {
+      const close = connectEventStream("http://host:9887", "tok-1", {
+        onEvent() { assert.fail("unexpected event on failed stream"); },
+        onUnestablished(error) { errors.push(error); },
+      });
+      await flushAsync();
+
+      assert.equal(fetchCalls, 1);
+      assert.equal(errors.length, 1);
+      assert.equal(timers.pending.length, 1);
+      assert.deepEqual(timers.delays, [1000]);
+
+      for (let attempt = 2; attempt <= 8; attempt += 1) {
+        await timers.fireNext();
+        assert.equal(fetchCalls, attempt);
+        assert.equal(timers.pending.length, 1);
+        assert.equal(errors.length, 1);
+      }
+
+      assert.deepEqual(timers.delays, [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]);
+
+      close();
+      assert.equal(timers.pending.length, 0);
+      assert.equal(timers.cleared.length, 1);
+    },
+  );
+});
+
+test("connectEventStream resets backoff on established stream and reconnects after clean EOF", async () => {
+  const seenUrls: string[] = [];
+  const seenAuth: Array<string | null> = [];
+  const events: SseFrame[] = [];
+  const errors: Array<{ code: string; message: string }> = [];
+  let attempt = 0;
+
+  await withMockSseEnv(
+    async (input, init) => {
+      attempt += 1;
+      seenUrls.push(String(input));
+      seenAuth.push(new Headers(init?.headers).get("Authorization"));
+      if (attempt <= 2 || attempt === 4) {
+        throw new Error("connection refused");
+      }
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: comment-changed\ndata: {"id":42}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200 });
+    },
+    async (timers) => {
+      const close = connectEventStream("http://host:9887", "tok-secret", {
+        onEvent(frame) { events.push(frame); },
+        onUnestablished(error) { errors.push(error); },
+      });
+      await flushAsync();
+
+      // Attempt 1 failed -> surfaced once, scheduled at 1000ms.
+      assert.equal(errors.length, 1);
+      assert.deepEqual(timers.delays, [1000]);
+
+      // Attempt 2 failed -> quiet, scheduled at 2000ms.
+      await timers.fireNext();
+      assert.equal(errors.length, 1);
+      assert.deepEqual(timers.delays, [1000, 2000]);
+
+      // Attempt 3 succeeded, delivered event, then closed cleanly (EOF) ->
+      // backoff reset to 1000ms and re-armed error reporting.
+      await timers.fireNext();
+      assert.deepEqual(events, [{ event: "comment-changed", data: { id: 42 } }]);
+      assert.equal(errors.length, 1);
+      assert.equal(timers.pending.length, 1);
+      assert.deepEqual(timers.delays, [1000, 2000, 1000]);
+
+      // Attempt 4 failed -> surfaces once for the new failed stretch.
+      await timers.fireNext();
+      assert.equal(errors.length, 2);
+      assert.deepEqual(timers.delays, [1000, 2000, 1000, 2000]);
+
+      // Attempt 5 succeeded again -> resets delay back to 1000ms.
+      await timers.fireNext();
+      assert.equal(events.length, 2);
+      assert.deepEqual(timers.delays, [1000, 2000, 1000, 2000, 1000]);
+
+      close();
+      assert.equal(timers.pending.length, 0);
+      assert.ok(seenUrls.every((u) => u === "http://host:9887/events"));
+      assert.ok(seenAuth.every((a) => a === "Bearer tok-secret"));
+    },
+  );
+});
+
+test("connectEventStream closer aborts in-flight fetch and active stream without errors or retries", async () => {
+  const errors: Array<{ code: string; message: string }> = [];
+  let abortedFetch = false;
+
+  await withMockSseEnv(
+    (_input, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        abortedFetch = true;
+        reject(new DOMException("Aborted", "AbortError"));
+      });
+    }),
+    async (timers) => {
+      const close = connectEventStream("http://host:9887", "tok-1", {
+        onEvent() { assert.fail("unexpected event"); },
+        onUnestablished(error) { errors.push(error); },
+      });
+      await flushAsync();
+      close();
+      await flushAsync();
+
+      assert.equal(abortedFetch, true);
+      assert.equal(errors.length, 0);
+      assert.equal(timers.pending.length, 0);
+    },
+  );
+
+  let streamCancelled = false;
+  let abortedStream = false;
+
+  await withMockSseEnv(
+    async (_input, init) => {
+      init?.signal?.addEventListener("abort", () => { abortedStream = true; });
+      const body = new ReadableStream<Uint8Array>({
+        cancel() { streamCancelled = true; },
+      });
+      return new Response(body, { status: 200 });
+    },
+    async (timers) => {
+      const close = connectEventStream("http://host:9887", "tok-1", {
+        onEvent() { assert.fail("unexpected event"); },
+        onUnestablished(error) { errors.push(error); },
+      });
+      await flushAsync();
+      close();
+      await flushAsync();
+
+      assert.equal(abortedStream, true);
+      assert.equal(streamCancelled, true);
+      assert.equal(errors.length, 0);
+      assert.equal(timers.pending.length, 0);
+    },
+  );
 });

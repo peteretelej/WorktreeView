@@ -275,48 +275,61 @@ export type EventStreamHandlers = {
 export function connectEventStream(url: string, token: string, handlers: EventStreamHandlers): () => void {
   const controller = new AbortController();
   let closed = false;
-  let retryTimer: number | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let delay = SSE_RETRY_BASE_MS;
   let surfaced = false;
 
   async function run() {
-    while (!closed) {
+    if (closed) return;
+    try {
+      const response = await fetch(`${url}/events`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
+      if (!response.ok) throw remoteErrorFrom(response.status, await response.text());
+      // No body means this webview cannot stream fetch responses at all:
+      // surface once, then keep the (pointless) retries quiet.
+      if (!response.body) throw { code: "server_error", message: "The server event stream is not readable in this webview." } satisfies CommandError;
+      surfaced = false;
+      delay = SSE_RETRY_BASE_MS;
+      const reader = response.body.getReader();
+      activeReader = reader;
+      const decoder = new TextDecoder();
+      let buffer = "";
       try {
-        const response = await fetch(`${url}/events`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
-        if (!response.ok) throw remoteErrorFrom(response.status, await response.text());
-        // No body means this webview cannot stream fetch responses at all:
-        // surface once, then keep the (pointless) retries quiet.
-        if (!response.body) throw { code: "server_error", message: "The server event stream is not readable in this webview." } satisfies CommandError;
-        surfaced = false;
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
         for (;;) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done || closed) break;
           buffer += decoder.decode(value, { stream: true });
           const parsed = parseSseFrames(buffer);
           buffer = parsed.rest;
-          for (const frame of parsed.frames) handlers.onEvent(frame);
+          for (const frame of parsed.frames) {
+            if (closed) return;
+            handlers.onEvent(frame);
+          }
         }
-      } catch (error) {
-        if (closed || controller.signal.aborted) return;
-        if (!surfaced) {
-          surfaced = true;
-          handlers.onUnestablished(typeof error === "object" && error !== null && "code" in error
-            ? error as CommandError
-            : { code: "server_error", message: `The server event stream could not be reached: ${errorMessage(error)}` });
-        }
+      } finally {
+        if (activeReader === reader) activeReader = undefined;
       }
-      if (closed) return;
-      retryTimer = window.setTimeout(() => { retryTimer = undefined; void run(); }, delay);
-      delay = Math.min(delay * 2, SSE_RETRY_MAX_MS);
+    } catch (error) {
+      if (closed || controller.signal.aborted) return;
+      if (!surfaced) {
+        surfaced = true;
+        handlers.onUnestablished(typeof error === "object" && error !== null && "code" in error
+          ? error as CommandError
+          : { code: "server_error", message: `The server event stream could not be reached: ${errorMessage(error)}` });
+      }
     }
+    if (closed) return;
+    retryTimer = globalThis.setTimeout(() => { retryTimer = undefined; void run(); }, delay);
+    delay = Math.min(delay * 2, SSE_RETRY_MAX_MS);
   }
   void run();
   return () => {
     closed = true;
-    if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    if (retryTimer !== undefined) {
+      globalThis.clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
     controller.abort();
+    void activeReader?.cancel().catch(() => undefined);
   };
 }
