@@ -21,7 +21,7 @@ import { unwrapLoad, type RemoteLoad } from "./remoteLoads";
 import { CopyButton, Empty, Pager, useLivePaneWidths, usePaneWidth } from "./ui";
 import { capPaneWidths } from "./panes.ts";
 import type { AnchorJump, CommentSelection, DisplaySide, ExternalAnchorJump, PendingCommentAnchor, ReviewComment, ReviewKey } from "./comments";
-import { canonicalBaseSha, commentFocusKey, nextCommentAnchorNonce, resolvePendingCommentJump, reviewKeyId, shouldClearPendingComment } from "./comments";
+import { canonicalBaseSha, commentFocusKey, nextCommentAnchorNonce, reconcilePatchPendingAnchor, resolvePendingCommentJump, reviewKeyId, shouldClearPendingComment } from "./comments";
 export type { AnchorJump };
 
 export const BRANCH_PAGE_SIZE = 50;
@@ -1105,38 +1105,60 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
 
   // An anchor jump lands once its row renders: until then it stays pending
   // across the async patch load, and an unreachable line (outdated anchor,
-  // unexpanded gap) just leaves it waiting. A jump is a diff-view concept,
-  // so it leaves the full-file view. Consumption is once per nonce, and
-  // the flash rides a ref-held timer so the pending reset cannot cancel
-  // the row's un-highlight.
+  // unexpanded gap) waits only while the same file and review stay active and
+  // the producer has not canceled it. A jump is a diff-view concept, so it
+  // leaves the full-file view. Consumption is once per nonce, and the flash
+  // rides a ref-held timer so the pending reset cannot cancel the row's
+  // un-highlight.
+  const reviewScopeKey = comments.identityKey ?? reviewKeyId(comments.key);
+  const selectedFilePath = selectedFile?.path ?? null;
   const [pendingAnchor, setPendingAnchor] = useState<AnchorJump | null>(null);
+  const pendingAnchorRef = useRef<AnchorJump | null>(null);
   const consumedAnchorRef = useRef(0);
+  const anchorScopeKeyRef = useRef(reviewScopeKey);
   const anchorFlashTimer = useRef(0);
   const ensureContentRef = useRef(onEnsureContent);
   ensureContentRef.current = onEnsureContent;
   useEffect(() => () => clearTimeout(anchorFlashTimer.current), []);
   useEffect(() => {
-    if (!anchorJump || consumedAnchorRef.current === anchorJump.nonce) return;
-    consumedAnchorRef.current = anchorJump.nonce;
-    setPendingAnchor(anchorJump);
-    if (anchorJump.view === "file") {
-      setPatchView("file");
-      ensureContentRef.current();
-    } else if (fileMode) {
-      setPatchView("diff");
+    const { state, activated } = reconcilePatchPendingAnchor(
+      {
+        pending: pendingAnchorRef.current,
+        consumedNonce: consumedAnchorRef.current,
+        scopeKey: anchorScopeKeyRef.current,
+      },
+      anchorJump,
+      selectedFilePath,
+      reviewScopeKey,
+      comments.statusesFilePath,
+    );
+    consumedAnchorRef.current = state.consumedNonce;
+    anchorScopeKeyRef.current = state.scopeKey;
+    if (state.pending !== pendingAnchorRef.current) {
+      pendingAnchorRef.current = state.pending;
+      setPendingAnchor(state.pending);
     }
-  }, [anchorJump, fileMode]);
+    if (activated) {
+      if (activated.view === "file") {
+        setPatchView("file");
+        ensureContentRef.current();
+      } else if (fileMode) {
+        setPatchView("diff");
+      }
+    }
+  }, [anchorJump, selectedFilePath, reviewScopeKey, comments.statusesFilePath, fileMode]);
   useEffect(() => {
-    if (!pendingAnchor || selectedFile?.path !== pendingAnchor.filePath) return;
-    if (pendingAnchor.view === "file" && (!fileMode || contentLoading || rows.length === 0)) return;
+    const activeAnchor = pendingAnchorRef.current;
+    if (!activeAnchor || selectedFilePath !== activeAnchor.filePath) return;
+    if (activeAnchor.view === "file" && (!fileMode || contentLoading || rows.length === 0)) return;
     const el = scrollRef.current;
     if (!el) return;
-    const selector = pendingAnchor.view === "file"
-      ? `.diff-line[data-file-line="${pendingAnchor.line}"]`
-      : `.diff-line[data-side="${pendingAnchor.side}"][data-line="${pendingAnchor.line}"]`;
+    const selector = activeAnchor.view === "file"
+      ? `.diff-line[data-file-line="${activeAnchor.line}"]`
+      : `.diff-line[data-side="${activeAnchor.side}"][data-line="${activeAnchor.line}"]`;
     const row = el.querySelector(selector)
-      ?? (pendingAnchor.view !== "file" && pendingAnchor.side === "LEFT"
-        ? el.querySelector(`.diff-line[data-old-line="${pendingAnchor.line}"]`)
+      ?? (activeAnchor.view !== "file" && activeAnchor.side === "LEFT"
+        ? el.querySelector(`.diff-line[data-old-line="${activeAnchor.line}"]`)
         : null);
     if (!(row instanceof HTMLElement)) return;
     const streamRow = row.closest(".stream-row");
@@ -1144,8 +1166,9 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
     row.classList.add("anchor-flash");
     clearTimeout(anchorFlashTimer.current);
     anchorFlashTimer.current = window.setTimeout(() => row.classList.remove("anchor-flash"), 1600);
+    pendingAnchorRef.current = null;
     setPendingAnchor(null);
-  }, [pendingAnchor, rows, selectedFile?.path, fileMode, contentLoading]);
+  }, [pendingAnchor, rows, selectedFilePath, fileMode, contentLoading]);
 
   function expandGap(gap: PatchGap) {
     onEnsureContent();

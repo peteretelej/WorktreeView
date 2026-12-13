@@ -19,6 +19,7 @@ import {
   logicalSide,
   nextCommentAnchorNonce,
   quoteExcerpt,
+  reconcilePatchPendingAnchor,
   resolvePatchAnchorJump,
   resolvePendingCommentJump,
   reviewKeyId,
@@ -484,4 +485,137 @@ test("commentFocusKey isolates identical numeric focusedCommentId values across 
 test("draftFromSelection returns null when a selection no longer matches a changed or reversed patch", () => {
   const reversedOrChangedLines = [line("-removed", 10, null), line("+added", null, 2)];
   assert.equal(draftFromSelection({ displaySide: "RIGHT", start: 10, end: 12 }, reversedOrChangedLines, true, "f.ts"), null);
+});
+
+test("reconcilePatchPendingAnchor preserves a pending anchor across transient patch-load status handoff and refreshes moved lines", () => {
+  const keyA = reviewKeyId({ repoPath: "/repo", baseSha: "aaa", targetKey: "/wt-a", targetKind: "worktree" }, "local");
+  const initialJump = { filePath: "src/b.ts", side: "RIGHT" as const, line: 5, nonce: -1 };
+  const movedJump = { filePath: "src/b.ts", side: "RIGHT" as const, line: 27, nonce: -1 };
+
+  // Cross-file jump arrives while patch lines are still empty (statusesFilePath = "src/b.ts").
+  const latched = reconcilePatchPendingAnchor(
+    { pending: null, consumedNonce: 0, scopeKey: keyA },
+    initialJump,
+    "src/b.ts",
+    keyA,
+    "src/b.ts",
+  );
+  assert.deepEqual(latched.activated, initialJump);
+  assert.deepEqual(latched.state, { pending: initialJump, consumedNonce: -1, scopeKey: keyA });
+
+  // Patch finishes loading and match_comment_anchors transiently sets statusesFilePath = null,
+  // flipping anchorJump to null on the same file and review. Pending anchor must survive.
+  const duringMatch = reconcilePatchPendingAnchor(
+    latched.state,
+    null,
+    "src/b.ts",
+    keyA,
+    null,
+  );
+  assert.equal(duringMatch.activated, null);
+  assert.deepEqual(duringMatch.state, { pending: initialJump, consumedNonce: -1, scopeKey: keyA });
+
+  // Anchor matching settles with moved_line: 27 under the same nonce; pending target updates
+  // without re-activating the view switch.
+  const settled = reconcilePatchPendingAnchor(
+    duringMatch.state,
+    movedJump,
+    "src/b.ts",
+    keyA,
+    "src/b.ts",
+  );
+  assert.equal(settled.activated, null);
+  assert.deepEqual(settled.state, { pending: movedJump, consumedNonce: -1, scopeKey: keyA });
+
+  // Once the pane scrolls and clears pending to null, the same nonce must never re-arm.
+  const afterScroll = reconcilePatchPendingAnchor(
+    { ...settled.state, pending: null },
+    movedJump,
+    "src/b.ts",
+    keyA,
+    "src/b.ts",
+  );
+  assert.equal(afterScroll.activated, null);
+  assert.equal(afterScroll.state.pending, null);
+});
+
+test("reconcilePatchPendingAnchor clears latched anchors on file navigation, review switch, and producer cancellation", () => {
+  const keyA = reviewKeyId({ repoPath: "/repo", baseSha: "aaa", targetKey: "/wt-a", targetKind: "worktree" }, "local");
+  const keyB = reviewKeyId({ repoPath: "/repo", baseSha: "bbb", targetKey: "/wt-b", targetKind: "worktree" }, "local");
+  const leftAnchor = { filePath: "src/b.ts", side: "LEFT" as const, line: 15, nonce: -1 };
+
+  const latched = reconcilePatchPendingAnchor(
+    { pending: null, consumedNonce: 0, scopeKey: keyA },
+    leftAnchor,
+    "src/b.ts",
+    keyA,
+    "src/b.ts",
+  );
+  assert.deepEqual(latched.state.pending, leftAnchor);
+
+  // Navigating away to another file clears the latched anchor immediately, even while the
+  // new file's statuses are still loading (statusesFilePath = null).
+  const navigatedAway = reconcilePatchPendingAnchor(
+    latched.state,
+    null,
+    "src/c.ts",
+    keyA,
+    null,
+  );
+  assert.equal(navigatedAway.state.pending, null);
+  assert.equal(navigatedAway.state.consumedNonce, -1);
+
+  // Returning to src/b.ts later must keep pending cleared so expanding a gap cannot replay it.
+  const returnedToB = reconcilePatchPendingAnchor(
+    navigatedAway.state,
+    null,
+    "src/b.ts",
+    keyA,
+    "src/b.ts",
+  );
+  assert.equal(returnedToB.state.pending, null);
+
+  // Switching reviews clears the latched anchor even when the same file path stays selected
+  // and the new review's statuses are still loading.
+  const switchedReview = reconcilePatchPendingAnchor(
+    latched.state,
+    null,
+    "src/b.ts",
+    keyB,
+    null,
+  );
+  assert.equal(switchedReview.state.pending, null);
+  assert.equal(switchedReview.state.scopeKey, keyB);
+
+  // Producer cancellation on the same file once statuses are settled (or unused) also clears it.
+  const canceledSettled = reconcilePatchPendingAnchor(
+    latched.state,
+    null,
+    "src/b.ts",
+    keyA,
+    "src/b.ts",
+  );
+  assert.equal(canceledSettled.state.pending, null);
+
+  const canceledNoStatuses = reconcilePatchPendingAnchor(
+    latched.state,
+    null,
+    "src/b.ts",
+    keyA,
+    undefined,
+  );
+  assert.equal(canceledNoStatuses.state.pending, null);
+
+  // A subsequent fresh click with a new nonce still activates normally.
+  const freshClick = { filePath: "src/b.ts", side: "LEFT" as const, line: 15, nonce: -2 };
+  const reactivated = reconcilePatchPendingAnchor(
+    returnedToB.state,
+    freshClick,
+    "src/b.ts",
+    keyA,
+    "src/b.ts",
+  );
+  assert.deepEqual(reactivated.activated, freshClick);
+  assert.deepEqual(reactivated.state.pending, freshClick);
+  assert.equal(reactivated.state.consumedNonce, -2);
 });

@@ -85,7 +85,96 @@ export type MermaidLinkAction =
   | { kind: "codeRef"; ref: CodeRef; raw: string };
 
 const MERMAID_EXTERNAL_SCHEME = /^(?:https?:\/\/|mailto:)/i;
+const MERMAID_DEEP_LINK_SCHEME = /worktreeview:\/\//i;
+const MERMAID_CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
+const MERMAID_QUOTED_LINK_DIRECTIVE =
+  /(^|\r?\n|;)([ \t]*(?:click|link)[ \t]+[^\r\n":;()]+?(?:[ \t]+href)?[ \t]+)"([^"\r\n]+)"/gi;
+const MERMAID_SEQUENCE_LINK_DIRECTIVE =
+  /(^|\r?\n)([ \t]*link[ \t]+[^\r\n:]+:[^\r\n@]+@[ \t]*)([^\r\n]+)/gi;
+const MERMAID_SEQUENCE_LINKS_DIRECTIVE =
+  /(^|\r?\n)([ \t]*links[ \t]+[^\r\n:]+:[ \t]*)(\{[^\r\n]*\})([ \t]*)(?=$|\r?\n)/gi;
+const EMPTY_MERMAID_LINK_MAP: ReadonlyMap<string, string> = new Map();
 const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+export type PreparedMermaidDeepLinks = {
+  code: string;
+  restore: ReadonlyMap<string, string>;
+};
+
+function randomMermaidTokenNonce(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID().replace(/-/g, "");
+  }
+  return `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+}
+
+// Mermaid's strict mode passes link targets through formatUrl ->
+// @braintree/sanitize-url before DOMPurify, which repeatedly decodes %XX
+// escapes and rewrites backslashes, breaking percent-encoded delimiters
+// (%26, %23, %25, %3F, %5C) in worktreeview:// query parameters. Replace
+// allowlisted deep links inside Mermaid link directives with opaque per-render
+// placeholders and restore them after DOMPurify in scrubMermaidSvgElements.
+export function prepareMermaidDeepLinks(code: string): PreparedMermaidDeepLinks {
+  if (!MERMAID_DEEP_LINK_SCHEME.test(code)) {
+    return { code, restore: EMPTY_MERMAID_LINK_MAP };
+  }
+  let tokenPrefix = `worktreeview://__wtv-mermaid-link-${randomMermaidTokenNonce()}-`;
+  while (code.includes(tokenPrefix)) {
+    tokenPrefix = `worktreeview://__wtv-mermaid-link-${randomMermaidTokenNonce()}-`;
+  }
+  const restore = new Map<string, string>();
+  const stash = (raw: string): string | null => {
+    const action = classifyMermaidHref(raw);
+    if (!action || action.kind !== "deepLink" || MERMAID_CONTROL_CHAR.test(action.href)) {
+      return null;
+    }
+    const token = `${tokenPrefix}${restore.size}__`;
+    restore.set(token, action.href);
+    return token;
+  };
+
+  let rewritten = code.replace(
+    MERMAID_QUOTED_LINK_DIRECTIVE,
+    (match, lead: string, prefix: string, rawHref: string) => {
+      const token = stash(rawHref);
+      return token ? `${lead}${prefix}"${token}"` : match;
+    },
+  );
+  rewritten = rewritten.replace(
+    MERMAID_SEQUENCE_LINK_DIRECTIVE,
+    (match, lead: string, prefix: string, rawHref: string) => {
+      const token = stash(rawHref);
+      return token ? `${lead}${prefix}${token}` : match;
+    },
+  );
+  rewritten = rewritten.replace(
+    MERMAID_SEQUENCE_LINKS_DIRECTIVE,
+    (match, lead: string, prefix: string, jsonText: string, trail: string) => {
+      try {
+        const parsed: unknown = JSON.parse(jsonText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return match;
+        let changed = false;
+        const next: Record<string, unknown> = {};
+        for (const [label, value] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof value === "string") {
+            const token = stash(value);
+            if (token) {
+              next[label] = token;
+              changed = true;
+              continue;
+            }
+          }
+          next[label] = value;
+        }
+        return changed ? `${lead}${prefix}${JSON.stringify(next)}${trail}` : match;
+      } catch {
+        return match;
+      }
+    },
+  );
+
+  return { code: rewritten, restore };
+}
 
 export function classifyMermaidHref(rawHref: string): MermaidLinkAction | null {
   const trimmed = rawHref.trim();
@@ -168,7 +257,25 @@ function ariaLabelForMermaidLink(action: MermaidLinkAction): string {
   return `Jump to ${action.ref.path}:${action.ref.start}`;
 }
 
-function scrubElement(node: MermaidSvgElement, stripClickable: boolean) {
+function resolveMermaidHref(
+  rawHref: string,
+  deepLinkMap?: ReadonlyMap<string, string>,
+): MermaidLinkAction | null {
+  const trimmed = rawHref.trim();
+  if (deepLinkMap && deepLinkMap.has(trimmed)) {
+    const restored = deepLinkMap.get(trimmed)!;
+    if (MERMAID_CONTROL_CHAR.test(restored)) return null;
+    const action = classifyMermaidHref(restored);
+    return action?.kind === "deepLink" ? action : null;
+  }
+  return classifyMermaidHref(trimmed);
+}
+
+function scrubElement(
+  node: MermaidSvgElement,
+  stripClickable: boolean,
+  deepLinkMap?: ReadonlyMap<string, string>,
+) {
   const name = node.localName.toLowerCase();
   if (name === "foreignobject") {
     node.remove();
@@ -187,7 +294,7 @@ function scrubElement(node: MermaidSvgElement, stripClickable: boolean) {
     node.removeAttributeNS(XLINK_NS, "href");
     node.removeAttribute("target");
     node.removeAttribute("ping");
-    const action = classifyMermaidHref(rawHref);
+    const action = resolveMermaidHref(rawHref, deepLinkMap);
     if (action) {
       node.setAttribute("data-mermaid-href", action.kind === "codeRef" ? action.raw : action.href);
       node.setAttribute("role", "link");
@@ -203,12 +310,15 @@ function scrubElement(node: MermaidSvgElement, stripClickable: boolean) {
     }
   }
   for (const child of Array.from(node.children)) {
-    scrubElement(child, stripDescendantClickable);
+    scrubElement(child, stripDescendantClickable, deepLinkMap);
   }
 }
 
-export function scrubMermaidSvgElements(root: MermaidSvgElement): void {
-  scrubElement(root, false);
+export function scrubMermaidSvgElements(
+  root: MermaidSvgElement,
+  deepLinkMap?: ReadonlyMap<string, string>,
+): void {
+  scrubElement(root, false, deepLinkMap);
 }
 
 export function createMermaidQueue() {
