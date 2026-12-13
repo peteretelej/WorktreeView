@@ -1122,6 +1122,12 @@ pub(crate) async fn run_remote_batch_with(
     target: &RemoteTarget,
     fragments: &[BatchFragment],
 ) -> Result<BatchOutput, CommandError> {
+    if fragments.is_empty() {
+        return Ok(BatchOutput {
+            fragments: Vec::new(),
+            stderr: Vec::new(),
+        });
+    }
     let nonce = new_nonce()?;
     let mut script = String::new();
     for fragment in fragments {
@@ -1537,16 +1543,16 @@ pub(crate) fn batch_fake_spawner(
             .to_string();
         let index = recorder.lock().unwrap().len();
         let frames = per_invocation.get(index).cloned().unwrap_or_default();
-        let mut output = String::new();
+        let mut output = Vec::new();
         for (exit_code, body) in frames {
-            output.push_str(&format!("WTV-{nonce}-begin\n"));
-            output.push_str(&String::from_utf8_lossy(&body));
+            output.extend_from_slice(format!("WTV-{nonce}-begin\n").as_bytes());
+            output.extend_from_slice(&body);
             // The host's exit echo glues onto fragment output that lacks a
             // trailing newline, exactly as the real shell produces it.
-            output.push_str(&format!("WTV-{nonce}-exit-{exit_code}\n"));
+            output.extend_from_slice(format!("WTV-{nonce}-exit-{exit_code}\n").as_bytes());
         }
         recorder.lock().unwrap().push(script);
-        let child = canned_child(0, output.as_bytes(), b"");
+        let child = canned_child(0, &output, b"");
         Box::pin(async move { Ok(child) }) as SpawnResult
     });
     (spawner, scripts)
@@ -2047,14 +2053,14 @@ pub(crate) fn batch_fake_spawner(
                 })
                 .unwrap_or_default()
                 .to_string();
-            let mut output = String::new();
+            let mut output = Vec::new();
             for (exit_code, body) in &frames {
-                output.push_str(&format!("WTV-{nonce}-begin\n"));
-                output.push_str(&String::from_utf8_lossy(body));
-                output.push_str(&format!("WTV-{nonce}-exit-{exit_code}\n"));
+                output.extend_from_slice(format!("WTV-{nonce}-begin\n").as_bytes());
+                output.extend_from_slice(body);
+                output.extend_from_slice(format!("WTV-{nonce}-exit-{exit_code}\n").as_bytes());
             }
             recorder.lock().unwrap().push(script);
-            let child = canned_child(0, output.as_bytes(), &stderr);
+            let child = canned_child(0, &output, &stderr);
             Box::pin(async move { Ok(child) }) as SpawnResult
         });
         (spawner, scripts)
@@ -2080,14 +2086,14 @@ pub(crate) fn batch_fake_spawner(
                 .get(index)
                 .cloned()
                 .unwrap_or_else(|| (Vec::new(), Vec::new()));
-            let mut output = String::new();
+            let mut output = Vec::new();
             for (exit_code, body) in frames {
-                output.push_str(&format!("WTV-{nonce}-begin\n"));
-                output.push_str(&String::from_utf8_lossy(&body));
-                output.push_str(&format!("WTV-{nonce}-exit-{exit_code}\n"));
+                output.extend_from_slice(format!("WTV-{nonce}-begin\n").as_bytes());
+                output.extend_from_slice(&body);
+                output.extend_from_slice(format!("WTV-{nonce}-exit-{exit_code}\n").as_bytes());
             }
             recorder.lock().unwrap().push(script);
-            let child = canned_child(0, output.as_bytes(), &stderr);
+            let child = canned_child(0, &output, &stderr);
             Box::pin(async move { Ok(child) }) as SpawnResult
         });
         (spawner, scripts)
@@ -2121,13 +2127,13 @@ pub(crate) fn batch_fake_spawner(
                     })
                     .unwrap_or_default()
                     .to_string();
-                let mut output = String::new();
+                let mut output = Vec::new();
                 for (exit_code, body) in frames {
-                    output.push_str(&format!("WTV-{nonce}-begin\n"));
-                    output.push_str(&String::from_utf8_lossy(&body));
-                    output.push_str(&format!("WTV-{nonce}-exit-{exit_code}\n"));
+                    output.extend_from_slice(format!("WTV-{nonce}-begin\n").as_bytes());
+                    output.extend_from_slice(&body);
+                    output.extend_from_slice(format!("WTV-{nonce}-exit-{exit_code}\n").as_bytes());
                 }
-                let child = canned_child(0, output.as_bytes(), b"");
+                let child = canned_child(0, &output, b"");
                 Box::pin(async move { Ok(child) }) as SpawnResult
             } else {
                 let index = raw_cursor.fetch_add(1, Ordering::Relaxed);
@@ -2802,6 +2808,17 @@ pub(crate) fn batch_fake_spawner(
         .await
         .unwrap_err();
         assert_eq!(error.code, "remote_framing");
+    }
+
+    #[tokio::test]
+    async fn batch_short_circuits_empty_fragments_without_spawning() {
+        let (spawner, scripts) = batch_fake_spawner(vec![]);
+        let output = run_remote_batch_with(&spawner, &target(), &[])
+            .await
+            .unwrap();
+        assert!(output.fragments.is_empty());
+        assert!(output.stderr.is_empty());
+        assert!(scripts.lock().unwrap().is_empty());
     }
 
     #[test]

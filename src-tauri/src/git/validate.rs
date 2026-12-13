@@ -314,32 +314,99 @@ pub(crate) fn primary_branch(branches: &[String]) -> Option<&str> {
 // failing diff is re-run once in the C locale before matching, and the
 // repository must also actually configure a promisor remote, so an
 // unrelated failure never masquerades as one.
-pub(crate) async fn partial_clone_failure(path: &Path, failing_args: &[&str]) -> Option<CommandError> {
-    let (exit_code, stdout, _) = run_git_with_env(
+async fn has_promisor_remote(path: &Path) -> bool {
+    let Ok((exit_code, stdout, _)) = run_git_with_env(
         path,
         &["config", "--get-regexp", r"^remote\..*\.promisor$"],
         DIAGNOSTIC_ENV,
     )
     .await
-    .ok()?;
+    else {
+        return false;
+    };
     if exit_code != 0 {
-        return None;
+        return false;
     }
-    let configured = std::str::from_utf8(&stdout).ok()?;
-    let is_promisor = configured
-        .lines()
-        .any(|line| line.split_whitespace().last() == Some("true"));
-    if !is_promisor {
+    std::str::from_utf8(&stdout).ok().is_some_and(|configured| {
+        configured
+            .lines()
+            .any(|line| line.split_whitespace().last() == Some("true"))
+    })
+}
+
+fn partial_clone_error() -> CommandError {
+    CommandError::new(
+        "partial_clone_content",
+        "This repository is a partial clone, and the file content for this review is not stored on disk. Fetch the branch content to continue.",
+    )
+}
+
+pub(crate) async fn partial_clone_failure(path: &Path, failing_args: &[&str]) -> Option<CommandError> {
+    if !has_promisor_remote(path).await {
         return None;
     }
     let (exit_code, _, rerun_stderr) = run_git_with_env(path, failing_args, DIAGNOSTIC_ENV).await.ok()?;
     if exit_code == 0 || !is_promisor_failure(&rerun_stderr) {
         return None;
     }
-    Some(CommandError::new(
-        "partial_clone_content",
-        "This repository is a partial clone, and the file content for this review is not stored on disk. Fetch the branch content to continue.",
-    ))
+    Some(partial_clone_error())
+}
+
+// `git cat-file blob <sha>` on a tree-resolved blob OID exits 128 with
+// `fatal: git cat-file <sha>: bad file` when lazy fetch is disabled in a
+// blobless partial clone.
+pub(crate) async fn partial_clone_blob_failure(path: &Path, sha: &str) -> Option<CommandError> {
+    if !has_promisor_remote(path).await {
+        return None;
+    }
+    let (exit_code, _, rerun_stderr) =
+        run_git_with_env(path, &["cat-file", "blob", sha], DIAGNOSTIC_ENV)
+            .await
+            .ok()?;
+    if exit_code == 0 {
+        return None;
+    }
+    let is_missing_blob = is_promisor_failure(&rerun_stderr)
+        || String::from_utf8_lossy(&rerun_stderr)
+            .to_ascii_lowercase()
+            .contains("bad file");
+    is_missing_blob.then(partial_clone_error)
+}
+
+// `git ls-tree -z <rev> -- <file>` exits 128 with `fatal: not a tree object`
+// both on treeless partial clones and on nonexistent refs, so classify only
+// after confirming `<rev>^{commit}` resolves to a real commit.
+pub(crate) async fn partial_clone_tree_failure(
+    path: &Path,
+    rev: &str,
+    file: &str,
+) -> Option<CommandError> {
+    if !has_promisor_remote(path).await {
+        return None;
+    }
+    let commit_spec = format!("{rev}^{{commit}}");
+    let (verify_code, _, _) = run_git_with_env(
+        path,
+        &["rev-parse", "--verify", "--quiet", &commit_spec],
+        DIAGNOSTIC_ENV,
+    )
+    .await
+    .ok()?;
+    if verify_code != 0 {
+        return None;
+    }
+    let (exit_code, _, rerun_stderr) =
+        run_git_with_env(path, &["ls-tree", "-z", rev, "--", file], DIAGNOSTIC_ENV)
+            .await
+            .ok()?;
+    if exit_code == 0 {
+        return None;
+    }
+    let is_missing_tree = is_promisor_failure(&rerun_stderr)
+        || String::from_utf8_lossy(&rerun_stderr)
+            .to_ascii_lowercase()
+            .contains("not a tree object");
+    is_missing_tree.then(partial_clone_error)
 }
 
 fn is_promisor_failure(stderr: &[u8]) -> bool {
@@ -389,7 +456,8 @@ pub(crate) async fn remote_branch_of_tracking_ref(
 mod tests {
     use super::*;
     use crate::review::review_changes;
-    use crate::testutil::{test_pool, test_repo, test_git};
+    use crate::testutil::{test_git, test_path, test_pool, test_repo, test_rev_parse};
+    use std::process::Command as StdCommand;
 
     #[test]
     fn canonical_base_collapses_empty_tree_hashes() {
@@ -641,6 +709,97 @@ mod tests {
         let not_a_diff = ["rev-parse", "--verify", "refs/heads/missing-probe"];
         assert!(partial_clone_failure(&repo, &not_a_diff).await.is_none());
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_clone_blob_and_tree_helpers_classify_only_promisor_missing_objects() {
+        let file_url = |path: &Path| {
+            let plain = crate::plain_path(path);
+            let normalized = plain.to_string_lossy().replace('\\', "/");
+            if normalized.starts_with('/') {
+                format!("file://{normalized}")
+            } else {
+                format!("file:///{normalized}")
+            }
+        };
+        let seed = test_repo("validate-partial-seed");
+        std::fs::write(seed.join("file.txt"), "hello\n").unwrap();
+        test_git(&seed, &["add", "file.txt"]);
+        test_git(&seed, &["commit", "--quiet", "-m", "add file"]);
+        let head_sha = test_rev_parse(&seed, "HEAD");
+        let blob_sha = test_rev_parse(&seed, "HEAD:file.txt");
+
+        let origin = test_path("validate-partial-origin.git");
+        let bare = StdCommand::new("git")
+            .args(["clone", "--quiet", "--bare"])
+            .arg(&seed)
+            .arg(&origin)
+            .output()
+            .unwrap();
+        assert!(bare.status.success(), "{}", String::from_utf8_lossy(&bare.stderr));
+        test_git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        let origin_url = file_url(&origin);
+
+        let blobless = test_path("validate-partial-blobless");
+        let cloned = StdCommand::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                "--filter=blob:none",
+                "--no-checkout",
+                &origin_url,
+            ])
+            .arg(&blobless)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        let blob_err = partial_clone_blob_failure(&blobless, &blob_sha)
+            .await
+            .unwrap();
+        assert_eq!(blob_err.code, "partial_clone_content");
+        assert!(partial_clone_tree_failure(&blobless, &head_sha, "file.txt")
+            .await
+            .is_none());
+
+        let treeless = test_path("validate-partial-treeless");
+        let cloned = StdCommand::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                "--filter=tree:0",
+                "--no-checkout",
+                &origin_url,
+            ])
+            .arg(&treeless)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        let tree_err = partial_clone_tree_failure(&treeless, &head_sha, "file.txt")
+            .await
+            .unwrap();
+        assert_eq!(tree_err.code, "partial_clone_content");
+        assert!(partial_clone_tree_failure(&treeless, "refs/heads/missing", "file.txt")
+            .await
+            .is_none());
+
+        // Non-promisor repos stay unclassified.
+        assert!(partial_clone_blob_failure(&seed, &"0".repeat(40)).await.is_none());
+        assert!(partial_clone_tree_failure(&seed, &head_sha, "file.txt")
+            .await
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&seed);
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_dir_all(&blobless);
+        let _ = std::fs::remove_dir_all(&treeless);
     }
 
     #[test]

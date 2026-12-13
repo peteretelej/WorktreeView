@@ -5,8 +5,9 @@ use crate::git::{
     effective_head_ref, ensure_work_tree, filter_override_args, fragment_sha, git_args,
     git_execution_error, has_git_dir_segment, no_index_diff_fragment,
     parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
-    parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_failure,
-    primary_branch_preferring, read_target, read_worktree_target, reject_applicable_filters,
+    parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_blob_failure,
+    partial_clone_failure, partial_clone_tree_failure, primary_branch_preferring, read_target,
+    read_worktree_target, reject_applicable_filters,
     resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch_with,
     run_remote_git_with_stdin_with, run_remote_read_with, stdin_git_command,
     unsupported_filter_error,
@@ -251,17 +252,31 @@ fn remote_default_ref<'a>(
     })
 }
 
+pub(crate) fn parse_origin_head(stdout: &[u8]) -> Option<String> {
+    let reference = String::from_utf8_lossy(stdout).trim().to_string();
+    (!reference.is_empty()).then_some(reference)
+}
+
+pub(crate) fn select_preferred_base(
+    heads: &[String],
+    remotes: &[String],
+    stored: Option<&str>,
+    origin_head: Option<String>,
+) -> Option<String> {
+    let exists = |name: &str| heads.iter().chain(remotes).any(|reference| reference == name);
+    match stored {
+        Some(stored) if exists(stored) => Some(stored.to_string()),
+        _ => origin_head,
+    }
+}
+
 // Without a stored project base, a local project follows the branch the
 // origin remote names as its default (refs/remotes/origin/HEAD).
 pub(crate) async fn origin_head(path: &std::path::Path) -> Option<String> {
     // for-each-ref exits 0 with no output where the symref is absent, so a
     // project without origin/HEAD is not logged as a failed command.
     match run_git(path, &["for-each-ref", "refs/remotes/origin/HEAD", "--format=%(symref)"]).await {
-        Ok((0, stdout, _)) => std::str::from_utf8(&stdout)
-            .ok()
-            .map(str::trim)
-            .filter(|reference| !reference.is_empty())
-            .map(str::to_string),
+        Ok((0, stdout, _)) => parse_origin_head(&stdout),
         _ => None,
     }
 }
@@ -456,6 +471,11 @@ async fn refs_inventory_remote_with(
                 "--format=%(refname)".into(),
             ]),
             batch_fragment(vec!["remote".into()]),
+            batch_fragment(vec![
+                "for-each-ref".into(),
+                "refs/remotes/origin/HEAD".into(),
+                "--format=%(symref)".into(),
+            ]),
         ],
     )
     .await?;
@@ -464,7 +484,12 @@ async fn refs_inventory_remote_with(
         .ok(1)
         .map(|fragment| parse_remote_names(&fragment.stdout))
         .unwrap_or_default();
-    let primary = primary_branch_preferring(&heads, &remotes, stored.as_deref());
+    let origin_head = first
+        .ok(2)
+        .ok()
+        .and_then(|fragment| parse_origin_head(&fragment.stdout));
+    let preferred = select_preferred_base(&heads, &remotes, stored.as_deref(), origin_head);
+    let primary = primary_branch_preferring(&heads, &remotes, preferred.as_deref());
     let remote_base = target_ref.as_deref().and_then(|reference| {
         remote_default_ref(&remotes, &remote_names, reference, primary, stored.as_deref())
     });
@@ -737,7 +762,7 @@ fn parse_commit_detail(output: &[u8], sha: &str) -> Result<CommitDetail, Command
             "Git returned malformed commit data.",
         )
     };
-    let text = std::str::from_utf8(output).map_err(|_| malformed())?;
+    let text = String::from_utf8_lossy(output);
     let record = text.trim_end_matches('\n');
     let fields: Vec<&str> = record.splitn(6, '\0').collect();
     if fields.len() < 6 {
@@ -966,7 +991,7 @@ async fn commit_page_local(
             format!("--skip={skip}"),
             format!("--max-count={}", limit + 1),
             "--decorate=full".into(),
-            "--format=%H%x1f%s%x1f%an%x1f%aI%x1f%D%x1f%P%x1e".into(),
+            "--format=%H%x00%s%x00%an%x00%aI%x00%D%x00%P".into(),
             start_sha.clone(),
             "--".into(),
         ];
@@ -1069,7 +1094,7 @@ async fn commit_page_remote_with(
             format!("--skip={skip}"),
             format!("--max-count={}", limit + 1),
             "--decorate=full".into(),
-            "--format=%H%x1f%s%x1f%an%x1f%aI%x1f%D%x1f%P%x1e".into(),
+            "--format=%H%x00%s%x00%an%x00%aI%x00%D%x00%P".into(),
             rev.to_string(),
             "--".into(),
         ]
@@ -1862,9 +1887,7 @@ async fn review_patch_untracked_remote_with(
     {
         return Err(git_execution_error(&diff_batch.stderr));
     }
-    let text = String::from_utf8(diff_batch.fragments[1].stdout.clone()).map_err(|_| {
-        CommandError::new("git_output_malformed", "Git returned invalid patch text.")
-    })?;
+    let text = String::from_utf8_lossy(&diff_batch.fragments[1].stdout).into_owned();
     Ok(FilePatch { binary: false, text })
 }
 
@@ -1946,6 +1969,11 @@ async fn review_patch_local(
         run_git(&path, &args).await?
     };
     if !acceptable_diff_exit(exit_code, untracked) {
+        if !untracked {
+            if let Some(failure) = partial_clone_failure(&path, &git_args(&num_args)).await {
+                return Err(failure);
+            }
+        }
         return Err(git_execution_error(&stderr));
     }
     let (_, _, binary) = parse_numstat(&stdout)?;
@@ -1986,11 +2014,14 @@ async fn review_patch_local(
         run_git(&path, &args).await?
     };
     if !acceptable_diff_exit(exit_code, untracked) {
+        if !untracked {
+            if let Some(failure) = partial_clone_failure(&path, &git_args(&patch_args)).await {
+                return Err(failure);
+            }
+        }
         return Err(git_execution_error(&stderr));
     }
-    let text = String::from_utf8(stdout).map_err(|_| {
-        CommandError::new("git_output_malformed", "Git returned invalid patch text.")
-    })?;
+    let text = String::from_utf8_lossy(&stdout).into_owned();
     Ok(FilePatch {
         binary: false,
         text,
@@ -2078,66 +2109,71 @@ async fn review_patch_remote_with(
         ]));
         Some(slot)
     };
-    let first_batch = run_remote_batch_with(spawner, target, &first).await?;
-    // A missing endpoint must still fail as unresolvable_ref, base first
-    // exactly like the local resolution order.
-    if let (Some(slot), false) = (base_slot, empty_tree_base) {
-        fragment_sha(&first_batch, slot, &base)?;
-    }
-    if let Some(slot) = head_slot {
-        fragment_sha(&first_batch, slot, &head_ref)?;
-    }
-    let filter_overrides = if !committed_only {
-        // Exit 1 means no configured filters, mirroring the local read.
-        let filters: Vec<String> = match filters_slot {
-            Some(slot) => match first_batch.code(slot) {
-                1 => Vec::new(),
-                0 => parse_configured_filter_names(&first_batch.fragments[slot].stdout)?,
-                _ => return Err(git_execution_error(&first_batch.stderr)),
-            },
-            None => Vec::new(),
+    let (filter_overrides, base_sha) = if first.is_empty() {
+        (Vec::new(), String::new())
+    } else {
+        let first_batch = run_remote_batch_with(spawner, target, &first).await?;
+        // A missing endpoint must still fail as unresolvable_ref, base first
+        // exactly like the local resolution order.
+        if let (Some(slot), false) = (base_slot, empty_tree_base) {
+            fragment_sha(&first_batch, slot, &base)?;
+        }
+        if let Some(slot) = head_slot {
+            fragment_sha(&first_batch, slot, &head_ref)?;
+        }
+        let filter_overrides = if !committed_only {
+            // Exit 1 means no configured filters, mirroring the local read.
+            let filters: Vec<String> = match filters_slot {
+                Some(slot) => match first_batch.code(slot) {
+                    1 => Vec::new(),
+                    0 => parse_configured_filter_names(&first_batch.fragments[slot].stdout)?,
+                    _ => return Err(git_execution_error(&first_batch.stderr)),
+                },
+                None => Vec::new(),
+            };
+            let overrides = filter_override_args(&filters)?;
+            if !filters.is_empty() {
+                let mut payload = Vec::with_capacity(file.len() + 1);
+                payload.extend_from_slice(file.as_bytes());
+                payload.push(0);
+                let (exit_code, stdout, stderr) = run_remote_git_with_stdin_with(
+                    spawner,
+                    target,
+                    &[
+                        "check-attr".into(),
+                        "-z".into(),
+                        "--stdin".into(),
+                        "filter".into(),
+                    ],
+                    payload,
+                )
+                .await?;
+                if exit_code != 0 {
+                    return Err(git_execution_error(&stderr));
+                }
+                let applicable = parse_applicable_filter_paths(&stdout, &filters);
+                if !applicable.is_empty() {
+                    return Err(unsupported_filter_error());
+                }
+            }
+            overrides
+        } else {
+            Vec::new()
         };
-        let overrides = filter_override_args(&filters)?;
-        if !filters.is_empty() {
-            let mut payload = Vec::with_capacity(file.len() + 1);
-            payload.extend_from_slice(file.as_bytes());
-            payload.push(0);
-            let (exit_code, stdout, stderr) = run_remote_git_with_stdin_with(
-                spawner,
-                target,
-                &[
-                    "check-attr".into(),
-                    "-z".into(),
-                    "--stdin".into(),
-                    "filter".into(),
-                ],
-                payload,
-            )
-            .await?;
-            if exit_code != 0 {
-                return Err(git_execution_error(&stderr));
+        let base_sha = if empty_tree_base {
+            let fragment = first_batch.ok(base_slot.unwrap())?;
+            let sha = String::from_utf8_lossy(&fragment.stdout).trim().to_string();
+            if sha.is_empty() {
+                return Err(CommandError::new(
+                    "git_output_malformed",
+                    "Git returned no empty-tree hash.",
+                ));
             }
-            let applicable = parse_applicable_filter_paths(&stdout, &filters);
-            if !applicable.is_empty() {
-                return Err(unsupported_filter_error());
-            }
-        }
-        overrides
-    } else {
-        Vec::new()
-    };
-    let base_sha = if empty_tree_base {
-        let fragment = first_batch.ok(base_slot.unwrap())?;
-        let sha = String::from_utf8_lossy(&fragment.stdout).trim().to_string();
-        if sha.is_empty() {
-            return Err(CommandError::new(
-                "git_output_malformed",
-                "Git returned no empty-tree hash.",
-            ));
-        }
-        sha
-    } else {
-        String::new()
+            sha
+        } else {
+            String::new()
+        };
+        (filter_overrides, base_sha)
     };
     let range = if committed_only {
         if empty_tree_base {
@@ -2187,9 +2223,7 @@ async fn review_patch_remote_with(
         });
     }
     let patch_fragment = second.ok(1)?;
-    let text = String::from_utf8(patch_fragment.stdout.clone()).map_err(|_| {
-        CommandError::new("git_output_malformed", "Git returned invalid patch text.")
-    })?;
+    let text = String::from_utf8_lossy(&patch_fragment.stdout).into_owned();
     Ok(FilePatch {
         binary: false,
         text,
@@ -2213,6 +2247,9 @@ async fn read_committed_file(
 ) -> Result<Vec<u8>, CommandError> {
     let (exit_code, stdout, stderr) = run_git(root, &["ls-tree", "-z", rev, "--", file]).await?;
     if exit_code != 0 {
+        if let Some(failure) = partial_clone_tree_failure(root, rev, file).await {
+            return Err(failure);
+        }
         return Err(git_execution_error(&stderr));
     }
     let entry = stdout.split(|&byte| byte == 0).next().unwrap_or(&[]);
@@ -2230,6 +2267,9 @@ async fn read_committed_file(
     };
     let (exit_code, stdout, stderr) = run_git(root, &["cat-file", "blob", sha]).await?;
     if exit_code != 0 {
+        if let Some(failure) = partial_clone_blob_failure(root, sha).await {
+            return Err(failure);
+        }
         return Err(git_execution_error(&stderr));
     }
     Ok(stdout)
@@ -2360,9 +2400,7 @@ pub(crate) async fn review_file_content(
             text: String::new(),
         });
     }
-    let text = String::from_utf8(bytes).map_err(|_| {
-        CommandError::new("git_output_malformed", "Git returned invalid file text.")
-    })?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(FileContent {
         binary: false,
         text,
@@ -5105,6 +5143,7 @@ repo.to_str().unwrap().into(),
                 b"refs/heads/main\nrefs/remotes/team/origin/feature\n".to_vec(),
             ),
             (0, b"origin\nteam/origin\n".to_vec()),
+            (0, Vec::new()),
         ]]);
         let target = remote_target("/srv/repo");
         let inventory = refs_inventory_remote_with(
@@ -5537,7 +5576,7 @@ repo.to_str().unwrap().into(),
         let remote_repo = "dev@host.example:/srv/repo";
         seed_repo(&pool, remote_repo).await;
         let log_record = format!(
-            "{docs_sha}\x1fbranch docs\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1frefs/heads/docs\x1f\x1e\n"
+            "{docs_sha}\0branch docs\0A U Thor\02026-01-02T03:04:05+00:00\0refs/heads/docs\0\n"
         );
         let (page_spawner, page_scripts) = batch_fake_spawner(vec![
             vec![(0, format!("{docs_sha}\n").into_bytes())],
@@ -5596,8 +5635,8 @@ repo.to_str().unwrap().into(),
         let head_sha = "1".repeat(40);
         let base_sha = "2".repeat(40);
         let log_records = format!(
-            "{head_sha}\x1ffeature tip\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1fHEAD -> refs/heads/feature, HEAD, refs/heads/feature, tag: refs/tags/v1\x1f{base_sha}\x1e\n\
-             {base_sha}\x1fbase commit\x1fA U Thor\x1f2026-01-01T03:04:05+00:00\x1frefs/heads/main\x1f\x1e\n"
+            "{head_sha}\0feature tip\0A U Thor\02026-01-02T03:04:05+00:00\0HEAD -> refs/heads/feature, HEAD, refs/heads/feature, tag: refs/tags/v1\0{base_sha}\n\
+             {base_sha}\0base commit\0A U Thor\02026-01-01T03:04:05+00:00\0refs/heads/main\0\n"
         );
 
         // 1. Cold symbolic HEAD open with no `against`: 2 SSH calls (Batch 1
@@ -5860,7 +5899,7 @@ repo.to_str().unwrap().into(),
         .await
         .unwrap();
         let log_record = format!(
-            "{remote_sha}\x1fremote tip\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1fHEAD -> refs/heads/main, tag: refs/tags/v1\x1f\x1e\n"
+            "{remote_sha}\0remote tip\0A U Thor\02026-01-02T03:04:05+00:00\0HEAD -> refs/heads/main, tag: refs/tags/v1\0\n"
         );
         let (refresh_spawner, refresh_scripts) = batch_fake_spawner(vec![
             vec![(0, format!("{remote_sha}\nrefs/heads/main\n").into_bytes())],
@@ -6066,7 +6105,7 @@ repo.to_str().unwrap().into(),
         .await
         .unwrap();
         let live_record = format!(
-            "{live_remote_sha}\x1fremote live\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1frefs/heads/release\x1f\x1e\n"
+            "{live_remote_sha}\0remote live\0A U Thor\02026-01-02T03:04:05+00:00\0refs/heads/release\0\n"
         );
         let (live_spawner, live_scripts) = batch_fake_spawner(vec![vec![
             (0, format!("{live_remote_sha}\n").into_bytes()),
@@ -6146,5 +6185,365 @@ repo.to_str().unwrap().into(),
         assert!(remote_fallback.commits[0].refs.is_empty());
 
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_review_patch_skips_empty_first_batch_for_literal_sha_committed_scope() {
+        let target = remote_target("/srv/repo");
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (0, b"1\t0\ttracked.txt\0".to_vec()),
+            (0, b"+line\n".to_vec()),
+        ]]);
+        let patch = review_patch_remote_with(
+            &spawner,
+            &target,
+            "1".repeat(40),
+            "2".repeat(40),
+            true,
+            false,
+            "tracked.txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!patch.binary);
+        assert_eq!(patch.text, "+line\n");
+        let recorded = scripts.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].contains("'diff'"));
+    }
+
+    #[test]
+    fn parse_commit_detail_decodes_non_utf8_lossily() {
+        let sha = "a".repeat(40);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(sha.as_bytes());
+        raw.extend_from_slice(b"\0Ren\xe9 \xff\0Fri Jan 2 03:04:05 2026 +0000\0");
+        raw.extend_from_slice("b".repeat(40).as_bytes());
+        raw.extend_from_slice(b"\0caf\xe9 \xff\0body \xfe\n");
+        let detail = parse_commit_detail(&raw, &sha).unwrap();
+        assert_eq!(detail.sha, sha);
+        assert_eq!(detail.author, "Ren\u{FFFD} \u{FFFD}");
+        assert_eq!(detail.subject, "caf\u{FFFD} \u{FFFD}");
+        assert_eq!(detail.body, "body \u{FFFD}");
+    }
+
+    #[tokio::test]
+    async fn non_utf8_patches_and_file_content_decode_lossily_while_nul_stays_binary() {
+        let repo = test_repo("non-utf8-decode");
+        std::fs::write(repo.join("latin1.txt"), b"caf\xe9 \xff\n").unwrap();
+        std::fs::write(repo.join("bin.dat"), b"hdr\0\xff\n").unwrap();
+        test_git(&repo, &["add", "latin1.txt", "bin.dat"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "latin1\u{1f}and\u{1e}bin"]);
+        let base_sha = test_rev_parse(&repo, "HEAD");
+
+        std::fs::write(repo.join("latin1.txt"), b"caf\xe9 updated \xfe\n").unwrap();
+        std::fs::write(repo.join("bin.dat"), b"hdr\0\xfe\n").unwrap();
+
+        let local_patch = review_patch_local(
+            repo.clone(),
+            base_sha.clone(),
+            "HEAD".into(),
+            false,
+            false,
+            "latin1.txt".into(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!local_patch.binary);
+        assert!(local_patch.text.contains("caf\u{FFFD}"));
+        assert!(local_patch.text.contains('\u{FFFD}'));
+
+        let bin_patch = review_patch_local(
+            repo.clone(),
+            base_sha.clone(),
+            "HEAD".into(),
+            false,
+            false,
+            "bin.dat".into(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(bin_patch.binary);
+        assert!(bin_patch.text.is_empty());
+
+        let pool = test_pool().await;
+        let working_file = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha.clone(),
+            None,
+            false,
+            false,
+            "latin1.txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!working_file.binary);
+        assert_eq!(working_file.text, "caf\u{FFFD} updated \u{FFFD}\n");
+
+        let committed_file = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha.clone(),
+            Some(base_sha.clone()),
+            true,
+            false,
+            "latin1.txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!committed_file.binary);
+        assert_eq!(committed_file.text, "caf\u{FFFD} \u{FFFD}\n");
+
+        let bin_file = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha,
+            None,
+            false,
+            false,
+            "bin.dat".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(bin_file.binary);
+        assert!(bin_file.text.is_empty());
+
+        // Real git log with NUL-delimited fields preserves \x1f and \x1e in subjects.
+        let repo_str = repo.to_str().unwrap();
+        seed_repo(&pool, repo_str).await;
+        let page = commit_page(&pool, repo_str, repo_str.into(), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(page.commits[0].subject, "latin1\u{1f}and\u{1e}bin");
+
+        // Remote committed and untracked patches preserve raw invalid UTF-8 bytes
+        // through the fake spawner and decode lossily instead of failing.
+        let target = remote_target("/srv/repo");
+        let (spawner, _scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+                (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+            ],
+            vec![
+                (0, b"1\t1\tlatin1.txt\0".to_vec()),
+                (0, b"@@ -1 +1 @@\n-caf\xe9\n+caf\xe9 \xff\n".to_vec()),
+            ],
+        ]);
+        let remote_patch = review_patch_remote_with(
+            &spawner,
+            &target,
+            "refs/heads/main".into(),
+            "HEAD".into(),
+            true,
+            false,
+            "latin1.txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!remote_patch.binary);
+        assert_eq!(remote_patch.text, "@@ -1 +1 @@\n-caf\u{FFFD}\n+caf\u{FFFD} \u{FFFD}\n");
+
+        let (untracked_spawner, _scripts) = batch_fake_spawner(vec![
+            vec![(0, b"latin1.txt\0".to_vec())],
+            vec![
+                (1, b"1\t0\tlatin1.txt\0".to_vec()),
+                (1, b"@@ -0,0 +1 @@\n+caf\xe9 \xff\n".to_vec()),
+            ],
+        ]);
+        let untracked_patch =
+            review_patch_untracked_remote_with(&untracked_spawner, &target, "latin1.txt")
+                .await
+                .unwrap();
+        assert!(!untracked_patch.binary);
+        assert_eq!(untracked_patch.text, "@@ -0,0 +1 @@\n+caf\u{FFFD} \u{FFFD}\n");
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_clone_patch_and_committed_file_classify_missing_objects() {
+        let file_url = |path: &Path| {
+            let plain = crate::plain_path(path);
+            let normalized = plain.to_string_lossy().replace('\\', "/");
+            if normalized.starts_with('/') {
+                format!("file://{normalized}")
+            } else {
+                format!("file:///{normalized}")
+            }
+        };
+        let seed = test_repo("partial-clone-seed");
+        std::fs::write(seed.join("file.txt"), "v1\n").unwrap();
+        test_git(&seed, &["add", "file.txt"]);
+        test_git(&seed, &["commit", "--quiet", "-m", "v1"]);
+        let base_sha = test_rev_parse(&seed, "HEAD");
+        std::fs::write(seed.join("file.txt"), "v2\n").unwrap();
+        test_git(&seed, &["add", "file.txt"]);
+        test_git(&seed, &["commit", "--quiet", "-m", "v2"]);
+        let head_sha = test_rev_parse(&seed, "HEAD");
+
+        let origin = test_path("partial-clone-origin.git");
+        let bare = StdCommand::new("git")
+            .args(["clone", "--quiet", "--bare"])
+            .arg(&seed)
+            .arg(&origin)
+            .output()
+            .unwrap();
+        assert!(bare.status.success(), "{}", String::from_utf8_lossy(&bare.stderr));
+        test_git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        let origin_url = file_url(&origin);
+
+        // (a) Blobless partial clone: review_patch_local and read_committed_file
+        // classify missing blobs as partial_clone_content.
+        let blobless = test_path("partial-clone-blobless");
+        let cloned = StdCommand::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                "--filter=blob:none",
+                "--no-checkout",
+                &origin_url,
+            ])
+            .arg(&blobless)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        let patch_err = review_patch_local(
+            blobless.clone(),
+            base_sha.clone(),
+            head_sha.clone(),
+            true,
+            false,
+            "file.txt".into(),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(patch_err.code, "partial_clone_content");
+
+        let blob_err = read_committed_file(&blobless, &head_sha, "file.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(blob_err.code, "partial_clone_content");
+
+        // (b) Treeless partial clone: read_committed_file classifies missing
+        // tree on a valid commit as partial_clone_content.
+        let treeless = test_path("partial-clone-treeless");
+        let cloned = StdCommand::new("git")
+            .args([
+                "clone",
+                "--quiet",
+                "--filter=tree:0",
+                "--no-checkout",
+                &origin_url,
+            ])
+            .arg(&treeless)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        let tree_err = read_committed_file(&treeless, &head_sha, "file.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(tree_err.code, "partial_clone_content");
+
+        // (c) Negative assertions: nonexistent ref in promisor repo and failures
+        // in a non-promisor repo stay git_execution.
+        let bogus_promisor = read_committed_file(&treeless, "refs/heads/does-not-exist", "file.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(bogus_promisor.code, "git_execution");
+        let bogus_non_promisor = read_committed_file(&seed, "refs/heads/does-not-exist", "file.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(bogus_non_promisor.code, "git_execution");
+
+        let _ = std::fs::remove_dir_all(&seed);
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_dir_all(&blobless);
+        let _ = std::fs::remove_dir_all(&treeless);
+    }
+
+    #[tokio::test]
+    async fn refs_inventory_remote_uses_origin_head_and_prefers_stored_base() {
+        let target = remote_target("/srv/repo");
+        let refs_out = b"refs/heads/develop\nrefs/heads/feature\nrefs/remotes/origin/develop\n";
+
+        // No stored base: origin/HEAD selects refs/remotes/origin/develop in Batch 1.
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (0, refs_out.to_vec()),
+            (0, b"origin\n".to_vec()),
+            (0, b"refs/remotes/origin/develop\n".to_vec()),
+        ]]);
+        let inventory = refs_inventory_remote_with(&spawner, &target, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+        assert!(scripts.lock().unwrap()[0]
+            .contains("'for-each-ref' 'refs/remotes/origin/HEAD' '--format=%(symref)'"));
+        assert_eq!(
+            inventory.default_base.as_deref(),
+            Some("refs/remotes/origin/develop")
+        );
+
+        // Existing stored base wins over origin/HEAD.
+        let (spawner, _scripts) = batch_fake_spawner(vec![vec![
+            (0, refs_out.to_vec()),
+            (0, b"origin\n".to_vec()),
+            (0, b"refs/remotes/origin/develop\n".to_vec()),
+        ]]);
+        let inventory = refs_inventory_remote_with(
+            &spawner,
+            &target,
+            None,
+            None,
+            Some("refs/heads/feature".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            inventory.default_base.as_deref(),
+            Some("refs/heads/feature")
+        );
+
+        // Deleted stored base falls back to origin/HEAD.
+        let (spawner, _scripts) = batch_fake_spawner(vec![vec![
+            (0, refs_out.to_vec()),
+            (0, b"origin\n".to_vec()),
+            (0, b"refs/remotes/origin/develop\n".to_vec()),
+        ]]);
+        let inventory = refs_inventory_remote_with(
+            &spawner,
+            &target,
+            None,
+            None,
+            Some("refs/heads/gone".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            inventory.default_base.as_deref(),
+            Some("refs/remotes/origin/develop")
+        );
     }
 }
