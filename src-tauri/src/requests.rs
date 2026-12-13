@@ -145,13 +145,13 @@ fn validate_draft(draft: &RequestDraft) -> Result<(), CommandError> {
 // the name in place and claim-time validation checks current token names,
 // so only names that exist at create time are accepted.
 async fn validate_reviewers_exist(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     reviewers: &[String],
 ) -> Result<(), CommandError> {
     for reviewer in reviewers {
         let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_tokens WHERE name = ?")
             .bind(reviewer)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
         if known == 0 {
             return Err(invalid_request(format!(
@@ -216,17 +216,23 @@ const REQUEST_OPEN_ON_IDENTITY: &str = "SELECT id, repo_path, base_sha, target_k
      WHERE repo_path = ? AND base_sha = ? AND target_key = ? AND target_kind = ? \
        AND status IN ('requested', 'in_review') ORDER BY id";
 
-async fn load_request(pool: &SqlitePool, id: i64) -> Result<Option<ReviewRequest>, sqlx::Error> {
+async fn load_request<'e, E>(executor: E, id: i64) -> Result<Option<ReviewRequest>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query(REQUEST_BY_ID)
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?
         .map(|row| request_from_row(&row))
         .transpose()
 }
 
-async fn require_request(pool: &SqlitePool, id: i64) -> Result<ReviewRequest, CommandError> {
-    load_request(pool, id)
+async fn require_request<'e, E>(executor: E, id: i64) -> Result<ReviewRequest, CommandError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    load_request(executor, id)
         .await?
         .ok_or_else(unknown_request)
 }
@@ -252,32 +258,25 @@ fn fire_change(
     });
 }
 
-async fn set_status(pool: &SqlitePool, id: i64, status: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE review_requests SET status = ?, updated_at = ? WHERE id = ?")
-        .bind(status)
-        .bind(now_millis())
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 // A transition whose status precondition rides the UPDATE: two racing
 // writers cannot both apply, and the loser sees zero rows instead of
 // silently overwriting the winner.
-async fn set_status_guarded(
-    pool: &SqlitePool,
+async fn set_status_guarded<'e, E>(
+    executor: E,
     id: i64,
     expected: &str,
     status: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let result =
         sqlx::query("UPDATE review_requests SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
             .bind(status)
             .bind(now_millis())
             .bind(id)
             .bind(expected)
-            .execute(pool)
+            .execute(executor)
             .await?;
     Ok(result.rows_affected() > 0)
 }
@@ -291,36 +290,41 @@ fn requester_key(actor: &Actor) -> Option<i64> {
 
 // Event attribution: the engine knows only the acting token id, so the
 // name resolves at emission; human transitions carry their display name.
-async fn event_actor(
-    pool: &SqlitePool,
+async fn event_actor<'e, E>(
+    executor: E,
     actor: &Actor,
-) -> Result<(&'static str, String), sqlx::Error> {
+) -> Result<(&'static str, String), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     match actor {
         Actor::Human(name) => Ok((events::ACTOR_HUMAN, name.clone())),
         Actor::Agent(token_id) => {
             let name: Option<String> =
                 sqlx::query_scalar("SELECT name FROM agent_tokens WHERE id = ?")
                     .bind(token_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(executor)
                     .await?;
             Ok((events::ACTOR_AGENT, name.unwrap_or_else(|| "agent".to_string())))
         }
     }
 }
 
-// One event per successful lifecycle transition, written on the same
-// connection after the guarded UPDATE wins; a failed insert fails the
-// mutation, so narration never silently trails the store.
-async fn emit_request_event(
-    pool: &SqlitePool,
+// One event per successful lifecycle transition, written on the caller's
+// transaction so mutation and event commit atomically.
+async fn emit_request_event<'e, E>(
+    executor: E,
     kind: &'static str,
     request: &ReviewRequest,
     actor_kind: &'static str,
     actor_name: &str,
     summary: String,
-) -> Result<(), CommandError> {
+) -> Result<(), CommandError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     events::record_event(
-        pool,
+        executor,
         events::NewEvent {
             repo_path: request.repo_path.clone(),
             kind,
@@ -360,9 +364,13 @@ pub(crate) async fn create_request_in_pool(
     let base_sha = canonical_base_sha(base_sha);
     validate_identity(target_key, target_kind)?;
     validate_draft(draft)?;
-    validate_reviewers_exist(pool, &draft.reviewers).await?;
+    let lenses_json = json_array(&draft.lenses)?;
+    let reviewers_json = json_array(&draft.reviewers)?;
     let requester_token_id = requester_key(actor);
     let max_rounds = draft.max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS);
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    validate_reviewers_exist(&mut *tx, &draft.reviewers).await?;
 
     let same_head: Vec<ReviewRequest> = sqlx::query(REQUEST_SAME_HEAD)
         .bind(repo_path)
@@ -371,7 +379,7 @@ pub(crate) async fn create_request_in_pool(
         .bind(target_kind)
         .bind(requester_token_id)
         .bind(&draft.head_sha)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         .iter()
         .map(request_from_row)
@@ -383,21 +391,28 @@ pub(crate) async fn create_request_in_pool(
     {
         // A re-ask restates the ask; a field the caller omitted (empty
         // note, empty arrays, absent budget) keeps its stored value.
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE review_requests SET note = COALESCE(?, note), \
              lenses = COALESCE(NULLIF(?, '[]'), lenses), \
              reviewers = COALESCE(NULLIF(?, '[]'), reviewers), \
-             max_rounds = COALESCE(?, max_rounds), updated_at = ? WHERE id = ?",
+             max_rounds = COALESCE(?, max_rounds), updated_at = ? \
+             WHERE id = ? AND status IN ('requested', 'in_review')",
         )
         .bind(&draft.note)
-        .bind(json_array(&draft.lenses)?)
-        .bind(json_array(&draft.reviewers)?)
+        .bind(&lenses_json)
+        .bind(&reviewers_json)
         .bind(draft.max_rounds)
         .bind(now_millis())
         .bind(existing.id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        let updated = require_request(pool, existing.id).await?;
+        if result.rows_affected() == 0 {
+            return Err(invalid_transition(
+                "The review request changed state before the update could apply.",
+            ));
+        }
+        let updated = require_request(&mut *tx, existing.id).await?;
+        tx.commit().await?;
         fire_change(notify, &updated, None);
         return Ok(updated);
     }
@@ -427,7 +442,7 @@ pub(crate) async fn create_request_in_pool(
             .bind(target_key)
             .bind(target_kind)
             .bind(requester_token_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?
             .map(|row| request_from_row(&row))
             .transpose()?
@@ -437,22 +452,29 @@ pub(crate) async fn create_request_in_pool(
     if let Some(existing) = refreshable {
         // Same omission rule as the same-head refresh: omitted fields keep
         // their stored values; the head always moves.
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE review_requests SET note = COALESCE(?, note), head_sha = ?, \
              lenses = COALESCE(NULLIF(?, '[]'), lenses), \
              reviewers = COALESCE(NULLIF(?, '[]'), reviewers), \
-             max_rounds = COALESCE(?, max_rounds), updated_at = ? WHERE id = ?",
+             max_rounds = COALESCE(?, max_rounds), updated_at = ? \
+             WHERE id = ? AND status = 'requested' AND round = 0",
         )
         .bind(&draft.note)
         .bind(&draft.head_sha)
-        .bind(json_array(&draft.lenses)?)
-        .bind(json_array(&draft.reviewers)?)
+        .bind(&lenses_json)
+        .bind(&reviewers_json)
         .bind(draft.max_rounds)
         .bind(now_millis())
         .bind(existing.id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        let updated = require_request(pool, existing.id).await?;
+        if result.rows_affected() == 0 {
+            return Err(invalid_transition(
+                "The review request changed state before it could be refreshed.",
+            ));
+        }
+        let updated = require_request(&mut *tx, existing.id).await?;
+        tx.commit().await?;
         fire_change(notify, &updated, None);
         return Ok(updated);
     }
@@ -471,18 +493,18 @@ pub(crate) async fn create_request_in_pool(
     .bind(requester_token_id)
     .bind(REQUESTED)
     .bind(draft.note.as_deref().unwrap_or(""))
-    .bind(json_array(&draft.lenses)?)
-    .bind(json_array(&draft.reviewers)?)
+    .bind(&lenses_json)
+    .bind(&reviewers_json)
     .bind(max_rounds)
     .bind(Some(&draft.head_sha))
     .bind(now)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    let created = require_request(pool, result.last_insert_rowid()).await?;
-    let (actor_kind, actor_name) = event_actor(pool, actor).await?;
+    let created = require_request(&mut *tx, result.last_insert_rowid()).await?;
+    let (actor_kind, actor_name) = event_actor(&mut *tx, actor).await?;
     emit_request_event(
-        pool,
+        &mut *tx,
         events::REQUEST_CREATED,
         &created,
         actor_kind,
@@ -490,6 +512,7 @@ pub(crate) async fn create_request_in_pool(
         format!("review requested by {actor_name}"),
     )
     .await?;
+    tx.commit().await?;
     fire_change(notify, &created, Some(events::REQUEST_CREATED));
     Ok(created)
 }
@@ -527,6 +550,7 @@ pub(crate) async fn announce_review_in_pool(
     }
     let requester_token_id = requester_key(actor);
 
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let same_head: Vec<ReviewRequest> = sqlx::query(REQUEST_SAME_HEAD)
         .bind(repo_path)
         .bind(base_sha)
@@ -534,7 +558,7 @@ pub(crate) async fn announce_review_in_pool(
         .bind(target_kind)
         .bind(requester_token_id)
         .bind(head_sha)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         .iter()
         .map(request_from_row)
@@ -546,17 +570,23 @@ pub(crate) async fn announce_review_in_pool(
     {
         // The announce restates the ask; an absent note keeps the stored
         // one. The dedup update narrates nothing, like create's.
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE review_requests SET note = COALESCE(?, note), status = ?, \
-             updated_at = ? WHERE id = ?",
+             updated_at = ? WHERE id = ? AND status IN ('requested', 'in_review')",
         )
         .bind(note)
         .bind(IN_REVIEW)
         .bind(now_millis())
         .bind(existing.id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        let updated = require_request(pool, existing.id).await?;
+        if result.rows_affected() == 0 {
+            return Err(invalid_transition(
+                "The review request changed state before the announce could apply.",
+            ));
+        }
+        let updated = require_request(&mut *tx, existing.id).await?;
+        tx.commit().await?;
         fire_change(notify, &updated, None);
         return Ok(updated);
     }
@@ -586,7 +616,7 @@ pub(crate) async fn announce_review_in_pool(
             .bind(target_key)
             .bind(target_kind)
             .bind(requester_token_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?
             .map(|row| request_from_row(&row))
             .transpose()?
@@ -596,21 +626,26 @@ pub(crate) async fn announce_review_in_pool(
     if let Some(existing) = refreshable {
         // Same omission rule as create's refresh: an absent note keeps the
         // stored one; the head always moves.
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE review_requests SET note = COALESCE(?, note), head_sha = ?, \
-             status = ?, updated_at = ? WHERE id = ?",
+             status = ?, updated_at = ? WHERE id = ? AND status = 'requested' AND round = 0",
         )
         .bind(note)
         .bind(head_sha)
         .bind(IN_REVIEW)
         .bind(now_millis())
         .bind(existing.id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        let updated = require_request(pool, existing.id).await?;
-        let (actor_kind, actor_name) = event_actor(pool, actor).await?;
+        if result.rows_affected() == 0 {
+            return Err(invalid_transition(
+                "The review request changed state before it could be refreshed.",
+            ));
+        }
+        let updated = require_request(&mut *tx, existing.id).await?;
+        let (actor_kind, actor_name) = event_actor(&mut *tx, actor).await?;
         emit_request_event(
-            pool,
+            &mut *tx,
             events::REVIEW_ANNOUNCED,
             &updated,
             actor_kind,
@@ -618,6 +653,7 @@ pub(crate) async fn announce_review_in_pool(
             format!("announced by {actor_name}"),
         )
         .await?;
+        tx.commit().await?;
         fire_change(notify, &updated, Some(events::REVIEW_ANNOUNCED));
         return Ok(updated);
     }
@@ -640,12 +676,12 @@ pub(crate) async fn announce_review_in_pool(
     .bind(Some(head_sha))
     .bind(now)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    let created = require_request(pool, result.last_insert_rowid()).await?;
-    let (actor_kind, actor_name) = event_actor(pool, actor).await?;
+    let created = require_request(&mut *tx, result.last_insert_rowid()).await?;
+    let (actor_kind, actor_name) = event_actor(&mut *tx, actor).await?;
     emit_request_event(
-        pool,
+        &mut *tx,
         events::REVIEW_ANNOUNCED,
         &created,
         actor_kind,
@@ -653,6 +689,7 @@ pub(crate) async fn announce_review_in_pool(
         format!("announced by {actor_name}"),
     )
     .await?;
+    tx.commit().await?;
     fire_change(notify, &created, Some(events::REVIEW_ANNOUNCED));
     Ok(created)
 }
@@ -666,7 +703,8 @@ pub(crate) async fn claim_request_in_pool(
     actor: &Actor,
     notify: &RequestChangeSink,
 ) -> Result<ReviewRequest, CommandError> {
-    let request = require_request(pool, request_id).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let request = require_request(&mut *tx, request_id).await?;
     if request.status != REQUESTED {
         return Err(invalid_transition("Only a requested review can be claimed."));
     }
@@ -682,7 +720,7 @@ pub(crate) async fn claim_request_in_pool(
         let name: Option<String> =
             sqlx::query_scalar("SELECT name FROM agent_tokens WHERE id = ?")
                 .bind(token_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
         let named = name
             .as_deref()
@@ -694,13 +732,13 @@ pub(crate) async fn claim_request_in_pool(
             )));
         }
     }
-    if !set_status_guarded(pool, request.id, REQUESTED, IN_REVIEW).await? {
+    if !set_status_guarded(&mut *tx, request.id, REQUESTED, IN_REVIEW).await? {
         return Err(invalid_transition("Only a requested review can be claimed."));
     }
-    let claimed = require_request(pool, request.id).await?;
-    let (actor_kind, actor_name) = event_actor(pool, actor).await?;
+    let claimed = require_request(&mut *tx, request.id).await?;
+    let (actor_kind, actor_name) = event_actor(&mut *tx, actor).await?;
     emit_request_event(
-        pool,
+        &mut *tx,
         events::REQUEST_CLAIMED,
         &claimed,
         actor_kind,
@@ -708,6 +746,7 @@ pub(crate) async fn claim_request_in_pool(
         format!("claimed by {actor_name}"),
     )
     .await?;
+    tx.commit().await?;
     fire_change(notify, &claimed, Some(events::REQUEST_CLAIMED));
     Ok(claimed)
 }
@@ -724,7 +763,8 @@ pub(crate) async fn set_request_verdict_in_pool(
     actor: &Actor,
     notify: &RequestChangeSink,
 ) -> Result<ReviewRequest, CommandError> {
-    let request = require_request(pool, request_id).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let request = require_request(&mut *tx, request_id).await?;
     if request.status != IN_REVIEW {
         let verdict = if approve { "approved" } else { "sent back" };
         return Err(invalid_transition(format!(
@@ -733,16 +773,16 @@ pub(crate) async fn set_request_verdict_in_pool(
         )));
     }
     let status = if approve { APPROVED } else { CHANGES_REQUESTED };
-    if !set_status_guarded(pool, request.id, IN_REVIEW, status).await? {
+    if !set_status_guarded(&mut *tx, request.id, IN_REVIEW, status).await? {
         return Err(invalid_transition(
             "The review already reached a verdict in this round.",
         ));
     }
-    let updated = require_request(pool, request.id).await?;
-    let (actor_kind, actor_name) = event_actor(pool, actor).await?;
+    let updated = require_request(&mut *tx, request.id).await?;
+    let (actor_kind, actor_name) = event_actor(&mut *tx, actor).await?;
     let verdict = if approve { "approved" } else { "changes requested" };
     emit_request_event(
-        pool,
+        &mut *tx,
         events::REQUEST_VERDICT,
         &updated,
         actor_kind,
@@ -750,6 +790,7 @@ pub(crate) async fn set_request_verdict_in_pool(
         format!("{verdict} by {actor_name}"),
     )
     .await?;
+    tx.commit().await?;
     fire_change(notify, &updated, Some(events::REQUEST_VERDICT));
     Ok(updated)
 }
@@ -762,7 +803,8 @@ pub(crate) async fn withdraw_request_in_pool(
     actor: &Actor,
     notify: &RequestChangeSink,
 ) -> Result<ReviewRequest, CommandError> {
-    let request = require_request(pool, request_id).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let request = require_request(&mut *tx, request_id).await?;
     if matches!(request.status.as_str(), APPROVED | WITHDRAWN) {
         return Err(invalid_transition(
             "An approved or withdrawn review is settled and cannot be withdrawn.",
@@ -777,11 +819,24 @@ pub(crate) async fn withdraw_request_in_pool(
             "Only the requester (or a human) can withdraw a review request.",
         ));
     }
-    set_status(pool, request.id, WITHDRAWN).await?;
-    let withdrawn = require_request(pool, request.id).await?;
-    let (actor_kind, actor_name) = event_actor(pool, actor).await?;
+    let result = sqlx::query(
+        "UPDATE review_requests SET status = ?, updated_at = ? \
+         WHERE id = ? AND status NOT IN ('approved', 'withdrawn')",
+    )
+    .bind(WITHDRAWN)
+    .bind(now_millis())
+    .bind(request.id)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(invalid_transition(
+            "An approved or withdrawn review is settled and cannot be withdrawn.",
+        ));
+    }
+    let withdrawn = require_request(&mut *tx, request.id).await?;
+    let (actor_kind, actor_name) = event_actor(&mut *tx, actor).await?;
     emit_request_event(
-        pool,
+        &mut *tx,
         events::REQUEST_WITHDRAWN,
         &withdrawn,
         actor_kind,
@@ -789,6 +844,7 @@ pub(crate) async fn withdraw_request_in_pool(
         format!("withdrawn by {actor_name}"),
     )
     .await?;
+    tx.commit().await?;
     fire_change(notify, &withdrawn, Some(events::REQUEST_WITHDRAWN));
     Ok(withdrawn)
 }
@@ -812,7 +868,8 @@ pub(crate) async fn re_request_in_pool(
     if let Some(note) = note {
         validate_request_note(note)?;
     }
-    let request = require_request(pool, request_id).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let request = require_request(&mut *tx, request_id).await?;
     if request.status != CHANGES_REQUESTED {
         return Err(invalid_transition(
             "Only a review with requested changes can be re-requested.",
@@ -852,17 +909,17 @@ pub(crate) async fn re_request_in_pool(
     .bind(now_millis())
     .bind(request.id)
     .bind(CHANGES_REQUESTED)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {
         return Err(invalid_transition(
             "Only a review with requested changes can be re-requested.",
         ));
     }
-    let updated = require_request(pool, request.id).await?;
-    let (actor_kind, actor_name) = event_actor(pool, actor).await?;
+    let updated = require_request(&mut *tx, request.id).await?;
+    let (actor_kind, actor_name) = event_actor(&mut *tx, actor).await?;
     emit_request_event(
-        pool,
+        &mut *tx,
         events::REQUEST_RE_REQUESTED,
         &updated,
         actor_kind,
@@ -870,6 +927,7 @@ pub(crate) async fn re_request_in_pool(
         format!("re-requested by {actor_name}"),
     )
     .await?;
+    tx.commit().await?;
     fire_change(notify, &updated, Some(events::REQUEST_RE_REQUESTED));
     Ok(updated)
 }
@@ -896,17 +954,19 @@ pub(crate) async fn observe_submission_in_pool(
     notify: &RequestChangeSink,
 ) -> Result<(), CommandError> {
     let base_sha = canonical_base_sha(base_sha);
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let open: Vec<ReviewRequest> = sqlx::query(REQUEST_OPEN_ON_IDENTITY)
         .bind(repo_path)
         .bind(base_sha)
         .bind(target_key)
         .bind(target_kind)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         .iter()
         .map(request_from_row)
         .collect::<Result<Vec<_>, _>>()?;
     let status = if blocking { CHANGES_REQUESTED } else { APPROVED };
+    let mut transitioned = Vec::new();
     for mut request in open {
         if let Some(submitter) = submitter_token_id {
             if request.status == REQUESTED && request.requester_token_id == Some(submitter) {
@@ -915,13 +975,17 @@ pub(crate) async fn observe_submission_in_pool(
         }
         // A lost race means another writer advanced the request first;
         // first-writer-wins is the sticky-verdict rule, not a failure.
-        if !set_status_guarded(pool, request.id, &request.status, status).await? {
+        if !set_status_guarded(&mut *tx, request.id, &request.status, status).await? {
             continue;
         }
         request.status = status.to_string();
-        // The delivery's own narration rides the ingest's
-        // submission_delivered event; the settle pushes without one.
-        fire_change(notify, &request, None);
+        transitioned.push(request);
+    }
+    tx.commit().await?;
+    // The delivery's own narration rides the ingest's
+    // submission_delivered event; the settle pushes without one.
+    for request in &transitioned {
+        fire_change(notify, request, None);
     }
     Ok(())
 }
@@ -3635,5 +3699,93 @@ mod tests {
         assert_eq!(open.last_activity_actor, "reviewer");
         assert!(open.last_activity_at > get(&pool, request.id).await.updated_at);
         assert_eq!(open.open_thread_count, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_withdraw_and_verdict_settle_once() {
+        let temp = crate::testutil::TempPool::new("requests-concurrent-withdraw", 4).await;
+        let pool = &temp.pool;
+        seed_repo(pool, REPO).await;
+        let requester = Actor::Agent(agent_token(pool, "coder-bot").await);
+        let reviewer = Actor::Agent(agent_token(pool, "reviewer-bot").await);
+        let notify = noop_notify();
+
+        for round in 0..8 {
+            let base = format!("base-w-{round}");
+            let head = format!("head-w-{round}");
+            let req = create_request_in_pool(
+                pool, REPO, &base, KEY, KIND, &draft(&head), &requester, &notify,
+            )
+            .await
+            .unwrap();
+            claim_request_in_pool(pool, req.id, &reviewer, &notify).await.unwrap();
+
+            let (w_res, v_res) = tokio::join!(
+                withdraw_request_in_pool(pool, req.id, &requester, &notify),
+                set_request_verdict_in_pool(pool, req.id, true, &reviewer, &notify),
+            );
+            let ok_count = usize::from(w_res.is_ok()) + usize::from(v_res.is_ok());
+            assert_eq!(ok_count, 1, "round {round}: w={w_res:?}, v={v_res:?}");
+            let err = w_res.as_ref().err().or_else(|| v_res.as_ref().err()).unwrap();
+            assert_eq!(err.code, "invalid_transition");
+
+            let settled = get(pool, req.id).await;
+            let expected_status = if w_res.is_ok() { WITHDRAWN } else { APPROVED };
+            assert_eq!(settled.status, expected_status);
+            let settle_events: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM events \
+                 WHERE request_id = ? AND kind IN ('request_withdrawn', 'request_verdict')",
+            )
+            .bind(req.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(settle_events, 1, "round {round}: settled row was double-narrated");
+        }
+        temp.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_announce_and_verdict_never_resurrect_settled_row() {
+        let temp = crate::testutil::TempPool::new("requests-concurrent-announce", 4).await;
+        let pool = &temp.pool;
+        seed_repo(pool, REPO).await;
+        let requester = Actor::Agent(agent_token(pool, "coder-bot").await);
+        let reviewer = Actor::Agent(agent_token(pool, "reviewer-bot").await);
+        let notify = noop_notify();
+
+        for round in 0..8 {
+            let base = format!("base-a-{round}");
+            let head = format!("head-a-{round}");
+            let req = announce_review_in_pool(
+                pool, REPO, &base, KEY, KIND, &head, Some("start"), &requester, &notify,
+            )
+            .await
+            .unwrap();
+
+            let (a_res, v_res) = tokio::join!(
+                announce_review_in_pool(
+                    pool, REPO, &base, KEY, KIND, &head, Some("re-announce"), &requester, &notify,
+                ),
+                set_request_verdict_in_pool(pool, req.id, false, &reviewer, &notify),
+            );
+            // Verdict must succeed (the row started in_review). If announce ran
+            // first it updated in place; if verdict ran first announce must see
+            // changes_requested (invalid_request) or invalid_transition, never
+            // resurrecting the row back to in_review.
+            assert!(v_res.is_ok(), "round {round}: verdict failed unexpectedly: {v_res:?}");
+            let final_row = get(pool, req.id).await;
+            assert_eq!(
+                final_row.status, CHANGES_REQUESTED,
+                "round {round}: settled row resurrected (a_res={a_res:?})"
+            );
+            if let Err(err) = a_res {
+                assert!(
+                    err.code == "invalid_request" || err.code == "invalid_transition",
+                    "round {round}: unexpected announce error {err:?}"
+                );
+            }
+        }
+        temp.close().await;
     }
 }

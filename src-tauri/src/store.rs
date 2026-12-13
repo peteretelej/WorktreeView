@@ -208,25 +208,31 @@ pub(crate) fn now_millis() -> i64 {
         .as_millis() as i64
 }
 
-async fn upsert_repo(
-    pool: &SqlitePool,
+async fn upsert_repo<'e, E>(
+    executor: E,
     path: &str,
     name: &str,
     clock: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, ?, MAX(?, COALESCE((SELECT MAX(last_opened_at) + 1 FROM repos), ?)), ?) ON CONFLICT(path) DO UPDATE SET name = excluded.name, last_opened_at = excluded.last_opened_at").bind(path).bind(name).bind(clock).bind(clock).bind(clock).execute(pool).await?;
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query("INSERT INTO repos (path, name, last_opened_at, created_at) VALUES (?, ?, MAX(?, COALESCE((SELECT MAX(last_opened_at) + 1 FROM repos), ?)), ?) ON CONFLICT(path) DO UPDATE SET name = excluded.name, last_opened_at = excluded.last_opened_at").bind(path).bind(name).bind(clock).bind(clock).bind(clock).execute(executor).await?;
     Ok(())
 }
 
 // The remote twin of upsert_repo: the row is marked remote so every layer
 // classifies it without re-parsing the identity string.
-async fn upsert_remote_repo(
-    pool: &SqlitePool,
+async fn upsert_remote_repo<'e, E>(
+    executor: E,
     path: &str,
     name: &str,
     clock: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO repos (path, name, remote, last_opened_at, created_at) VALUES (?, ?, 1, MAX(?, COALESCE((SELECT MAX(last_opened_at) + 1 FROM repos), ?)), ?) ON CONFLICT(path) DO UPDATE SET name = excluded.name, last_opened_at = excluded.last_opened_at, remote = 1").bind(path).bind(name).bind(clock).bind(clock).bind(clock).execute(pool).await?;
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query("INSERT INTO repos (path, name, remote, last_opened_at, created_at) VALUES (?, ?, 1, MAX(?, COALESCE((SELECT MAX(last_opened_at) + 1 FROM repos), ?)), ?) ON CONFLICT(path) DO UPDATE SET name = excluded.name, last_opened_at = excluded.last_opened_at, remote = 1").bind(path).bind(name).bind(clock).bind(clock).bind(clock).execute(executor).await?;
     Ok(())
 }
 
@@ -282,12 +288,15 @@ pub(crate) async fn list_repo_rows_in_pool(pool: &SqlitePool) -> Result<Vec<Repo
 }
 
 // Older versions stored Windows verbatim paths (\\?\C:\...) on open; move
-// them to plain paths so the UI shows what the user selected. A plain-path
-// row wins if both forms already exist. Remote rows are never touched:
-// their POSIX identity strings must survive byte-for-byte.
+// them to plain paths atomically so every repo-scoped table survives and
+// the UI shows what the user selected. A plain-path row wins if both forms
+// already exist, with colliding review submissions and comments re-parented
+// onto it. Remote rows are never touched: their POSIX identity strings must
+// survive byte-for-byte.
 pub(crate) async fn normalize_stored_paths(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM repos WHERE remote = 0")
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
     for path in paths {
         let simplified = plain_path(Path::new(&path));
@@ -303,15 +312,118 @@ pub(crate) async fn normalize_stored_paths(pool: &SqlitePool) -> Result<(), sqlx
         )
         .bind(simplified)
         .bind(&path)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-        crate::cache::carry_repo_path(pool, &path, simplified).await?;
-        crate::retrospection::carry_repo_path(pool, &path, simplified).await?;
+        crate::cache::carry_repo_path(&mut *tx, &path, simplified).await?;
+        crate::retrospection::carry_repo_path(&mut *tx, &path, simplified).await?;
+
+        let reviews: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT id, base_sha, target_key, target_kind FROM reviews WHERE repo_path = ?",
+        )
+        .bind(&path)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (review_id, base_sha, target_key, target_kind) in reviews {
+            let new_target_key = if target_kind == "worktree" {
+                plain_path(Path::new(&target_key)).to_string_lossy().into_owned()
+            } else {
+                target_key
+            };
+            let existing_id: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM reviews \
+                 WHERE repo_path = ?1 AND base_sha = ?2 AND target_key = ?3 AND target_kind = ?4",
+            )
+            .bind(simplified)
+            .bind(&base_sha)
+            .bind(&new_target_key)
+            .bind(&target_kind)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(existing_id) = existing_id {
+                sqlx::query("UPDATE submissions SET review_id = ?1 WHERE review_id = ?2")
+                    .bind(existing_id)
+                    .bind(review_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("UPDATE comments SET review_id = ?1 WHERE review_id = ?2")
+                    .bind(existing_id)
+                    .bind(review_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM reviews WHERE id = ?")
+                    .bind(review_id)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                sqlx::query("UPDATE reviews SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
+                    .bind(simplified)
+                    .bind(&new_target_key)
+                    .bind(review_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        let requests: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT id, target_key, target_kind FROM review_requests WHERE repo_path = ?",
+        )
+        .bind(&path)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (request_id, target_key, target_kind) in requests {
+            let new_target_key = if target_kind == "worktree" {
+                plain_path(Path::new(&target_key)).to_string_lossy().into_owned()
+            } else {
+                target_key
+            };
+            sqlx::query("UPDATE review_requests SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
+                .bind(simplified)
+                .bind(&new_target_key)
+                .bind(request_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO repo_default_base (repo_path, branch) \
+             SELECT ?1, branch FROM repo_default_base WHERE repo_path = ?2",
+        )
+        .bind(simplified)
+        .bind(&path)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM repo_default_base WHERE repo_path = ?")
+            .bind(&path)
+            .execute(&mut *tx)
+            .await?;
+
+        let events: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, target_key, target_kind FROM events WHERE repo_path = ?",
+        )
+        .bind(&path)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (event_id, target_key, target_kind) in events {
+            let new_target_key = match (target_kind.as_deref(), target_key) {
+                (Some("worktree"), Some(key)) => {
+                    Some(plain_path(Path::new(&key)).to_string_lossy().into_owned())
+                }
+                (_, other) => other,
+            };
+            sqlx::query("UPDATE events SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
+                .bind(simplified)
+                .bind(new_target_key)
+                .bind(event_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
         sqlx::query("DELETE FROM repos WHERE path = ?")
             .bind(&path)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -326,7 +438,12 @@ pub(crate) async fn remove_repo_in_pool(pool: &SqlitePool, path: &str) -> Result
     Ok(())
 }
 
-pub(crate) async fn open_repo_path(path: &str, pool: &SqlitePool) -> Result<Repo, CommandError> {
+pub(crate) async fn open_repo_path_as(
+    path: &str,
+    pool: &SqlitePool,
+    actor_kind: &'static str,
+    actor_name: &str,
+) -> Result<Repo, CommandError> {
     let canonical = canonical_path(path)?;
     ensure_work_tree(&canonical).await?;
     let path = canonical.to_str().ok_or_else(|| {
@@ -339,16 +456,17 @@ pub(crate) async fn open_repo_path(path: &str, pool: &SqlitePool) -> Result<Repo
             CommandError::new("invalid_path", "The selected folder has no valid name.")
         })?;
     // Only a genuinely new registry row narrates: re-opening an existing
-    // repository refreshes it in place, and no add happened. The failed
-    // insert fails the open, so the narration never trails the store.
+    // repository refreshes it in place, and no add happened. BEGIN IMMEDIATE
+    // keeps the existence check, upsert, and REPO_ADDED event atomic.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos WHERE path = ?")
         .bind(path)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
-    upsert_repo(pool, path, name, now_millis()).await?;
+    upsert_repo(&mut *tx, path, name, now_millis()).await?;
     if existing == 0 {
         events::record_event(
-            pool,
+            &mut *tx,
             events::NewEvent {
                 repo_path: path.to_string(),
                 kind: events::REPO_ADDED,
@@ -357,23 +475,29 @@ pub(crate) async fn open_repo_path(path: &str, pool: &SqlitePool) -> Result<Repo
                 target_kind: None,
                 request_id: None,
                 comment_id: None,
-                actor_kind: events::ACTOR_HUMAN,
-                actor_name: "human".to_string(),
+                actor_kind,
+                actor_name: actor_name.to_string(),
                 summary: "repo added".to_string(),
             },
         )
         .await?;
     }
-    let pinned_at = sqlx::query_scalar::<_, Option<i64>>("SELECT pinned_at FROM repos WHERE path = ?")
-        .bind(path)
-        .fetch_one(pool)
-        .await?;
+    let pinned_at =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT pinned_at FROM repos WHERE path = ?")
+            .bind(path)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
     Ok(Repo {
         path: path.into(),
         name: name.into(),
         worktrees: Vec::new(),
         pinned_at,
     })
+}
+
+pub(crate) async fn open_repo_path(path: &str, pool: &SqlitePool) -> Result<Repo, CommandError> {
+    open_repo_path_as(path, pool, events::ACTOR_HUMAN, "you").await
 }
 
 // The remote open: identity normalization and host-side validation replace
@@ -383,20 +507,23 @@ pub(crate) async fn open_repo_path(path: &str, pool: &SqlitePool) -> Result<Repo
 pub(crate) async fn open_remote_repo_path(
     pool: &SqlitePool,
     target: &RemoteTarget,
+    actor_kind: &'static str,
+    actor_name: &str,
 ) -> Result<Repo, CommandError> {
     validate_work_tree(target).await?;
     let identity = target.identity();
     let name = target.name();
     // Only a genuinely new registry row narrates: re-opening an existing
     // repository refreshes it in place, and no add happened.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos WHERE path = ?")
         .bind(&identity)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
-    upsert_remote_repo(pool, &identity, name, now_millis()).await?;
+    upsert_remote_repo(&mut *tx, &identity, name, now_millis()).await?;
     if existing == 0 {
         events::record_event(
-            pool,
+            &mut *tx,
             events::NewEvent {
                 repo_path: identity.clone(),
                 kind: events::REPO_ADDED,
@@ -405,8 +532,8 @@ pub(crate) async fn open_remote_repo_path(
                 target_kind: None,
                 request_id: None,
                 comment_id: None,
-                actor_kind: events::ACTOR_HUMAN,
-                actor_name: "human".to_string(),
+                actor_kind,
+                actor_name: actor_name.to_string(),
                 summary: "repo added".to_string(),
             },
         )
@@ -415,8 +542,9 @@ pub(crate) async fn open_remote_repo_path(
     let pinned_at =
         sqlx::query_scalar::<_, Option<i64>>("SELECT pinned_at FROM repos WHERE path = ?")
             .bind(&identity)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
+    tx.commit().await?;
     Ok(Repo {
         path: identity,
         name: name.into(),
@@ -1454,6 +1582,232 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn normalization_carries_all_repo_scoped_tables_and_preserves_posix_backslashes() {
+        let pool = test_pool().await;
+        let verbatim = r"\\?\C:\demo";
+        let plain = r"C:\demo";
+        let posix_backslash = r"/tmp/a\b";
+
+        sqlx::query(
+            "INSERT INTO repos (path, name, last_opened_at, created_at, pinned_at) \
+             VALUES (?, 'demo', 50, 40, 7), (?, 'demo', 60, 30, NULL), (?, 'posix', 70, 20, NULL)",
+        )
+        .bind(verbatim)
+        .bind(plain)
+        .bind(posix_backslash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let sha_unique = "a".repeat(40);
+        let sha_collide = "b".repeat(40);
+        let commits = [crate::git::CommitInfo {
+            sha: sha_unique.clone(),
+            subject: "carried".into(),
+            author: "A U Thor".into(),
+            date: "2026-01-02T03:04:05+00:00".into(),
+            refs: Vec::new(),
+            parents: Vec::new(),
+            default_base_ancestor: false,
+        }];
+        crate::cache::store_log_page(&pool, verbatim, &sha_unique, "", 0, 1, &commits, false).await;
+        crate::retrospection::record_surface_open(
+            &pool,
+            verbatim,
+            "branch",
+            "refs/heads/main",
+            "main",
+            "refs/heads/main",
+            &sha_unique,
+        )
+        .await;
+
+        // Unique verbatim review (worktree target_key) and colliding review
+        // (already present under the plain path).
+        let unique_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, ?, 'worktree', 10) RETURNING id",
+        )
+        .bind(verbatim)
+        .bind(&sha_unique)
+        .bind(verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let colliding_verbatim_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, ?, 'worktree', 11) RETURNING id",
+        )
+        .bind(verbatim)
+        .bind(&sha_collide)
+        .bind(verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let colliding_plain_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, ?, 'worktree', 12) RETURNING id",
+        )
+        .bind(plain)
+        .bind(&sha_collide)
+        .bind(plain)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO submissions (review_id, agent_name, agent_model, sections_json, created_at) \
+             VALUES (?, 'a1', 'm1', '{}', 1), (?, 'a2', 'm2', '{}', 2), (?, 'a3', 'm3', '{}', 3)",
+        )
+        .bind(unique_review_id)
+        .bind(colliding_verbatim_review_id)
+        .bind(colliding_plain_review_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let comment_unique: i64 = sqlx::query_scalar(
+            "INSERT INTO comments (review_id, author_kind, author_name, body, created_at) \
+             VALUES (?, 'human', 'you', 'unique note', 1) RETURNING id",
+        )
+        .bind(unique_review_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let comment_colliding: i64 = sqlx::query_scalar(
+            "INSERT INTO comments (review_id, author_kind, author_name, body, created_at) \
+             VALUES (?, 'human', 'you', 'colliding verbatim note', 2) RETURNING id",
+        )
+        .bind(colliding_verbatim_review_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO comments (review_id, author_kind, author_name, body, created_at) \
+             VALUES (?, 'human', 'you', 'colliding plain note', 3)",
+        )
+        .bind(colliding_plain_review_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let request_id: i64 = sqlx::query_scalar(
+            "INSERT INTO review_requests \
+             (repo_path, base_sha, target_key, target_kind, status, note, lenses, reviewers, max_rounds, round, created_at, updated_at) \
+             VALUES (?, ?, ?, 'worktree', 'requested', 'n', '[]', '[]', 2, 0, 1, 1) RETURNING id",
+        )
+        .bind(verbatim)
+        .bind(&sha_unique)
+        .bind(verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO repo_default_base (repo_path, branch) VALUES (?, 'refs/heads/develop')")
+            .bind(verbatim)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let event_id = crate::events::record_event(
+            &pool,
+            crate::events::NewEvent {
+                repo_path: verbatim.into(),
+                kind: crate::events::REQUEST_CREATED,
+                base_sha: Some(sha_unique.clone()),
+                target_key: Some(verbatim.into()),
+                target_kind: Some("worktree".into()),
+                request_id: Some(request_id),
+                comment_id: Some(comment_unique),
+                actor_kind: crate::events::ACTOR_HUMAN,
+                actor_name: "you".into(),
+                summary: "requested".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Run twice to verify idempotency.
+        normalize_stored_paths(&pool).await.unwrap();
+        normalize_stored_paths(&pool).await.unwrap();
+
+        let repos: Vec<String> = sqlx::query_scalar("SELECT path FROM repos ORDER BY path")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(repos, [posix_backslash, plain]);
+
+        assert!(
+            crate::cache::lookup_log_page(&pool, plain, &sha_unique, "", 0, 1)
+                .await
+                .is_some()
+        );
+        let surfaces: Vec<String> =
+            sqlx::query_scalar("SELECT repo_path FROM retrospected_surfaces")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(surfaces, [plain]);
+
+        let review_rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT repo_path, base_sha, target_key FROM reviews ORDER BY base_sha",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            review_rows,
+            [
+                (plain.into(), sha_unique.clone(), plain.into()),
+                (plain.into(), sha_collide.clone(), plain.into()),
+            ]
+        );
+
+        let submission_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM submissions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(submission_count, 3);
+        let colliding_comment_review: i64 =
+            sqlx::query_scalar("SELECT review_id FROM comments WHERE id = ?")
+                .bind(comment_colliding)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(colliding_comment_review, colliding_plain_review_id);
+        let comment_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM comments")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(comment_count, 3);
+
+        let req: (String, String) = sqlx::query_as(
+            "SELECT repo_path, target_key FROM review_requests WHERE id = ?",
+        )
+        .bind(request_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(req, (plain.into(), plain.into()));
+
+        assert_eq!(
+            repo_default_base_in_pool(&pool, plain).await.as_deref(),
+            Some("refs/heads/develop")
+        );
+
+        let ev: (String, Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT repo_path, target_key, request_id, comment_id FROM events WHERE id = ?",
+        )
+        .bind(event_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            ev,
+            (plain.into(), Some(plain.into()), Some(request_id), Some(comment_unique))
+        );
+    }
+
+    #[tokio::test]
     async fn remove_repo_deletes_the_row_and_cascades() {
         let pool = test_pool().await;
         upsert_repo(&pool, "/kept", "kept", 1).await.unwrap();
@@ -1735,6 +2089,45 @@ mod tests {
             && row.base_sha.is_none()
             && row.target_key.is_none()
             && row.actor_kind == crate::events::ACTOR_HUMAN));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_open_repo_emits_one_event_with_actor() {
+        let temp = crate::testutil::TempPool::new("store-concurrent-open", 4).await;
+        let pool = &temp.pool;
+        let repo = test_repo("events-concurrent-open");
+        let canonical = plain_path(&repo.canonicalize().unwrap());
+        let path = canonical.to_str().unwrap();
+
+        let (r1, r2, r3, r4) = tokio::join!(
+            open_repo_path_as(path, pool, events::ACTOR_HUMAN, "you"),
+            open_repo_path_as(path, pool, events::ACTOR_HUMAN, "you"),
+            open_repo_path_as(path, pool, events::ACTOR_HUMAN, "you"),
+            open_repo_path_as(path, pool, events::ACTOR_HUMAN, "you"),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        r3.unwrap();
+        r4.unwrap();
+
+        let rows = crate::events::list_events_in_pool(
+            pool,
+            &crate::events::EventQuery {
+                since_id: 0,
+                repo_path: Some(path.into()),
+                limit: 100,
+                ascending: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, events::REPO_ADDED);
+        assert_eq!(rows[0].actor_kind, events::ACTOR_HUMAN);
+        assert_eq!(rows[0].actor_name, "you");
+
+        temp.close().await;
         std::fs::remove_dir_all(repo).unwrap();
     }
 

@@ -126,7 +126,7 @@ pub(crate) async fn create_first_admin_in_pool(
         .map_err(|error| CommandError::new("persistence", error))?;
     let hash = hash_secret(&secret);
     let created_at = now_millis();
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let inserted = sqlx::query(
         "INSERT INTO users (name, is_admin, created_at) \
          SELECT ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM users)",
@@ -170,40 +170,40 @@ pub(crate) async fn list_users_in_pool(pool: &SqlitePool) -> Result<Vec<User>, C
         .map_err(Into::into)
 }
 
-// Registers a member with their first token in one write, mirroring the
-// first admin's shape minus the bootstrap exclusivity. Names are unique
-// (the column enforces it; the pre-check gives the friendly error).
+// Registers a member with their first token in one atomic transaction,
+// mirroring the first admin's shape minus the bootstrap exclusivity.
+// SQLite's UNIQUE constraint on users.name is the authoritative uniqueness
+// enforcer under BEGIN IMMEDIATE.
 pub(crate) async fn create_user_in_pool(
     pool: &SqlitePool,
     name: &str,
 ) -> Result<CreatedUser, CommandError> {
     let name = validate_name(name)?;
-    let taken: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE name = ?")
-        .bind(name)
-        .fetch_optional(pool)
-        .await?;
-    if taken.is_some() {
-        return Err(CommandError::new(
-            "user_exists",
-            format!("A user named {name} already exists."),
-        ));
-    }
     let secret = generate_token()
         .map_err(|error| CommandError::new("persistence", error))?;
     let hash = hash_secret(&secret);
     let created_at = now_millis();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let result = sqlx::query("INSERT INTO users (name, is_admin, created_at) VALUES (?, 0, ?)")
         .bind(name)
         .bind(created_at)
-        .execute(pool)
-        .await?;
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::Database(db_err) if db_err.is_unique_violation() => CommandError::new(
+                "user_exists",
+                format!("A user named {name} already exists."),
+            ),
+            other => CommandError::from(other),
+        })?;
     let user_id = result.last_insert_rowid();
     sqlx::query("INSERT INTO user_tokens (user_id, token_hash, created_at) VALUES (?, ?, ?)")
         .bind(user_id)
         .bind(hash)
         .bind(created_at)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(CreatedUser {
         user: User {
             id: user_id,
@@ -217,32 +217,33 @@ pub(crate) async fn create_user_in_pool(
 
 // Deleting a user cascades their tokens (the FK), so every secret stops
 // authenticating immediately; like deleted agent tokens, authored history
-// stays behind as attribution. The server's one-admin invariant is
-// enforced here: the last admin cannot be deleted.
+// stays behind as attribution. The server's one-admin invariant is enforced
+// atomically by the conditional DELETE inside BEGIN IMMEDIATE.
 pub(crate) async fn delete_user_in_pool(pool: &SqlitePool, id: i64) -> Result<(), CommandError> {
-    let user = user_from_row(
-        &sqlx::query("SELECT id, name, is_admin, created_at FROM users WHERE id = ?")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::RowNotFound => {
-                    CommandError::new("invalid_user", "The user does not exist.")
-                }
-                other => CommandError::from(other),
-            })?,
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = sqlx::query(
+        "DELETE FROM users \
+         WHERE id = ? \
+           AND (is_admin = 0 OR (SELECT COUNT(*) FROM users WHERE is_admin = 1) > 1)",
     )
-    .map_err(CommandError::from)?;
-    if user.is_admin && count_admins_in_pool(pool).await? <= 1 {
-        return Err(CommandError::new(
-            "last_admin",
-            "The last admin cannot be deleted; create another admin first.",
-        ));
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        return Err(if exists.is_some() {
+            CommandError::new(
+                "last_admin",
+                "The last admin cannot be deleted; create another admin first.",
+            )
+        } else {
+            CommandError::new("invalid_user", "The user does not exist.")
+        });
     }
-    sqlx::query("DELETE FROM users WHERE id = ?")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -330,9 +331,8 @@ pub(crate) async fn delete_user_token_in_pool(
     Ok(())
 }
 
-// Admin-count helpers back the enforcement: destructive admin management
-// refuses to remove the last one.
-pub(crate) async fn count_admins_in_pool(pool: &SqlitePool) -> Result<i64, CommandError> {
+#[cfg(test)]
+async fn count_admins_in_pool(pool: &SqlitePool) -> Result<i64, CommandError> {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1")
         .fetch_one(pool)
         .await?;
@@ -547,5 +547,74 @@ mod tests {
             .unwrap();
         delete_user_in_pool(&pool, admin.user.id).await.unwrap();
         assert_eq!(count_admins_in_pool(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_admin_delete_preserves_last_admin() {
+        let temp = crate::testutil::TempPool::new("identity-concurrent-delete", 4).await;
+        let pool = &temp.pool;
+        for round in 0..8 {
+            let first = if round == 0 {
+                create_first_admin_in_pool(pool, &format!("admin-a-{round}"))
+                    .await
+                    .unwrap()
+                    .user
+            } else {
+                list_users_in_pool(pool)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|u| u.is_admin)
+                    .unwrap()
+            };
+            let second = create_user_in_pool(pool, &format!("admin-b-{round}"))
+                .await
+                .unwrap()
+                .user;
+            sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?")
+                .bind(second.id)
+                .execute(pool)
+                .await
+                .unwrap();
+
+            let (r1, r2) = tokio::join!(
+                delete_user_in_pool(pool, first.id),
+                delete_user_in_pool(pool, second.id),
+            );
+            let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+            assert_eq!(ok_count, 1, "round {round}: r1={r1:?}, r2={r2:?}");
+            let err = r1.err().or_else(|| r2.err()).unwrap();
+            assert_eq!(err.code, "last_admin", "round {round}: unexpected error {err:?}");
+            assert_eq!(count_admins_in_pool(pool).await.unwrap(), 1);
+        }
+        temp.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_create_user_maps_unique_violation() {
+        let temp = crate::testutil::TempPool::new("identity-concurrent-create", 4).await;
+        let pool = &temp.pool;
+        create_first_admin_in_pool(pool, "ops").await.unwrap();
+        for round in 0..8 {
+            let name = format!("member-{round}");
+            let (r1, r2, r3, r4) = tokio::join!(
+                create_user_in_pool(pool, &name),
+                create_user_in_pool(pool, &name),
+                create_user_in_pool(pool, &name),
+                create_user_in_pool(pool, &name),
+            );
+            let results = [r1, r2, r3, r4];
+            let successes: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
+            assert_eq!(successes.len(), 1, "round {round}: expected exactly one success");
+            for err in results.iter().filter_map(|r| r.as_ref().err()) {
+                assert_eq!(
+                    err.code, "user_exists",
+                    "round {round}: expected user_exists, got {err:?}"
+                );
+            }
+            let created = successes[0].as_ref().unwrap();
+            assert!(verify_user_token_in_pool(pool, &created.secret).await.is_some());
+        }
+        temp.close().await;
     }
 }

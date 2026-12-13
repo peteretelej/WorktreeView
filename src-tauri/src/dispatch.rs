@@ -924,11 +924,10 @@ mod tests {
         assert_eq!(payload["body"], "edited by dana");
     }
 
-    // The ownership gate through the command face: a member still edits and
-    // deletes human-authored comments, while agent-authored ones answer
-    // not_comment_owner to every human bearer.
+    // The ownership gate through the command face: a human member may edit
+    // and delete both human-authored and agent-authored comments.
     #[tokio::test]
-    async fn comment_routes_refuse_human_mutation_of_agent_comments() {
+    async fn comment_routes_allow_human_mutation_of_human_and_agent_comments() {
         let pool = test_pool().await;
         seed_repo(&pool, "/demo").await;
         let state = test_state(pool.clone()).await;
@@ -953,23 +952,23 @@ mod tests {
         let (status, human_comment) = body(response).await;
         assert_eq!(status, StatusCode::OK);
 
-        // The human-authored row stays open to another member.
-        let edit = serde_json::json!({ "commentId": human_comment["id"], "body": "edited by dana" });
-        let response = serve(&state, &member, "edit_comment", edit.to_string().as_bytes()).await;
+        // Both human-authored and agent-authored comments accept human edit and delete.
+        let edit_human = serde_json::json!({ "commentId": human_comment["id"], "body": "edited by dana" });
+        let response = serve(&state, &member, "edit_comment", edit_human.to_string().as_bytes()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let delete_human = serde_json::json!({ "commentId": human_comment["id"] });
+        let response = serve(&state, &member, "delete_comment", delete_human.to_string().as_bytes()).await;
         assert_eq!(response.status(), StatusCode::OK);
 
-        // The agent-authored row refuses a human bearer on both mutations.
-        let edit = serde_json::json!({ "commentId": agent_comment.id(), "body": "hijack" });
-        let response = serve(&state, &member, "edit_comment", edit.to_string().as_bytes()).await;
+        let edit_agent = serde_json::json!({ "commentId": agent_comment.id(), "body": "edited by dana" });
+        let response = serve(&state, &member, "edit_comment", edit_agent.to_string().as_bytes()).await;
         let (status, payload) = body(response).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(payload["code"], "not_comment_owner");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["body"], "edited by dana");
 
-        let delete = serde_json::json!({ "commentId": agent_comment.id() });
-        let response = serve(&state, &member, "delete_comment", delete.to_string().as_bytes()).await;
-        let (status, payload) = body(response).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(payload["code"], "not_comment_owner");
+        let delete_agent = serde_json::json!({ "commentId": agent_comment.id() });
+        let response = serve(&state, &member, "delete_comment", delete_agent.to_string().as_bytes()).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     // Admin enforcement: the agent-token and management routes refuse a
