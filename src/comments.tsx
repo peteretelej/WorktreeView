@@ -44,6 +44,7 @@ export type CommentsApi = {
   threads: CommentThread[];
   visibleThreads: CommentThread[];
   statuses: Record<number, AnchorStatus>;
+  statusesFilePath?: string | null;
   author: AuthorFilter;
   setAuthor(author: AuthorFilter): void;
   composer: ComposerState;
@@ -64,14 +65,22 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
   // conversation, so a review stays readable after its Git surface is gone.
   const key = useMemo(() => (identity ? (index && reviewKeyOf(identity, index)) ?? degradedReviewKey(identity) : null), [identity, index]);
   const [commentsState, setCommentsState] = useState<{ identityKey: string; items: ReviewComment[] }>({ identityKey: "", items: [] });
-  const [statusesState, setStatusesState] = useState<{ identityKey: string; items: Record<number, AnchorStatus> }>({ identityKey: "", items: {} });
+  const [statusesState, setStatusesState] = useState<{
+    key: string;
+    filePath: string | null;
+    lines: DiffLine[] | null;
+    items: Record<number, AnchorStatus>;
+  }>({ key: "", filePath: null, lines: null, items: {} });
   const [author, setAuthor] = useState<AuthorFilter>("all");
   const [composer, setComposer] = useState<ComposerState>(null);
   const source = key ? resolve(key.repoPath) : null;
   const sourceKey = sourceKeyOf(source);
   const identityKey = key ? `${sourceKey}\0${key.repoPath}\0${key.baseSha}\0${key.targetKey}\0${key.targetKind}` : "";
+  const statusesKey = key && file ? `${identityKey}\0${file.path}\0${reversed}` : "";
   const comments = commentsState.identityKey === identityKey ? commentsState.items : [];
-  const statuses = statusesState.identityKey === identityKey ? statusesState.items : {};
+  const statusesReady = Boolean(key && file && statusesState.key === statusesKey && statusesState.filePath === file.path && statusesState.lines === file.lines);
+  const statuses = statusesReady ? statusesState.items : {};
+  const statusesFilePath = statusesReady ? statusesState.filePath : null;
   const activeIdentityKeyRef = useRef(identityKey);
   const activeSourceRef = useRef<RemoteSource | null>(source);
   const reloadSeqRef = useRef(0);
@@ -101,13 +110,18 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
   // One batched match per loaded file: the patch's parsed lines go to the
   // backend matcher, which returns every comment's status in a single call.
   useEffect(() => {
-    const expectedKey = identityKey;
+    const expectedKey = statusesKey;
     const targetSource = source;
     if (!key || !targetSource || !file || file.lines.length === 0) {
-      setStatusesState({ identityKey: expectedKey, items: {} });
+      setStatusesState({ key: expectedKey, filePath: file?.path ?? null, lines: file?.lines ?? null, items: {} });
       return;
     }
     let cancelled = false;
+    setStatusesState((prev) =>
+      prev.key === expectedKey && prev.filePath === file.path && prev.lines === file.lines
+        ? prev
+        : { key: expectedKey, filePath: null, lines: null, items: {} },
+    );
     void call<AnchorStatus[]>("match_comment_anchors", {
       repoPath: key.repoPath,
       baseSha: key.baseSha,
@@ -116,10 +130,23 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
       filePath: file.path,
       lines: toPatchLines(file.lines, reversed),
     }, targetSource)
-      .then((matched) => { if (!cancelled) setStatusesState({ identityKey: expectedKey, items: Object.fromEntries(matched.map((status) => [status.comment_id, status])) }); })
-      .catch(() => { if (!cancelled) setStatusesState({ identityKey: expectedKey, items: {} }); });
+      .then((matched) => {
+        if (!cancelled) {
+          setStatusesState({
+            key: expectedKey,
+            filePath: file.path,
+            lines: file.lines,
+            items: Object.fromEntries(matched.map((status) => [status.comment_id, status])),
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setStatusesState({ key: expectedKey, filePath: file.path, lines: file.lines, items: {} });
+        }
+      });
     return () => { cancelled = true; };
-  }, [identityKey, file?.path, file?.lines, reversed, comments]);
+  }, [identityKey, statusesKey, file?.path, file?.lines, reversed, comments]);
 
   const reload = useCallback(async (current: ReviewKey, targetSource: RemoteSource, expectedIdentityKey: string) => {
     if (activeIdentityKeyRef.current !== expectedIdentityKey) return;
@@ -181,6 +208,7 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
     threads,
     visibleThreads: filterThreadsByAuthor(threads, author),
     statuses,
+    statusesFilePath,
     author,
     setAuthor,
     composer,
@@ -193,7 +221,7 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
     setResolved,
     edit,
     remove,
-  }), [key, threads, statuses, author, setAuthor, composer, openComposer, openFileComposer, closeComposer, refresh, create, reply, setResolved, edit, remove]);
+  }), [key, threads, statuses, statusesFilePath, author, setAuthor, composer, openComposer, openFileComposer, closeComposer, refresh, create, reply, setResolved, edit, remove]);
 }
 
 function severityLabel(severity: string) {
@@ -413,6 +441,13 @@ function CanvasPane({ canvas, reversed }: { canvas: CanvasPaneContext; reversed:
   const activeDoc = canvas.docs.find((doc) => doc.id === activeDocId) ?? canvas.docs[0] ?? null;
   const identity = useMemo(() => (activeDoc ? canvasDocIdentity(activeDoc) : null), [activeDoc]);
   const docComments = useReviewComments(identity, null, null, reversed, canvas.resolve);
+  const prevDocsRef = useRef(canvas.docs);
+  const refreshDocComments = docComments.refresh;
+  useEffect(() => {
+    if (prevDocsRef.current === canvas.docs) return;
+    prevDocsRef.current = canvas.docs;
+    void refreshDocComments();
+  }, [canvas.docs, refreshDocComments]);
   const thread = activeDoc ? docComments.threads.find((candidate) => candidate.comment.id === activeDoc.id) ?? null : null;
   // The jump handler must keep one identity for the memoized comment body's
   // lifetime, so the click path reads the live doc and context through a ref
@@ -498,7 +533,7 @@ export function InlineCommentComposer({ selection, filePath, lines, reversed, co
       initialBody={quoteExcerpt(selection.excerpt ?? "")}
       onSubmit={async ({ body, severity }) => {
         const draft = draftFromSelection(selection, lines, reversed, filePath);
-        if (!draft) return;
+        if (!draft) throw new Error("Those diff lines are no longer available to anchor a comment.");
         await comments.create({ ...draft, body, severity });
         comments.closeComposer();
         onDone();

@@ -46,6 +46,7 @@ export type CommentDraft = {
 export type AnchorJump = { filePath: string; side: DisplaySide; line: number; nonce: number; view?: "diff" | "file" };
 export type ExternalAnchorJump = { filePath: string; line: number; nonce: number; view?: "diff" | "file" };
 export type CommentAnchorJump = { jump: AnchorJump; externalNonce: number | null };
+export type PendingCommentAnchor = { comment: ReviewComment; nonce: number; externalNonce: number | null };
 
 // Comment-anchor jumps take strictly decreasing negative nonces so they never
 // collide with positive external jump nonces in PatchPane's consumedAnchorRef.
@@ -73,6 +74,27 @@ export function resolvePatchAnchorJump(
     nonce: externalJump.nonce,
     view: externalJump.view,
   };
+}
+
+// Resolves a pending comment jump once the target file and its anchor statuses
+// have settled, without replaying an older external jump while waiting.
+export function resolvePendingCommentJump(
+  pending: PendingCommentAnchor | null,
+  statuses: Record<number, AnchorStatus>,
+  statusesFilePath: string | null | undefined,
+  externalJump: ExternalAnchorJump | null | undefined,
+  selectedFilePath: string | null | undefined,
+  reversed: boolean,
+): AnchorJump | null {
+  const externalNonce = externalJump?.nonce ?? null;
+  if (pending !== null && (externalNonce === null || pending.externalNonce === externalNonce)) {
+    if (pending.comment.file_path === null || selectedFilePath !== pending.comment.file_path) return null;
+    if (statusesFilePath !== undefined && statusesFilePath !== pending.comment.file_path) return null;
+    const target = commentJumpTarget(pending.comment, statuses[pending.comment.id] ?? null, reversed);
+    if (!target) return null;
+    return { filePath: pending.comment.file_path, side: target.side, line: target.line, nonce: pending.nonce };
+  }
+  return resolvePatchAnchorJump(null, externalJump, selectedFilePath);
 }
 export type AnchorState = "current" | "moved" | "outdated";
 export type AnchorStatus = { comment_id: number; state: AnchorState; moved_line: number | null };

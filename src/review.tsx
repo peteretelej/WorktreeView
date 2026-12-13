@@ -20,8 +20,8 @@ import { baseRefLabel, errorMessage, groupBaseRefs, shortToken, type BaseRefGrou
 import { unwrapLoad, type RemoteLoad } from "./remoteLoads";
 import { CopyButton, Empty, Pager, useLivePaneWidths, usePaneWidth } from "./ui";
 import { capPaneWidths } from "./panes.ts";
-import type { AnchorJump, CommentAnchorJump, CommentSelection, DisplaySide, ExternalAnchorJump, ReviewComment, ReviewKey } from "./comments";
-import { canonicalBaseSha, commentJumpTarget, nextCommentAnchorNonce, resolvePatchAnchorJump } from "./comments";
+import type { AnchorJump, CommentSelection, DisplaySide, ExternalAnchorJump, PendingCommentAnchor, ReviewComment, ReviewKey } from "./comments";
+import { canonicalBaseSha, nextCommentAnchorNonce, resolvePendingCommentJump } from "./comments";
 export type { AnchorJump };
 
 export const BRANCH_PAGE_SIZE = 50;
@@ -35,14 +35,14 @@ export const FILE_TOKEN_CHUNK_LINES = 1000;
 // PatchPane should land, and lets any newer external jump (deep link or
 // Canvas code reference) supersede prior comment anchors immediately.
 export function useAnchorJump(reversed: boolean, selectedFile: ChangedFile | null, files: ChangedFile[], onFile: (file: ChangedFile) => void, comments: CommentsApi, externalJump?: ExternalAnchorJump | null): { anchorJump: AnchorJump | null; openCommentAnchor: (comment: ReviewComment) => void } {
-  const [commentAnchor, setCommentAnchor] = useState<CommentAnchorJump | null>(null);
+  const [pendingComment, setPendingComment] = useState<PendingCommentAnchor | null>(null);
   const commentNonceRef = useRef(0);
   const externalNonce = externalJump?.nonce ?? null;
   const externalNonceRef = useRef<number | null>(externalNonce);
   externalNonceRef.current = externalNonce;
   useEffect(() => {
     if (externalNonce !== null) {
-      setCommentAnchor((current) => (current && current.externalNonce !== externalNonce ? null : current));
+      setPendingComment((current) => (current && current.externalNonce !== externalNonce ? null : current));
     }
   }, [externalNonce]);
   function openCommentAnchor(comment: ReviewComment) {
@@ -51,18 +51,17 @@ export function useAnchorJump(reversed: boolean, selectedFile: ChangedFile | nul
       const known = files.find((file) => file.path === comment.file_path);
       onFile(known ?? { path: comment.file_path, status: "", untracked: false });
     }
-    const target = commentJumpTarget(comment, comments.statuses[comment.id] ?? null, reversed);
-    if (!target) return;
-    const filePath = comment.file_path;
+    if (comment.side === null || comment.start_line === null) return;
     commentNonceRef.current = nextCommentAnchorNonce(commentNonceRef.current);
-    setCommentAnchor({
-      jump: { filePath, side: target.side, line: target.line, nonce: commentNonceRef.current },
+    setPendingComment({
+      comment,
+      nonce: commentNonceRef.current,
       externalNonce: externalNonceRef.current,
     });
   }
   const anchorJump = useMemo(
-    () => resolvePatchAnchorJump(commentAnchor, externalJump, selectedFile?.path),
-    [commentAnchor, externalJump, selectedFile?.path],
+    () => resolvePendingCommentJump(pendingComment, comments.statuses, comments.statusesFilePath, externalJump, selectedFile?.path, reversed),
+    [pendingComment, comments.statuses, comments.statusesFilePath, externalJump, selectedFile?.path, reversed],
   );
   return { anchorJump, openCommentAnchor };
 }
@@ -622,22 +621,42 @@ export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target
   // that does not exist on this machine.
   const diskWorktree = readOnly ? null : reviewFileRoot(target, selectedFile, worktrees, repoPath);
   // A thread opened from the portal scrolls into view in the comments
-  // stream and highlights once; the comments layer loads asynchronously,
-  // so the retry rides the loaded-thread count. An anchored thread also
-  // opens its file and lands the diff on the anchored row.
+  // stream and highlights once; retries ride visibility and thread updates.
+  // An anchored thread also opens its file and lands the diff on the anchored row.
   const focusConsumedRef = useRef<number | null>(null);
+  const focusHighlightRef = useRef<{ card: Element; timer: number } | null>(null);
+  useEffect(() => () => {
+    const active = focusHighlightRef.current;
+    if (!active) return;
+    window.clearTimeout(active.timer);
+    active.card.classList.remove("comment-thread-focus");
+    focusHighlightRef.current = null;
+  }, []);
   useEffect(() => {
-    if (focusedCommentId === null || focusConsumedRef.current === focusedCommentId) return;
-    const card = document.querySelector(`.comment-thread[data-comment-id="${focusedCommentId}"]`);
+    if (focusedCommentId === null) {
+      focusConsumedRef.current = null;
+      return;
+    }
+    if (focusConsumedRef.current === focusedCommentId) return;
+    const card = document.querySelector(`.comment-stream-body .comment-thread[data-comment-id="${focusedCommentId}"]`);
     if (!card) return;
     focusConsumedRef.current = focusedCommentId;
+    const prior = focusHighlightRef.current;
+    if (prior) {
+      window.clearTimeout(prior.timer);
+      prior.card.classList.remove("comment-thread-focus");
+      focusHighlightRef.current = null;
+    }
     card.scrollIntoView({ block: "center" });
     card.classList.add("comment-thread-focus");
-    const timer = window.setTimeout(() => card.classList.remove("comment-thread-focus"), 2000);
+    const timer = window.setTimeout(() => {
+      card.classList.remove("comment-thread-focus");
+      if (focusHighlightRef.current?.timer === timer) focusHighlightRef.current = null;
+    }, 2000);
+    focusHighlightRef.current = { card, timer };
     const thread = comments.threads.find((item) => item.comment.id === focusedCommentId);
     if (thread) openCommentAnchor(thread.comment);
-    return () => window.clearTimeout(timer);
-  }, [focusedCommentId, comments.threads.length]);
+  }, [focusedCommentId, comments.visibleThreads, panes.comments, paneTab]);
   useEffect(() => {
     if (!compareOpen) return;
     function onOutside(event: MouseEvent) {
@@ -1086,7 +1105,10 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
     const selector = pendingAnchor.view === "file"
       ? `.diff-line[data-file-line="${pendingAnchor.line}"]`
       : `.diff-line[data-side="${pendingAnchor.side}"][data-line="${pendingAnchor.line}"]`;
-    const row = el.querySelector(selector);
+    const row = el.querySelector(selector)
+      ?? (pendingAnchor.view !== "file" && pendingAnchor.side === "LEFT"
+        ? el.querySelector(`.diff-line[data-old-line="${pendingAnchor.line}"]`)
+        : null);
     if (!(row instanceof HTMLElement)) return;
     const streamRow = row.closest(".stream-row");
     el.scrollTop = (streamRow instanceof HTMLElement ? streamRow : row).offsetTop - STREAM_TOP_PADDING;
@@ -1105,10 +1127,12 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
     setTextSelection(null);
     setGutterChip(null);
     setComposeTarget(null);
+    setExpandedGaps(new Set());
+  }, [selectedFile?.path, patch, reversed]);
+  useEffect(() => {
     if (!(anchorJump && anchorJump.filePath === selectedFile?.path && anchorJump.view === "file")) {
       setPatchView("diff");
     }
-    setExpandedGaps(new Set());
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [selectedFile?.path]);
   useEffect(() => {
@@ -1274,6 +1298,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
     const line = row.line;
     const fileTokens = fileMode && line.newLine !== null ? fileTokenOf(line.newLine) : undefined;
     const flash = line.newLine !== null && flashLine === line.newLine;
+    const isContextRow = !fileMode && line.text.startsWith(" ") && line.oldLine !== null && line.newLine !== null;
     const anchor = canComment && !fileMode ? selectableRow(line) : null;
     const target = anchor !== null && !line.expanded ? anchor : null;
     const lineClasses = ["diff-line",
@@ -1285,7 +1310,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
       target ? " commentable" : "",
       anchor ? selectedClass(anchor.side, anchor.number) : ""].join(" ");
     return <div key={`l${index}`} className="stream-row" data-index={index}>
-      <div className={lineClasses} data-side={target?.side} data-line={target?.number} data-file-line={fileMode && line.newLine !== null ? line.newLine : undefined} onClick={target ? (event) => rowClick(target.side, target.number, event.shiftKey) : undefined} onMouseEnter={target ? () => extendDrag(target.side, target.number) : undefined}>
+      <div className={lineClasses} data-side={target?.side} data-line={target?.number} data-old-line={isContextRow ? (line.oldLine ?? undefined) : undefined} data-file-line={fileMode && line.newLine !== null ? line.newLine : undefined} onClick={target ? (event) => rowClick(target.side, target.number, event.shiftKey) : undefined} onMouseEnter={target ? () => extendDrag(target.side, target.number) : undefined}>
         {/* The file view shows one gutter; a second span would auto-flow the
             code into the grid's next row, under the number. */}
         {fileMode ? <span className="line-number">{line.newLine ?? ""}</span> : <>
@@ -1295,6 +1320,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
         <code>{diffLineContent(line.text, whitespace, fileTokens ?? tokensOf(line))}</code>
         {target && chipFor(target.side, target.number)}
       </div>
+      {isContextRow && canComment && inlineAfter("LEFT", line.oldLine)}
       {anchor && inlineAfter(anchor.side, anchor.number)}
     </div>;
   };

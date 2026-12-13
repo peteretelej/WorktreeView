@@ -19,6 +19,7 @@ import {
   nextCommentAnchorNonce,
   quoteExcerpt,
   resolvePatchAnchorJump,
+  resolvePendingCommentJump,
   reviewKeyOf,
   runCommentAction,
   toPatchLines,
@@ -355,4 +356,96 @@ test("resolvePatchAnchorJump lets newer external jumps supersede comment anchors
     view: undefined,
     nonce: 1002,
   });
+});
+
+test("resolvePendingCommentJump waits for target file statuses and jumps to moved_line", () => {
+  const targetComment = comment({
+    id: 10,
+    parent_id: null,
+    file_path: "src/b.ts",
+    side: "RIGHT",
+    start_line: 5,
+    end_line: 5,
+  });
+  const pending = { comment: targetComment, nonce: -1, externalNonce: null };
+  const movedStatuses = { 10: { comment_id: 10, state: "moved" as const, moved_line: 27 } };
+
+  // Still on previous file.
+  assert.equal(resolvePendingCommentJump(pending, {}, "src/a.ts", null, "src/a.ts", false), null);
+  // Switched to target file, but anchor matching is still in flight or holds previous file.
+  assert.equal(resolvePendingCommentJump(pending, {}, null, null, "src/b.ts", false), null);
+  assert.equal(resolvePendingCommentJump(pending, {}, "src/a.ts", null, "src/b.ts", false), null);
+
+  // Target file statuses settled with moved_line.
+  assert.deepEqual(resolvePendingCommentJump(pending, movedStatuses, "src/b.ts", null, "src/b.ts", false), {
+    filePath: "src/b.ts",
+    side: "RIGHT",
+    line: 27,
+    nonce: -1,
+  });
+
+  // Reversed layout flips display side while keeping moved_line.
+  assert.deepEqual(resolvePendingCommentJump(pending, movedStatuses, "src/b.ts", null, "src/b.ts", true), {
+    filePath: "src/b.ts",
+    side: "LEFT",
+    line: 27,
+    nonce: -1,
+  });
+
+  // Settled with empty statuses (e.g. match error or empty patch) falls back to recorded line.
+  assert.deepEqual(resolvePendingCommentJump(pending, {}, "src/b.ts", null, "src/b.ts", false), {
+    filePath: "src/b.ts",
+    side: "RIGHT",
+    line: 5,
+    nonce: -1,
+  });
+
+  // Callers without live anchor matching (statusesFilePath === undefined) resolve immediately.
+  assert.deepEqual(resolvePendingCommentJump(pending, {}, undefined, null, "src/b.ts", false), {
+    filePath: "src/b.ts",
+    side: "RIGHT",
+    line: 5,
+    nonce: -1,
+  });
+});
+
+test("resolvePendingCommentJump never replays superseded external jumps while waiting and yields to newer ones", () => {
+  const targetComment = comment({
+    id: 11,
+    parent_id: null,
+    file_path: "src/b.ts",
+    side: "LEFT",
+    start_line: 8,
+    end_line: 8,
+  });
+  const olderExternal = { filePath: "src/a.ts", line: 12, nonce: 1001 };
+  const pending = { comment: targetComment, nonce: -2, externalNonce: olderExternal.nonce };
+
+  // While still on src/a.ts or waiting for src/b.ts statuses, never replay olderExternal.
+  assert.equal(resolvePendingCommentJump(pending, {}, "src/a.ts", olderExternal, "src/a.ts", false), null);
+  assert.equal(resolvePendingCommentJump(pending, {}, null, olderExternal, "src/b.ts", false), null);
+
+  // Once src/b.ts settles, the pending comment jump lands.
+  assert.deepEqual(resolvePendingCommentJump(pending, {}, "src/b.ts", olderExternal, "src/b.ts", false), {
+    filePath: "src/b.ts",
+    side: "LEFT",
+    line: 8,
+    nonce: -2,
+  });
+
+  // A newer external jump supersedes the waiting comment anchor immediately.
+  const newerExternal = { filePath: "src/c.ts", line: 88, view: "file" as const, nonce: 1002 };
+  assert.equal(resolvePendingCommentJump(pending, {}, null, newerExternal, "src/b.ts", false), null);
+  assert.deepEqual(resolvePendingCommentJump(pending, {}, null, newerExternal, "src/c.ts", false), {
+    filePath: "src/c.ts",
+    side: "RIGHT",
+    line: 88,
+    view: "file",
+    nonce: 1002,
+  });
+});
+
+test("draftFromSelection returns null when a selection no longer matches a changed or reversed patch", () => {
+  const reversedOrChangedLines = [line("-removed", 10, null), line("+added", null, 2)];
+  assert.equal(draftFromSelection({ displaySide: "RIGHT", start: 10, end: 12 }, reversedOrChangedLines, true, "f.ts"), null);
 });
