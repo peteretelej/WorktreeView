@@ -217,8 +217,10 @@ describe("desktop agent submissions", () => {
       assert.ok(sectionsText?.includes("Loopback delivery landed."), `brief body missing: ${sectionsText}`);
 
       // The html block renders badged, and its iframe carries the structural
-      // empty sandbox, no-referrer policy, and strict meta CSP denying images,
-      // meta refresh, ping beacons, and external navigations.
+      // empty sandbox, no-referrer policy, and inner <meta> CSP denying
+      // subresources (images) and <a ping> beacons, while the parent document's
+      // default-src 'self' and sandbox="" deny <meta http-equiv="refresh"> and
+      // external frame navigation.
       const htmlBlock = await $(".html-block");
       await htmlBlock.waitForDisplayed();
       await waitText(".html-block-badge", "client content", "html badge");
@@ -254,13 +256,19 @@ describe("desktop agent submissions", () => {
         }
         probeTriggerPath = "switchFrame";
       } catch (switchError) {
+        if (switchError instanceof assert.AssertionError) throw switchError;
         console.log(`submissions-e2e: switchFrame fallback triggered (${switchError?.message ?? switchError})`);
         await iframe.scrollIntoView();
         const size = await iframe.getSize();
         assert.ok(size.width > 0 && size.height >= 64, `iframe too small for probe clicks: ${JSON.stringify(size)}`);
         const yOffsetPing = Math.round(16 - size.height / 2);
         const yOffsetNav = Math.round(48 - size.height / 2);
+        await navIframe.scrollIntoView();
+        const navSize = await navIframe.getSize();
+        assert.ok(navSize.width > 0 && navSize.height >= 32, `navIframe too small for probe click: ${JSON.stringify(navSize)}`);
+        const yOffsetNavOnly = Math.round(16 - navSize.height / 2);
         try {
+          await iframe.scrollIntoView();
           await browser.action("pointer")
             .move({ origin: iframe, x: 0, y: yOffsetPing })
             .down()
@@ -269,11 +277,20 @@ describe("desktop agent submissions", () => {
             .down()
             .up()
             .perform();
+          await navIframe.scrollIntoView();
+          await browser.action("pointer")
+            .move({ origin: navIframe, x: 0, y: yOffsetNavOnly })
+            .down()
+            .up()
+            .perform();
           probeTriggerPath = "pointer-actions";
         } catch (pointerError) {
           console.log(`submissions-e2e: pointer actions fallback triggered (${pointerError?.message ?? pointerError})`);
+          await iframe.scrollIntoView();
           await iframe.click({ x: 0, y: yOffsetPing });
           await iframe.click({ x: 0, y: yOffsetNav });
+          await navIframe.scrollIntoView();
+          await navIframe.click({ x: 0, y: yOffsetNavOnly });
           probeTriggerPath = "element-offset-click";
         }
       }

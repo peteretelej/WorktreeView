@@ -41,6 +41,7 @@ export type ComposerState = { kind: "review" } | { kind: "file"; filePath: strin
 
 export type CommentsApi = {
   key: ReviewKey | null;
+  identityKey?: string;
   threads: CommentThread[];
   visibleThreads: CommentThread[];
   statuses: Record<number, AnchorStatus>;
@@ -205,6 +206,7 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
   }, [key, reload]);
   return useMemo(() => ({
     key,
+    identityKey,
     threads,
     visibleThreads: filterThreadsByAuthor(threads, author),
     statuses,
@@ -221,7 +223,7 @@ export function useReviewComments(identity: ReviewIdentity | null, index: Review
     setResolved,
     edit,
     remove,
-  }), [key, threads, statuses, statusesFilePath, author, setAuthor, composer, openComposer, openFileComposer, closeComposer, refresh, create, reply, setResolved, edit, remove]);
+  }), [key, identityKey, threads, statuses, statusesFilePath, author, setAuthor, composer, openComposer, openFileComposer, closeComposer, refresh, create, reply, setResolved, edit, remove]);
 }
 
 function severityLabel(severity: string) {

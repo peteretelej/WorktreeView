@@ -11,9 +11,13 @@ import {
   markdownSchema,
   markdownUrlTransform,
   MERMAID_CACHE_LIMIT,
+  preserveMermaidAllowlistedHref,
   rehypeNormalizeDeepLinkScheme,
   scrubMermaidSvgElements,
   setBoundedCacheEntry,
+  withMermaidPurifyHook,
+  type MermaidPurifyAttrHookEvent,
+  type MermaidPurifyHookHost,
   type MermaidSvgElement,
 } from "./markdown-schema.ts";
 
@@ -186,12 +190,14 @@ test("buildMermaidConfig locks htmlLabels off and pins secure keys for both them
     const config = buildMermaidConfig(theme);
     assert.equal(config.startOnLoad, false);
     assert.equal(config.securityLevel, "strict");
+    assert.equal(config.suppressErrorRendering, true);
     assert.equal(config.theme, theme);
     assert.equal(config.htmlLabels, false);
     assert.equal(config.flowchart.htmlLabels, false);
     assert.ok(config.secure.includes("htmlLabels"));
     assert.ok(config.secure.includes("flowchart.htmlLabels"));
     assert.ok(config.secure.includes("securityLevel"));
+    assert.ok(config.secure.includes("suppressErrorRendering"));
     assert.ok(config.secure.includes("secure"));
   }
 });
@@ -200,12 +206,20 @@ test("classifyMermaidHref allowlists deep links, http(s)/mailto, and repo paths 
   assert.deepEqual(classifyMermaidHref("worktreeview://thread/42"), { kind: "deepLink", href: "worktreeview://thread/42" });
   assert.deepEqual(classifyMermaidHref("  WORKTREEVIEW://review?path=/tmp/a  "), { kind: "deepLink", href: "WORKTREEVIEW://review?path=/tmp/a" });
   assert.deepEqual(classifyMermaidHref("https://example.com/docs"), { kind: "external", href: "https://example.com/docs" });
+  assert.deepEqual(classifyMermaidHref("HTTPS://Example.com/Docs"), { kind: "external", href: "https://Example.com/Docs" });
   assert.deepEqual(classifyMermaidHref("http://example.com/docs"), { kind: "external", href: "http://example.com/docs" });
+  assert.deepEqual(classifyMermaidHref("HTTP://example.com/Docs"), { kind: "external", href: "http://example.com/Docs" });
   assert.deepEqual(classifyMermaidHref("mailto:dev@example.com"), { kind: "external", href: "mailto:dev@example.com" });
+  assert.deepEqual(classifyMermaidHref("MAILTO:Dev@example.com"), { kind: "external", href: "mailto:Dev@example.com" });
   assert.deepEqual(classifyMermaidHref("src/auth.rs:18"), {
     kind: "codeRef",
     raw: "src/auth.rs:18",
     ref: { path: "src/auth.rs", start: 18, end: null, sha: null },
+  });
+  assert.deepEqual(classifyMermaidHref("Cargo.toml:12"), {
+    kind: "codeRef",
+    raw: "Cargo.toml:12",
+    ref: { path: "Cargo.toml", start: 12, end: null, sha: null },
   });
   assert.deepEqual(classifyMermaidHref("src/auth.rs#L12-L20"), {
     kind: "codeRef",
@@ -221,6 +235,9 @@ test("classifyMermaidHref allowlists deep links, http(s)/mailto, and repo paths 
     "file:///etc/passwd",
     "vbscript:msgbox(1)",
     "irc://chat.example/#room",
+    "http:foo",
+    "https:foo",
+    "HTTP:example.com",
     "worktreeview:missing-slashes",
     "../secret.txt",
     "/etc/passwd",
@@ -228,6 +245,70 @@ test("classifyMermaidHref allowlists deep links, http(s)/mailto, and repo paths 
   ]) {
     assert.equal(classifyMermaidHref(rejected), null, `expected ${rejected} to be rejected`);
   }
+});
+
+test("preserveMermaidAllowlistedHref sets forceKeepAttr only for allowlisted anchor deep links and code refs", () => {
+  const run = (localName: string, attrName: string, attrValue: string): boolean | undefined => {
+    const event: MermaidPurifyAttrHookEvent = { attrName, attrValue };
+    preserveMermaidAllowlistedHref({ localName }, event);
+    return event.forceKeepAttr;
+  };
+
+  assert.equal(run("a", "href", "worktreeview://thread/42"), true);
+  assert.equal(run("A", "xlink:href", "WORKTREEVIEW://review?path=/tmp/a"), true);
+  assert.equal(run("a", "href", "Cargo.toml:12"), true);
+  assert.equal(run("a", "xlink:href", "auth.rs:18"), true);
+  assert.equal(run("a", "href", "src/auth.rs:18"), true);
+
+  // External schemes already survive DOMPurify's default IS_ALLOWED_URI.
+  assert.equal(run("a", "href", "https://example.com/docs"), undefined);
+  assert.equal(run("a", "xlink:href", "mailto:dev@example.com"), undefined);
+
+  // Unsafe schemes, non-anchor elements, and non-href attributes must never be force-kept.
+  assert.equal(run("a", "href", "javascript:alert(1)"), undefined);
+  assert.equal(run("a", "xlink:href", "data:text/html,<script>alert(1)</script>"), undefined);
+  assert.equal(run("a", "href", "file:///etc/passwd"), undefined);
+  assert.equal(run("a", "href", "worktreeview:missing-slashes"), undefined);
+  assert.equal(run("image", "href", "worktreeview://thread/42"), undefined);
+  assert.equal(run("use", "xlink:href", "Cargo.toml:12"), undefined);
+  assert.equal(run("a", "onclick", "worktreeview://thread/42"), undefined);
+  assert.equal(run("a", "data-href", "Cargo.toml:12"), undefined);
+});
+
+test("withMermaidPurifyHook registers and removes only its own hook on success and error", async () => {
+  type HookFn = (currentNode: Element, data: MermaidPurifyAttrHookEvent) => void;
+  const foreignHook: HookFn = () => {};
+  const hooks: HookFn[] = [foreignHook];
+  const host: MermaidPurifyHookHost = {
+    addHook(entryPoint, fn) {
+      assert.equal(entryPoint, "uponSanitizeAttribute");
+      hooks.push(fn);
+    },
+    removeHook(entryPoint, fn) {
+      assert.equal(entryPoint, "uponSanitizeAttribute");
+      const index = fn ? hooks.lastIndexOf(fn) : hooks.length - 1;
+      return index >= 0 ? hooks.splice(index, 1)[0] : undefined;
+    },
+  };
+
+  let insideHookCount = 0;
+  const result = await withMermaidPurifyHook(host, async () => {
+    insideHookCount = hooks.length;
+    assert.ok(hooks.includes(preserveMermaidAllowlistedHref));
+    return "svg";
+  });
+  assert.equal(result, "svg");
+  assert.equal(insideHookCount, 2);
+  assert.deepEqual(hooks, [foreignHook]);
+
+  await assert.rejects(
+    withMermaidPurifyHook(host, async () => {
+      assert.equal(hooks.length, 2);
+      throw new Error("render failed");
+    }),
+    /render failed/,
+  );
+  assert.deepEqual(hooks, [foreignHook]);
 });
 
 test("scrubMermaidSvgElements removes foreignObject, strips spoofed data-mermaid-href, and rewrites anchors safely", () => {
@@ -243,6 +324,7 @@ test("scrubMermaidSvgElements removes foreignObject, strips spoofed data-mermaid
   );
   const deepLink = new FakeSvgElement("a", { href: "worktreeview://thread/9" });
   const codeLink = new FakeSvgElement("a", { href: "src/auth.rs:18" });
+  const rootCodeLink = new FakeSvgElement("a", { href: "Cargo.toml:12" });
   const badInnerNode = new FakeSvgElement("g", { class: "node default clickable" });
   const badInnerOnlyClickable = new FakeSvgElement("rect", { class: "clickable" });
   badInnerNode.append(badInnerOnlyClickable);
@@ -259,7 +341,7 @@ test("scrubMermaidSvgElements removes foreignObject, strips spoofed data-mermaid
     },
   ).append(badInnerNode);
 
-  svg.append(fo1, fo2, spoofedGroup, externalLink, deepLink, codeLink, badLink);
+  svg.append(fo1, fo2, spoofedGroup, externalLink, deepLink, codeLink, rootCodeLink, badLink);
   scrubMermaidSvgElements(svg);
 
   assert.equal(svg.children.some((child) => child.localName.toLowerCase() === "foreignobject"), false);
@@ -282,6 +364,10 @@ test("scrubMermaidSvgElements removes foreignObject, strips spoofed data-mermaid
   assert.equal(codeLink.getAttribute("href"), null);
   assert.equal(codeLink.getAttribute("data-mermaid-href"), "src/auth.rs:18");
   assert.equal(codeLink.getAttribute("aria-label"), "Jump to src/auth.rs:18");
+
+  assert.equal(rootCodeLink.getAttribute("href"), null);
+  assert.equal(rootCodeLink.getAttribute("data-mermaid-href"), "Cargo.toml:12");
+  assert.equal(rootCodeLink.getAttribute("aria-label"), "Jump to Cargo.toml:12");
 
   assert.equal(badLink.getAttribute("href"), null);
   assert.equal(badLink.getAttribute("target"), null);
