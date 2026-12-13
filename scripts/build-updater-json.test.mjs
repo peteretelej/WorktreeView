@@ -109,6 +109,10 @@ test("matches prerelease asset names including RPM tilde formatting", () => {
   const matched = matchUpdaterAssets(prereleaseAssets);
   assert.equal(matched.length, 7);
   assert.equal(matched.find((item) => item.target.suffix === ".x86_64.rpm")?.bundle.name, "WorktreeView-0.9.0~rc.1-1.x86_64.rpm");
+  // Windows prerelease builds override bundle.windows.wix.version to the numeric
+  // X.Y.Z base for MSI Product/@Version while tauri-bundler keeps the full
+  // prerelease version in the .msi filename.
+  assert.equal(matched.find((item) => item.target.suffix === ".msi")?.bundle.name, "WorktreeView_0.9.0-rc.1_x64_en-US.msi");
 });
 
 test("fails when a required platform bundle or signature is missing", () => {

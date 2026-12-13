@@ -46,7 +46,11 @@ GitHub Actions runs two workflows:
   and signatures (`scripts/build-updater-json.mjs`), and publishes the
   release atomically. Prerelease tags (containing `-`, such as
   `v0.9.0-rc.1`) publish as GitHub prereleases without moving `latest` or
-  bumping `main`. Publishing dispatches the desktop e2e suite against the
+  bumping `main`; on Windows, the MSI build overrides WiX `Product/@Version`
+  to the numeric `X.Y.Z` base (WiX requires numeric versions, and Tauri's
+  default `AllowSameVersionUpgrades` still lets the final `X.Y.Z` MSI
+  upgrade in place) while keeping the full prerelease tag in the `.msi`
+  filename. Publishing dispatches the desktop e2e suite against the
   released tag (a release created by the workflow token does not itself
   trigger other workflows). The app version comes from the tag: the
   workflow runs the same `scripts/set-version.mjs` used for release prep
