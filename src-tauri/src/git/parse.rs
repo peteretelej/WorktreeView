@@ -670,7 +670,7 @@ bare
         // CRLF line endings and non-UTF-8 bytes decode lossily without error.
         let mut raw = Vec::new();
         raw.extend_from_slice("d".repeat(40).as_bytes());
-        raw.extend_from_slice(b"\0caf\xe9 \xff\0Ren\xe9\02026-01-02T03:04:05+00:00\0\0\r\n");
+        raw.extend_from_slice(b"\0caf\xe9 \xff\0Ren\xe9\x002026-01-02T03:04:05+00:00\0\0\r\n");
         let lossy = parse_commits(&raw).unwrap();
         assert_eq!(lossy.len(), 1);
         assert_eq!(lossy[0].subject, "caf\u{FFFD} \u{FFFD}");

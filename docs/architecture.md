@@ -261,8 +261,8 @@ The native Git CLI is the only Git engine; there is no libgit2. The CLI
 matches each user's installed Git exactly (repo formats, ref semantics,
 diff behavior), streams output that can be bounded and cancelled, and keeps
 Git crashes in a child process instead of the app. Queries use stable
-porcelain formats, and invocations whose stderr is machine-parsed pin the
-locale to C.
+porcelain formats, and invocations whose stderr or porcelain stdout is
+machine-parsed pin the locale to C.
 
 ## Frontend (`src/`)
 

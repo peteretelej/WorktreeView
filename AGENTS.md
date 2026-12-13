@@ -88,7 +88,8 @@ and evidence lands under `artifacts/tauri-e2e/<run-id>/`.
 
 Always:
 
-- Pin `LC_ALL`/`LANG` to C on invocations whose stderr is machine-parsed.
+- Pin `LC_ALL`/`LANG` to C on invocations whose stderr or porcelain stdout is
+  machine-parsed.
 - Keep migrations append-only: add new numbered files, never edit or
   delete shipped ones; the full policy lives in CONTRIBUTING.md.
 - Run `npm run check` and the relevant test suites before handing work

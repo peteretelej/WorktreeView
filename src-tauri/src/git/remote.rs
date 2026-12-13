@@ -1260,16 +1260,27 @@ pub(crate) async fn resolve_work_tree_with(
         ));
     }
 
+    let second_line = rest.ok_or_else(|| {
+        CommandError::new(
+            "git_output_malformed",
+            "Git returned an invalid remote work tree path.",
+        )
+    })?;
+    parse_remote_toplevel(second_line)
+}
+
+pub(crate) fn parse_remote_toplevel(stdout: &[u8]) -> Result<String, CommandError> {
     let malformed_path = || {
         CommandError::new(
             "git_output_malformed",
             "Git returned an invalid remote work tree path.",
         )
     };
-    let second_line = rest.ok_or_else(malformed_path)?;
-    let second_line = second_line.strip_suffix(b"\n").unwrap_or(second_line);
-    let second_line = second_line.strip_suffix(b"\r").unwrap_or(second_line);
-    let resolved = std::str::from_utf8(second_line).map_err(|_| malformed_path())?;
+    let line = stdout
+        .strip_suffix(b"\r\n")
+        .or_else(|| stdout.strip_suffix(b"\n"))
+        .unwrap_or(stdout);
+    let resolved = std::str::from_utf8(line).map_err(|_| malformed_path())?;
     if !resolved.starts_with('/') || validate_path(resolved).is_err() {
         return Err(malformed_path());
     }
@@ -1297,16 +1308,13 @@ pub(crate) async fn validate_work_tree_with(
     spawner: &Spawner,
     target: &RemoteTarget,
 ) -> Result<(), CommandError> {
-    let args = [
+    let args = vec![
         "rev-parse".to_string(),
         "--is-inside-work-tree".to_string(),
     ];
-    let (exit_code, stdout, stderr) =
-        run_remote_git_budgeted(spawner, target, &args, true, REMOTE_TIMEOUT).await?;
-    if exit_code == 255 {
-        return Err(ssh_failure(&stderr));
-    }
-    classify_work_tree_probe(exit_code, &stdout, &stderr)
+    let batch =
+        run_remote_batch_with(spawner, target, &[BatchFragment { cwd: None, args }]).await?;
+    classify_work_tree_probe(batch.code(0), &batch.fragments[0].stdout, &batch.stderr)
 }
 
 fn ssh_failure(stderr: &[u8]) -> CommandError {
@@ -2664,21 +2672,63 @@ pub(crate) fn batch_fake_spawner(
 
     #[tokio::test]
     async fn validation_accepts_a_work_tree() {
-        let spawner = canned_spawner(0, b"true\n", b"");
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![(0, b"true\n".to_vec())]]);
         validate_work_tree_with(&spawner, &target()).await.unwrap();
+        let scripts = scripts.lock().unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].contains("'rev-parse' '--is-inside-work-tree'"));
+    }
+
+    #[tokio::test]
+    async fn validation_strips_stdout_login_banners() {
+        let seen_args: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = seen_args.clone();
+        let banner_spawner: Spawner = Arc::new(move |spawn: SshSpawn| {
+            let script = spawn.args.last().cloned().unwrap_or_default();
+            let nonce = script
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("echo WTV-")
+                        .and_then(|rest| rest.strip_suffix("-begin"))
+                })
+                .unwrap()
+                .to_string();
+            recorder.lock().unwrap().push(spawn.args);
+            let output = format!(
+                "Welcome to Ubuntu 24.04 LTS\nMOTD line 2\nWTV-{nonce}-begin\ntrue\nWTV-{nonce}-exit-0\n"
+            );
+            let child = canned_child(0, output.as_bytes(), b"");
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        let probe_target = target();
+        validate_work_tree_with(&banner_spawner, &probe_target)
+            .await
+            .unwrap();
+        let recorded = seen_args.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        if let Some(socket) = multiplex_socket(&probe_target) {
+            assert!(recorded[0].contains(&"ControlMaster=auto".to_string()));
+            assert!(recorded[0].contains(&format!(
+                "ControlPath={}",
+                escape_control_path(&socket)
+            )));
+        }
     }
 
     #[tokio::test]
     async fn validation_rejects_a_non_work_tree() {
-        let spawner = canned_spawner(
-            128,
-            b"",
-            b"fatal: not a git repository (or any of the parent directories): .git\n",
+        let (spawner, _) = batch_fake_spawner_with_stderr(
+            vec![(128, Vec::new())],
+            b"fatal: not a git repository (or any of the parent directories): .git\n".to_vec(),
         );
         let error = validate_work_tree_with(&spawner, &target()).await.unwrap_err();
         assert_eq!(error.code, "not_a_work_tree");
         // Any other git failure keeps git's own diagnostic.
-        let spawner = canned_spawner(1, b"", b"fatal: something else\n");
+        let (spawner, _) = batch_fake_spawner_with_stderr(
+            vec![(1, Vec::new())],
+            b"fatal: something else\n".to_vec(),
+        );
         let error = validate_work_tree_with(&spawner, &target()).await.unwrap_err();
         assert_eq!(error.code, "git_execution");
     }

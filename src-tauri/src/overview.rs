@@ -1,7 +1,7 @@
 use crate::git::{
-    git_args, git_execution_error, is_default_row, parse_branch_records, parse_worktrees,
-    primary_branch_preferring, read_target, run_git, run_git_with_env, run_remote_batch_with,
-    BatchFragment, BranchRecord, BranchSummary, ReadTarget, RemoteTarget,
+    dir_git_command, git_args, git_execution_error, is_default_row, parse_branch_records,
+    parse_worktrees, primary_branch_preferring, read_target, run_git, run_git_command,
+    run_remote_batch_with, BatchFragment, BranchRecord, BranchSummary, ReadTarget, RemoteTarget,
 };
 use crate::store::repo_default_base_in_pool;
 use crate::CommandError;
@@ -47,13 +47,16 @@ pub(crate) async fn branch_inventory(
     }
 }
 
-async fn branch_inventory_local(path: &Path, stored: Option<String>) -> Result<BranchInventory, CommandError> {
-    let (exit_code, stdout, stderr) = run_git_with_env(
+fn branch_inventory_command(path: &Path) -> Result<tokio::process::Command, CommandError> {
+    dir_git_command(
         path,
         &["for-each-ref", "refs/heads", "refs/remotes", BRANCH_FORMAT],
         BRANCH_INVENTORY_ENV,
     )
-    .await?;
+}
+
+async fn branch_inventory_local(path: &Path, stored: Option<String>) -> Result<BranchInventory, CommandError> {
+    let (exit_code, stdout, stderr) = run_git_command(branch_inventory_command(path)?).await?;
     if exit_code != 0 {
         return Err(git_execution_error(&stderr));
     }
@@ -977,8 +980,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_branch_inventory_pins_c_locale_for_upstream_track() {
-        assert!(BRANCH_INVENTORY_ENV.contains(&("LC_ALL", "C")));
-        assert!(BRANCH_INVENTORY_ENV.contains(&("LANG", "C")));
+        use std::ffi::OsStr;
 
         let origin = test_repo("locale-track-origin");
         test_git(&origin, &["branch", "-M", "main"]);
@@ -1008,6 +1010,25 @@ mod tests {
         }
         test_git(&clone, &["fetch", "--quiet", "origin"]);
 
+        // Assert directly on the production command builder used by
+        // `branch_inventory_local` so dropping the locale pin fails this test.
+        let prod_command = branch_inventory_command(&clone).unwrap();
+        let prod_envs = prod_command.as_std().get_envs().collect::<Vec<_>>();
+        assert_eq!(
+            prod_envs
+                .iter()
+                .find(|(name, _)| *name == OsStr::new("LC_ALL"))
+                .and_then(|(_, value)| *value),
+            Some(OsStr::new("C"))
+        );
+        assert_eq!(
+            prod_envs
+                .iter()
+                .find(|(name, _)| *name == OsStr::new("LANG"))
+                .and_then(|(_, value)| *value),
+            Some(OsStr::new("C"))
+        );
+
         let inventory = branch_inventory_local(&clone, None).await.unwrap();
         let main = inventory
             .branches
@@ -1017,7 +1038,7 @@ mod tests {
         assert_eq!((main.ahead, main.behind), (Some(1), Some(2)));
 
         // Isolated child git seeded with German locale env and overridden by
-        // BRANCH_INVENTORY_ENV still emits English `[ahead 1, behind 2]`.
+        // the production command's env still emits English `[ahead 1, behind 2]`.
         let mut cmd = StdCommand::new("git");
         cmd.arg("-C")
             .arg(&clone)
@@ -1025,8 +1046,10 @@ mod tests {
             .env("LC_ALL", "de_DE.UTF-8")
             .env("LANG", "de_DE.UTF-8")
             .env("LANGUAGE", "de");
-        for (name, value) in BRANCH_INVENTORY_ENV {
-            cmd.env(name, value);
+        for (name, value) in prod_envs {
+            if let Some(value) = value {
+                cmd.env(name, value);
+            }
         }
         let output = cmd.output().unwrap();
         assert!(output.status.success());
