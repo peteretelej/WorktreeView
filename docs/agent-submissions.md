@@ -205,7 +205,7 @@ announces the arrival with a visible cue naming the agent. On the desktop app, t
 The endpoint accepts a second method, `refresh_repo`: a ping that asks
 the app to refresh one open repository's remote-tracking refs. The ping
 reuses the app's own refresh path unchanged (remote-tracking refs only,
-a 60 second deadline, bounded output) and the app owns the operation;
+a 300 second deadline, bounded output) and the app owns the operation;
 agents never drive Git themselves.
 
 POST to the same URL with the same authorization header and strict
@@ -292,9 +292,14 @@ Error responses carry `{ "code", "message" }`:
 | `-32003` | request body exceeds the 3 MiB transport guard |
 
 HTTP status mirrors the transport-level outcomes: 401 for auth failures
-and 413 for oversized bodies, both with a JSON-RPC body; non-POST methods
-get 405 and unknown paths 404 with short plain-text bodies. All
-JSON-RPC-framed outcomes otherwise use 200.
+and 413 for oversized bodies, both with a JSON-RPC body; 400 Bad Request
+for malformed or conflicting `Content-Length` headers or requests combining
+`Transfer-Encoding` and `Content-Length`, 501 Not Implemented for
+unsupported transfer-codings, 405 for non-POST methods, 404 for unknown
+paths, and 503 Service Unavailable on `GET /events` when SSE subscriber
+capacity is full, all with short plain-text bodies. Bounded
+`Transfer-Encoding: chunked` request bodies are decoded up to the 3 MiB
+transport guard. All JSON-RPC-framed outcomes otherwise use 200.
 
 ### Size caps and stale tokens
 
@@ -413,7 +418,7 @@ the transport layer (HTTP 401, `-32001`).
 | Tool | Params (required bold) | Result payload | Execution failures |
 | --- | --- | --- | --- |
 | `list_repos` | none | array of repo rows: `path`, `name`, `created_at`, `last_opened_at`, `pinned_at` | - |
-| `list_review_targets` | `repo_path` | `worktrees` (`path`, `branch`, `head`), `branches` and `remote_branches` (`ref_name`, `head`, `author`, `subject`, `commit_date`, `upstream`, `ahead`, `behind`) | unknown repo |
+| `list_review_targets` | `repo_path` | `worktrees` (`path`, `branch`, `head`), `branches` and `remote_branches` (`ref_name`, `head`, `author`, `subject`, `commit_date`, `upstream`, `ahead`, `behind`, `merged`) | unknown repo |
 | `list_comments` | `repo_path`, `base_sha`, `target_key`, `target_kind` | array of stored comments with anchor fields as stored (canvas documents carry their `kind` slug) | - |
 | `list_submissions` | `repo_path`, `base_sha`, `target_key`, `target_kind` | array of stored submissions with typed `sections` | - |
 | `list_canvas_docs` | `repo_path` | array of canvas documents: kind-marked root comments (`walkthrough`, `notes`, ...) newest first, each flattened with the pinned review identity (`base_sha`, `target_key`, `target_kind`) its references resolve against | unknown repo |
@@ -596,9 +601,11 @@ depends on.
   issues no `Mcp-Session-Id`: a legacy client must tolerate stateless
   per-request connections and must not require an SSE stream (`GET`
   answers `405`).
-- Connections are served one at a time and each connection is one request
-  with a bounded 30 s stall window: concurrent agent calls queue behind
-  each other. Agents doing parallel work should tolerate the latency.
+- Connections are served concurrently up to bounded limits (128 total
+  connections, with a 64-connection SSE sub-limit), with a 30 s per-phase
+  I/O stall limit and a 330 s handler execution ceiling (above the 300 s
+  fetch deadline). Agents doing parallel work should still keep calls small
+  and avoid tight poll loops.
 - The endpoint binds the address and port configured in the Settings Agent
   API section (loopback `127.0.0.1:9888` by default); nothing is reachable
   from outside the machine unless the listen address is changed there.
