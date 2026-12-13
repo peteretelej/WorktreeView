@@ -5,7 +5,8 @@ use crate::git::{
     effective_head_ref, ensure_work_tree, filter_override_args, fragment_sha, git_args,
     git_execution_error, has_git_dir_segment, no_index_diff_fragment,
     parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
-    parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_blob_failure,
+    parse_name_status, parse_numstat, parse_remote_toplevel, parse_untracked_paths,
+    partial_clone_blob_failure,
     partial_clone_failure, partial_clone_tree_failure, primary_branch_preferring, read_target,
     read_worktree_target, reject_applicable_filters,
     resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch_with,
@@ -559,7 +560,19 @@ async fn refs_inventory_remote_with(
     })
 }
 
-// One bounded probe per page: `rev-list --no-walk <page SHAs> --not <against>`
+fn ancestry_rev_list_args(commits: &[CommitInfo], against_sha: &str) -> Vec<String> {
+    let mut owned_args: Vec<String> = Vec::with_capacity(commits.len() + 4);
+    owned_args.push("rev-list".into());
+    owned_args.push("--no-walk".into());
+    owned_args.extend(commits.iter().map(|commit| commit.sha.clone()));
+    owned_args.push("--not".into());
+    // Peeling to `^{commit}` ensures a non-commit OID fails fast instead of
+    // disabling `--no-walk` and walking the full repository history.
+    owned_args.push(format!("{against_sha}^{{commit}}"));
+    owned_args
+}
+
+// One bounded probe per page: `rev-list --no-walk <page SHAs> --not <against>^{commit}`
 // lists page commits that are NOT ancestors of `against`; everything absent
 // from the output is an ancestor. A probe failure is an error, never a silent
 // `false` flag, because the frontend default-base heuristic depends on it.
@@ -571,12 +584,7 @@ async fn mark_default_base_ancestors(
     if commits.is_empty() {
         return Ok(());
     }
-    let mut owned_args: Vec<String> = Vec::with_capacity(commits.len() + 4);
-    owned_args.push("rev-list".into());
-    owned_args.push("--no-walk".into());
-    owned_args.extend(commits.iter().map(|commit| commit.sha.clone()));
-    owned_args.push("--not".into());
-    owned_args.push(against_sha.into());
+    let owned_args = ancestry_rev_list_args(commits, against_sha);
     let args = git_args(&owned_args);
     let (exit_code, stdout, stderr) = run_git(path, &args).await?;
     if exit_code != 0 {
@@ -880,16 +888,23 @@ async fn commit_page_local(
     // key and its freshness proof. Literal start SHAs are content-addressed,
     // so the cache is consulted before resolving and a hit spawns nothing;
     // only a miss pays for a resolution (a gc-pruned SHA fails there).
-    // `against` resolves before every cache use: a symbolic base must be
-    // fresh, and a literal-SHA base is used as-is.
+    // Symbolic `against` resolves before every cache use; literal-SHA `against`
+    // checks warm cache as-is (0 spawns when both page and marks hit, preserving
+    // cached GC-pruned pages) and resolves via `rev-parse` on any page or marks
+    // miss so non-commits fail with `unresolvable_ref` and SHA-256 prefixes
+    // canonicalize.
     let start_sha: String;
-    let against_sha: Option<String>;
+    let mut against_sha: Option<String>;
+    let mut against_verified = true;
     let worktree_branch: Option<String>;
     let cached: Option<cache::CachedLogPage>;
     if literal_sha(&start_ref) {
         let start_key = start_ref.to_ascii_lowercase();
         against_sha = match &against {
-            Some(against) if literal_sha(against) => Some(against.to_ascii_lowercase()),
+            Some(against) if literal_sha(against) => {
+                against_verified = false;
+                Some(against.to_ascii_lowercase())
+            }
             Some(against) => Some(resolve_ref(&path, against).await?),
             None => None,
         };
@@ -944,7 +959,10 @@ async fn commit_page_local(
             worktree_branch = None;
         }
         against_sha = match &against {
-            Some(against) if literal_sha(against) => Some(against.to_ascii_lowercase()),
+            Some(against) if literal_sha(against) => {
+                against_verified = false;
+                Some(against.to_ascii_lowercase())
+            }
             Some(against) => Some(resolve_ref(&path, against).await?),
             None => None,
         };
@@ -963,7 +981,7 @@ async fn commit_page_local(
     let page = if let Some(cache::CachedLogPage {
         mut commits,
         has_more,
-        ..
+        has_refs,
     }) = cached
     {
         if let Some(against_sha) = &against_sha {
@@ -971,12 +989,44 @@ async fn commit_page_local(
             let non_ancestors = match cache::lookup_marks(pool, &shas, against_sha).await {
                 Some(non_ancestors) => non_ancestors,
                 None => {
-                    mark_default_base_ancestors(&path, &mut commits, against_sha).await?;
-                    let non_ancestors: Vec<bool> = commits
-                        .iter()
-                        .map(|commit| !commit.default_base_ancestor)
-                        .collect();
-                    cache::store_marks(pool, &shas, against_sha, &non_ancestors).await;
+                    let resolved_against = if against_verified {
+                        against_sha.clone()
+                    } else {
+                        resolve_ref(&path, against.as_deref().unwrap_or(against_sha)).await?
+                    };
+                    let canonicalized = resolved_against != *against_sha;
+                    let cached_canonical = if canonicalized {
+                        cache::lookup_marks(pool, &shas, &resolved_against).await
+                    } else {
+                        None
+                    };
+                    let non_ancestors = match cached_canonical {
+                        Some(non_ancestors) => non_ancestors,
+                        None => {
+                            mark_default_base_ancestors(&path, &mut commits, &resolved_against)
+                                .await?;
+                            let non_ancestors: Vec<bool> = commits
+                                .iter()
+                                .map(|commit| !commit.default_base_ancestor)
+                                .collect();
+                            cache::store_marks(pool, &shas, &resolved_against, &non_ancestors)
+                                .await;
+                            non_ancestors
+                        }
+                    };
+                    if canonicalized && has_refs {
+                        cache::store_log_page(
+                            pool,
+                            repo_path,
+                            &start_sha,
+                            &resolved_against,
+                            skip,
+                            limit,
+                            &commits,
+                            has_more,
+                        )
+                        .await;
+                    }
                     non_ancestors
                 }
             };
@@ -986,6 +1036,11 @@ async fn commit_page_local(
         }
         CommitPage { commits, has_more }
     } else {
+        if !against_verified {
+            if let Some(raw_against) = against.as_deref() {
+                against_sha = Some(resolve_ref(&path, raw_against).await?);
+            }
+        }
         let owned_args = vec![
             "log".into(),
             format!("--skip={skip}"),
@@ -1100,43 +1155,51 @@ async fn commit_page_remote_with(
         ]
     };
 
-    let (start_sha, against_sha, worktree_branch, cached, fetched_log) = if literal_sha(&start_ref)
-    {
-        let start_key = start_ref.to_ascii_lowercase();
-        let against_sha = match &against {
-            Some(against) if literal_sha(against) => Some(against.to_ascii_lowercase()),
-            Some(against) => {
-                let batch = run_remote_batch_with(
-                    spawner,
-                    target,
-                    &[batch_fragment(vec![
-                        "rev-parse".into(),
-                        "--verify".into(),
-                        "--quiet".into(),
-                        format!("{against}^{{commit}}"),
-                    ])],
-                )
-                .await?;
-                Some(fragment_sha(&batch, 0, against)?)
-            }
-            None => None,
-        };
-        match cache::lookup_log_page(
-            pool,
-            repo_path,
-            &start_key,
-            against_sha.as_deref().unwrap_or(""),
-            skip,
-            limit,
-        )
-        .await
-        {
-            Some(page) if page.has_refs => (start_key, against_sha, None, Some(page), None),
-            legacy => {
-                let batch = run_remote_batch_with(
-                    spawner,
-                    target,
-                    &[
+    let (start_sha, mut against_sha, against_verified, worktree_branch, cached, fetched_log) =
+        if literal_sha(&start_ref) {
+            let start_key = start_ref.to_ascii_lowercase();
+            let mut against_verified = true;
+            let mut against_sha = match &against {
+                Some(against) if literal_sha(against) => {
+                    against_verified = false;
+                    Some(against.to_ascii_lowercase())
+                }
+                Some(against) => {
+                    let batch = run_remote_batch_with(
+                        spawner,
+                        target,
+                        &[batch_fragment(vec![
+                            "rev-parse".into(),
+                            "--verify".into(),
+                            "--quiet".into(),
+                            format!("{against}^{{commit}}"),
+                        ])],
+                    )
+                    .await?;
+                    Some(fragment_sha(&batch, 0, against)?)
+                }
+                None => None,
+            };
+            match cache::lookup_log_page(
+                pool,
+                repo_path,
+                &start_key,
+                against_sha.as_deref().unwrap_or(""),
+                skip,
+                limit,
+            )
+            .await
+            {
+                Some(page) if page.has_refs => (
+                    start_key,
+                    against_sha,
+                    against_verified,
+                    None,
+                    Some(page),
+                    None,
+                ),
+                legacy => {
+                    let mut miss_fragments = vec![
                         batch_fragment(vec![
                             "rev-parse".into(),
                             "--verify".into(),
@@ -1144,103 +1207,139 @@ async fn commit_page_remote_with(
                             format!("{start_key}^{{commit}}"),
                         ]),
                         batch_fragment(log_args(&start_key)),
-                    ],
-                )
-                .await?;
-                // Evaluate `rev-parse` first so a GC-pruned literal SHA either
-                // falls back to a pre-0012 cached page or reports
-                // `content_unavailable` instead of the `log` fragment's error.
-                match fragment_sha(&batch, 0, &start_key) {
-                    Ok(start_sha) => {
-                        let log_stdout = batch.ok(1)?.stdout.clone();
-                        (start_sha, against_sha, None, None, Some(log_stdout))
-                    }
-                    Err(error) if error.code == "unresolvable_ref" => {
-                        if let Some(legacy_page) = legacy {
-                            (start_key, against_sha, None, Some(legacy_page), None)
-                        } else {
-                            return Err(CommandError::new(
-                                "content_unavailable",
-                                "This surface's content is no longer available in the repository.",
-                            ));
+                    ];
+                    let against_slot = if !against_verified {
+                        against_sha.as_deref().map(|raw_against| {
+                            let slot = miss_fragments.len();
+                            miss_fragments.push(batch_fragment(vec![
+                                "rev-parse".into(),
+                                "--verify".into(),
+                                "--quiet".into(),
+                                format!("{raw_against}^{{commit}}"),
+                            ]));
+                            slot
+                        })
+                    } else {
+                        None
+                    };
+                    let batch = run_remote_batch_with(spawner, target, &miss_fragments).await?;
+                    // Evaluate `rev-parse` first so a GC-pruned literal SHA either
+                    // falls back to a pre-0012 cached page or reports
+                    // `content_unavailable` instead of the `log` fragment's error.
+                    match fragment_sha(&batch, 0, &start_key) {
+                        Ok(start_sha) => {
+                            if let Some(slot) = against_slot {
+                                against_sha = Some(fragment_sha(
+                                    &batch,
+                                    slot,
+                                    against.as_deref().unwrap_or(""),
+                                )?);
+                            }
+                            let log_stdout = batch.ok(1)?.stdout.clone();
+                            (start_sha, against_sha, true, None, None, Some(log_stdout))
                         }
+                        Err(error) if error.code == "unresolvable_ref" => {
+                            if let Some(legacy_page) = legacy {
+                                (
+                                    start_key,
+                                    against_sha,
+                                    against_verified,
+                                    None,
+                                    Some(legacy_page),
+                                    None,
+                                )
+                            } else {
+                                return Err(CommandError::new(
+                                    "content_unavailable",
+                                    "This surface's content is no longer available in the repository.",
+                                ));
+                            }
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 }
             }
-        }
-    } else {
-        let mut fragments: Vec<BatchFragment> = Vec::new();
-        if !explicit_start {
-            fragments.push(batch_fragment(vec![
-                "rev-parse".into(),
-                "HEAD^{commit}".into(),
-                "--symbolic-full-name".into(),
-                "HEAD".into(),
-            ]));
         } else {
-            fragments.push(batch_fragment(vec![
-                "rev-parse".into(),
-                "--verify".into(),
-                "--quiet".into(),
-                format!("{start_ref}^{{commit}}"),
-            ]));
-        }
-        let mut against_sha = None;
-        let against_slot = match &against {
-            Some(against) if literal_sha(against) => {
-                against_sha = Some(against.to_ascii_lowercase());
-                None
-            }
-            Some(against) => {
-                let slot = fragments.len();
+            let mut fragments: Vec<BatchFragment> = Vec::new();
+            if !explicit_start {
+                fragments.push(batch_fragment(vec![
+                    "rev-parse".into(),
+                    "HEAD^{commit}".into(),
+                    "--symbolic-full-name".into(),
+                    "HEAD".into(),
+                ]));
+            } else {
                 fragments.push(batch_fragment(vec![
                     "rev-parse".into(),
                     "--verify".into(),
                     "--quiet".into(),
-                    format!("{against}^{{commit}}"),
+                    format!("{start_ref}^{{commit}}"),
                 ]));
-                Some(slot)
             }
-            None => None,
+            let mut against_sha = None;
+            let mut against_verified = true;
+            let against_slot = match &against {
+                Some(against) if literal_sha(against) => {
+                    against_sha = Some(against.to_ascii_lowercase());
+                    against_verified = false;
+                    None
+                }
+                Some(against) => {
+                    let slot = fragments.len();
+                    fragments.push(batch_fragment(vec![
+                        "rev-parse".into(),
+                        "--verify".into(),
+                        "--quiet".into(),
+                        format!("{against}^{{commit}}"),
+                    ]));
+                    Some(slot)
+                }
+                None => None,
+            };
+            let batch = run_remote_batch_with(spawner, target, &fragments).await?;
+            let (start_sha, worktree_branch) = if !explicit_start {
+                let fragment = batch.ok(0).map_err(|_| {
+                    CommandError::new(
+                        "unresolvable_ref",
+                        "The ref 'HEAD' does not resolve to a commit.",
+                    )
+                })?;
+                let (sha, branch) = parse_head_with_branch(&fragment.stdout)?;
+                (sha, Some(branch))
+            } else {
+                (fragment_sha(&batch, 0, &start_ref)?, None)
+            };
+            if let Some(slot) = against_slot {
+                against_sha = Some(fragment_sha(
+                    &batch,
+                    slot,
+                    against.as_deref().unwrap_or(""),
+                )?);
+            }
+            let cached = cache::lookup_log_page(
+                pool,
+                repo_path,
+                &start_sha,
+                against_sha.as_deref().unwrap_or(""),
+                skip,
+                limit,
+            )
+            .await
+            .filter(|page| page.has_refs);
+            (
+                start_sha,
+                against_sha,
+                against_verified,
+                worktree_branch,
+                cached,
+                None,
+            )
         };
-        let batch = run_remote_batch_with(spawner, target, &fragments).await?;
-        let (start_sha, worktree_branch) = if !explicit_start {
-            let fragment = batch.ok(0).map_err(|_| {
-                CommandError::new(
-                    "unresolvable_ref",
-                    "The ref 'HEAD' does not resolve to a commit.",
-                )
-            })?;
-            let (sha, branch) = parse_head_with_branch(&fragment.stdout)?;
-            (sha, Some(branch))
-        } else {
-            (fragment_sha(&batch, 0, &start_ref)?, None)
-        };
-        if let Some(slot) = against_slot {
-            against_sha = Some(fragment_sha(
-                &batch,
-                slot,
-                against.as_deref().unwrap_or(""),
-            )?);
-        }
-        let cached = cache::lookup_log_page(
-            pool,
-            repo_path,
-            &start_sha,
-            against_sha.as_deref().unwrap_or(""),
-            skip,
-            limit,
-        )
-        .await
-        .filter(|page| page.has_refs);
-        (start_sha, against_sha, worktree_branch, cached, None)
-    };
 
     let page = if let Some(cache::CachedLogPage {
         mut commits,
         has_more,
-        ..
+        has_refs,
     }) = cached
     {
         if let Some(against_sha) = &against_sha {
@@ -1248,18 +1347,43 @@ async fn commit_page_remote_with(
             let non_ancestors = match cache::lookup_marks(pool, &shas, against_sha).await {
                 Some(non_ancestors) => non_ancestors,
                 None => {
-                    mark_default_base_ancestors_remote_with(
-                        spawner,
-                        target,
-                        &mut commits,
-                        against_sha,
-                    )
-                    .await?;
+                    let resolved_against = if against_verified {
+                        mark_default_base_ancestors_remote_with(
+                            spawner,
+                            target,
+                            &mut commits,
+                            against_sha,
+                        )
+                        .await?;
+                        against_sha.clone()
+                    } else {
+                        resolve_and_mark_default_base_ancestors_remote_with(
+                            spawner,
+                            target,
+                            &mut commits,
+                            against_sha,
+                            against.as_deref().unwrap_or(against_sha),
+                        )
+                        .await?
+                    };
                     let non_ancestors: Vec<bool> = commits
                         .iter()
                         .map(|commit| !commit.default_base_ancestor)
                         .collect();
-                    cache::store_marks(pool, &shas, against_sha, &non_ancestors).await;
+                    cache::store_marks(pool, &shas, &resolved_against, &non_ancestors).await;
+                    if resolved_against != *against_sha && has_refs {
+                        cache::store_log_page(
+                            pool,
+                            repo_path,
+                            &start_sha,
+                            &resolved_against,
+                            skip,
+                            limit,
+                            &commits,
+                            has_more,
+                        )
+                        .await;
+                    }
                     non_ancestors
                 }
             };
@@ -1272,10 +1396,46 @@ async fn commit_page_remote_with(
         let stdout = match fetched_log {
             Some(stdout) => stdout,
             None => {
-                let log_batch =
-                    run_remote_batch_with(spawner, target, &[batch_fragment(log_args(&start_sha))])
+                if !against_verified {
+                    if let Some(raw_against) = against_sha.as_deref() {
+                        let log_batch = run_remote_batch_with(
+                            spawner,
+                            target,
+                            &[
+                                batch_fragment(vec![
+                                    "rev-parse".into(),
+                                    "--verify".into(),
+                                    "--quiet".into(),
+                                    format!("{raw_against}^{{commit}}"),
+                                ]),
+                                batch_fragment(log_args(&start_sha)),
+                            ],
+                        )
                         .await?;
-                log_batch.ok(0)?.stdout.clone()
+                        against_sha = Some(fragment_sha(
+                            &log_batch,
+                            0,
+                            against.as_deref().unwrap_or(raw_against),
+                        )?);
+                        log_batch.ok(1)?.stdout.clone()
+                    } else {
+                        let log_batch = run_remote_batch_with(
+                            spawner,
+                            target,
+                            &[batch_fragment(log_args(&start_sha))],
+                        )
+                        .await?;
+                        log_batch.ok(0)?.stdout.clone()
+                    }
+                } else {
+                    let log_batch = run_remote_batch_with(
+                        spawner,
+                        target,
+                        &[batch_fragment(log_args(&start_sha))],
+                    )
+                    .await?;
+                    log_batch.ok(0)?.stdout.clone()
+                }
             }
         };
         let mut commits = parse_commits(&stdout)?;
@@ -1322,6 +1482,14 @@ async fn commit_page_remote_with(
     Ok(page)
 }
 
+fn apply_ancestry_marks(commits: &mut [CommitInfo], stdout: &[u8]) {
+    let excluded = String::from_utf8_lossy(stdout);
+    let non_ancestors: Vec<&str> = excluded.split_whitespace().collect();
+    for commit in commits.iter_mut() {
+        commit.default_base_ancestor = !non_ancestors.contains(&commit.sha.as_str());
+    }
+}
+
 async fn mark_default_base_ancestors_remote_with(
     spawner: &crate::git::Spawner,
     target: &RemoteTarget,
@@ -1331,20 +1499,39 @@ async fn mark_default_base_ancestors_remote_with(
     if commits.is_empty() {
         return Ok(());
     }
-    let mut owned_args: Vec<String> = Vec::with_capacity(commits.len() + 4);
-    owned_args.push("rev-list".into());
-    owned_args.push("--no-walk".into());
-    owned_args.extend(commits.iter().map(|commit| commit.sha.clone()));
-    owned_args.push("--not".into());
-    owned_args.push(against_sha.into());
+    let owned_args = ancestry_rev_list_args(commits, against_sha);
     let batch = run_remote_batch_with(spawner, target, &[batch_fragment(owned_args)]).await?;
     let fragment = batch.ok(0)?;
-    let excluded = String::from_utf8_lossy(&fragment.stdout).into_owned();
-    let non_ancestors: Vec<&str> = excluded.split_whitespace().collect();
-    for commit in commits.iter_mut() {
-        commit.default_base_ancestor = !non_ancestors.contains(&commit.sha.as_str());
-    }
+    apply_ancestry_marks(commits, &fragment.stdout);
     Ok(())
+}
+
+// Batches literal `against` verification and canonicalization alongside
+// `rev-list --no-walk ... --not <against>^{commit}` on a marks miss so
+// non-commits fail fast without an extra SSH round trip or history walk.
+async fn resolve_and_mark_default_base_ancestors_remote_with(
+    spawner: &crate::git::Spawner,
+    target: &RemoteTarget,
+    commits: &mut [CommitInfo],
+    against_sha: &str,
+    against_label: &str,
+) -> Result<String, CommandError> {
+    let resolve = batch_fragment(vec![
+        "rev-parse".into(),
+        "--verify".into(),
+        "--quiet".into(),
+        format!("{against_sha}^{{commit}}"),
+    ]);
+    if commits.is_empty() {
+        let batch = run_remote_batch_with(spawner, target, &[resolve]).await?;
+        return fragment_sha(&batch, 0, against_label);
+    }
+    let rev_list = batch_fragment(ancestry_rev_list_args(commits, against_sha));
+    let batch = run_remote_batch_with(spawner, target, &[resolve, rev_list]).await?;
+    let canonical = fragment_sha(&batch, 0, against_label)?;
+    let fragment = batch.ok(1)?;
+    apply_ancestry_marks(commits, &fragment.stdout);
+    Ok(canonical)
 }
 
 pub(crate) async fn review_changes(
@@ -1846,17 +2033,24 @@ async fn review_patch_untracked_remote_with(
     target: &RemoteTarget,
     file: &str,
 ) -> Result<FilePatch, CommandError> {
-    let check = batch_fragment(vec![
+    let mut check_fragments = vec![batch_fragment(vec![
         "ls-files".into(),
         "--others".into(),
         "--exclude-standard".into(),
         "-z".into(),
         "--".into(),
         format!(":(literal){file}"),
-    ]);
+    ])];
+    let needs_toplevel = !target.path.starts_with('/');
+    if needs_toplevel {
+        check_fragments.push(batch_fragment(vec![
+            "rev-parse".into(),
+            "--show-toplevel".into(),
+        ]));
+    }
     // Verify untracked status in a separate batch before invoking host-side
     // `git diff --no-index`, so non-untracked paths never reach `--no-index`.
-    let check_batch = run_remote_batch_with(spawner, target, &[check]).await?;
+    let check_batch = run_remote_batch_with(spawner, target, &check_fragments).await?;
     let listed = parse_untracked_paths(&check_batch.ok(0)?.stdout)?;
     if !listed.iter().any(|untracked| untracked == file) {
         return Err(CommandError::new(
@@ -1864,8 +2058,13 @@ async fn review_patch_untracked_remote_with(
             "The selected file is not an untracked review file.",
         ));
     }
-    let numstat = no_index_diff_fragment(&target.path, file, true);
-    let patch = no_index_diff_fragment(&target.path, file, false);
+    let worktree_root = if needs_toplevel {
+        parse_remote_toplevel(&check_batch.ok(1)?.stdout)?
+    } else {
+        target.path.clone()
+    };
+    let numstat = no_index_diff_fragment(&worktree_root, file, true);
+    let patch = no_index_diff_fragment(&worktree_root, file, false);
     let diff_batch = run_remote_batch_with(spawner, target, &[numstat, patch]).await?;
     // `git diff --no-index -- /dev/null <file>` exits 1 with non-empty output
     // for every existing file (even 0-byte files), whereas a vanished file
@@ -5315,7 +5514,7 @@ repo.to_str().unwrap().into(),
             ],
             vec![
                 (0, b"M\0a.txt\0M\0asset.lfs\0".to_vec()),
-                (0, b"1\t0\ta.txt\01\t0\tasset.lfs\0".to_vec()),
+                (0, b"1\t0\ta.txt\x001\t0\tasset.lfs\0".to_vec()),
             ],
             vec![(
                 0,
@@ -5336,15 +5535,17 @@ repo.to_str().unwrap().into(),
         .await
         .unwrap_err();
         assert_eq!(err.code, "git_filter_unsupported");
-        let recorded_scripts = scripts.lock().unwrap();
-        let recorded_stdins = stdins.lock().unwrap();
-        assert_eq!(recorded_scripts.len(), 3);
-        assert!(!recorded_scripts[2].contains("printf"));
-        assert!(recorded_scripts[2].contains("'check-attr' '-z' '--stdin' 'filter'"));
-        assert_eq!(
-            recorded_stdins[2].as_deref(),
-            Some(b"a.txt\0asset.lfs\0".as_slice())
-        );
+        {
+            let recorded_scripts = scripts.lock().unwrap();
+            let recorded_stdins = stdins.lock().unwrap();
+            assert_eq!(recorded_scripts.len(), 3);
+            assert!(!recorded_scripts[2].contains("printf"));
+            assert!(recorded_scripts[2].contains("'check-attr' '-z' '--stdin' 'filter'"));
+            assert_eq!(
+                recorded_stdins[2].as_deref(),
+                Some(b"a.txt\0asset.lfs\0".as_slice())
+            );
+        }
 
         // 2. review_patch_remote_with streams the single path over SshSpawn.stdin with no printf.
         let (spawner, scripts, stdins) = wrap_with_stdin(vec![
@@ -5595,13 +5796,15 @@ repo.to_str().unwrap().into(),
         .await
         .unwrap();
         assert_eq!(remote_page.commits[0].sha, docs_sha);
-        let page_scripts = page_scripts.lock().unwrap();
-        assert_eq!(page_scripts.len(), 2);
-        assert!(
-            page_scripts[1].contains(&format!("'{docs_sha}' '--'")),
-            "remote commit_page log must terminate revisions with `--`: {}",
-            page_scripts[1]
-        );
+        {
+            let page_scripts = page_scripts.lock().unwrap();
+            assert_eq!(page_scripts.len(), 2);
+            assert!(
+                page_scripts[1].contains(&format!("'{docs_sha}' '--'")),
+                "remote commit_page log must terminate revisions with `--`: {}",
+                page_scripts[1]
+            );
+        }
 
         let detail_record = format!(
             "{docs_sha}\0A U Thor\0Fri Jan 2 03:04:05 2026 +0000\0\0branch docs\0body\n"
@@ -5738,11 +5941,13 @@ repo.to_str().unwrap().into(),
         )
         .await
         .unwrap();
-        let warm_scripts = warm_scripts.lock().unwrap();
-        assert_eq!(warm_scripts.len(), 1);
-        assert!(warm_scripts[0].contains("'rev-parse'"));
-        assert!(!warm_scripts[0].contains("'log'"));
-        assert!(!warm_scripts[0].contains("'rev-list'"));
+        {
+            let warm_scripts = warm_scripts.lock().unwrap();
+            assert_eq!(warm_scripts.len(), 1);
+            assert!(warm_scripts[0].contains("'rev-parse'"));
+            assert!(!warm_scripts[0].contains("'log'"));
+            assert!(!warm_scripts[0].contains("'rev-list'"));
+        }
         assert_eq!(warm_page, cold_marked);
 
         // 4. Cached literal SHA with symbolic `against`: resolves `against`
@@ -5761,9 +5966,11 @@ repo.to_str().unwrap().into(),
         )
         .await
         .unwrap();
-        let sym_against_scripts = sym_against_scripts.lock().unwrap();
-        assert_eq!(sym_against_scripts.len(), 1);
-        assert!(!sym_against_scripts[0].contains("'log'"));
+        {
+            let sym_against_scripts = sym_against_scripts.lock().unwrap();
+            assert_eq!(sym_against_scripts.len(), 1);
+            assert!(!sym_against_scripts[0].contains("'log'"));
+        }
         assert_eq!(cached_with_against, cold_marked);
 
         // 5. Uncached GC-pruned literal SHA runs 1 combined batch (rev-parse +
@@ -6579,5 +6786,758 @@ repo.to_str().unwrap().into(),
             inventory.default_base.as_deref(),
             Some("refs/remotes/origin/develop")
         );
+    }
+
+    #[tokio::test]
+    async fn literal_against_rejects_non_commits_and_missing_shas_without_poisoning_cache() {
+        let repo = test_repo("against-verify-local");
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+        test_git(&repo, &["branch", "-M", "main"]);
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        test_git(&repo, &["add", "tracked.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "base commit"]);
+        let main_sha = test_rev_parse(&repo, "refs/heads/main");
+        test_git(&repo, &["checkout", "--quiet", "-b", "feature"]);
+        std::fs::write(repo.join("feature.txt"), "feature\n").unwrap();
+        test_git(&repo, &["add", "feature.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "feature commit"]);
+        let head_sha = test_rev_parse(&repo, "HEAD");
+        let tree_oid = test_rev_parse(&repo, "HEAD^{tree}");
+        let blob_oid = test_rev_parse(&repo, "HEAD:tracked.txt");
+        let missing_40 = "f".repeat(40);
+        let missing_64 = "e".repeat(64);
+
+        // (a) Tree and blob OIDs in `against` fail with `unresolvable_ref` and
+        // never write poisoned rows to `log_pages` or `ancestry_marks`.
+        for bad_oid in [&tree_oid, &blob_oid] {
+            for start in [None, Some(head_sha.clone())] {
+                let err = commit_page(
+                    &pool,
+                    &repo_path,
+                    repo_path.clone(),
+                    start,
+                    Some(bad_oid.clone()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.code, "unresolvable_ref", "bad_oid={bad_oid}");
+            }
+            let log_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+            )
+            .bind(&repo_path)
+            .bind(bad_oid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mark_rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                    .bind(bad_oid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(log_rows, 0);
+            assert_eq!(mark_rows, 0);
+        }
+
+        // Defense in depth: the `^{commit}` peel rejects a tree OID directly at
+        // the rev-list sink rather than walking history.
+        let mut probe_commits = vec![CommitInfo {
+            sha: head_sha.clone(),
+            subject: "feature commit".into(),
+            author: "Test".into(),
+            date: "2026-01-01T00:00:00+00:00".into(),
+            refs: Vec::new(),
+            parents: Vec::new(),
+            default_base_ancestor: false,
+        }];
+        let sink_err = mark_default_base_ancestors(&repo, &mut probe_commits, &tree_oid)
+            .await
+            .unwrap_err();
+        assert_eq!(sink_err.code, "git_execution");
+
+        // (b) Nonexistent 40- and 64-char SHAs fail with `unresolvable_ref` on
+        // both non-empty and empty (`skip` past history) pages without caching.
+        for missing in [&missing_40, &missing_64] {
+            for skip in [None, Some(100)] {
+                for start in [None, Some(head_sha.clone())] {
+                    let err = commit_page(
+                        &pool,
+                        &repo_path,
+                        repo_path.clone(),
+                        start,
+                        Some(missing.clone()),
+                        skip,
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(err.code, "unresolvable_ref", "missing={missing} skip={skip:?}");
+                }
+            }
+            let log_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+            )
+            .bind(&repo_path)
+            .bind(missing)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mark_rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                    .bind(missing)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(log_rows, 0);
+            assert_eq!(mark_rows, 0);
+        }
+
+        // (d) Warm (log_pages + ancestry_marks) hit with literal `against`
+        // spawns 0 git children and preserves cached GC-pruned pages.
+        let warm_seed = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            Some(main_sha.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!warm_seed.commits[0].default_base_ancestor);
+        assert!(warm_seed.commits[1].default_base_ancestor);
+
+        let (spawns, warm_hit) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.to_ascii_uppercase()),
+            Some(main_sha.to_ascii_uppercase()),
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(warm_hit.unwrap(), warm_seed);
+
+        // Marks-miss edge case on a warm `log_pages` row with a tree OID in
+        // `against` fails with `unresolvable_ref` before running rev-list.
+        cache::store_log_page(
+            &pool,
+            &repo_path,
+            &head_sha,
+            &tree_oid,
+            0,
+            100,
+            &warm_seed.commits,
+            false,
+        )
+        .await;
+        let marks_miss_err = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            Some(tree_oid.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(marks_miss_err.code, "unresolvable_ref");
+        let poisoned_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&tree_oid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(poisoned_marks, 0);
+
+        // Prune `feature` and confirm warm (log_pages + ancestry_marks) still
+        // serves with 0 spawns.
+        test_git(&repo, &["checkout", "--quiet", "main"]);
+        test_git(&repo, &["branch", "-D", "feature"]);
+        test_git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
+        test_git(&repo, &["gc", "--prune=now"]);
+        let (spawns, pruned_hit) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            Some(main_sha.clone()),
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(pruned_hit.unwrap(), warm_seed);
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn literal_against_sha256_prefix_canonicalizes_on_page_and_marks_miss() {
+        let repo = test_path("against-sha256-prefix");
+        std::fs::create_dir(&repo).unwrap();
+        test_git(&repo, &["init", "--quiet", "--object-format=sha256"]);
+        test_git(&repo, &["config", "user.name", "Test"]);
+        test_git(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        test_git(&repo, &["add", "tracked.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "base"]);
+        let base_sha = test_rev_parse(&repo, "HEAD");
+        std::fs::write(repo.join("tracked.txt"), "feature\n").unwrap();
+        test_git(&repo, &["add", "tracked.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "feature"]);
+        let head_sha = test_rev_parse(&repo, "HEAD");
+        assert_eq!(base_sha.len(), 64);
+        assert_eq!(head_sha.len(), 64);
+        let base_prefix = base_sha[..40].to_string();
+
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+
+        // 1. Page miss with 40-char SHA-256 prefix canonicalizes to 64-char OID
+        // in both `log_pages` and `ancestry_marks`.
+        let page = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            Some(base_prefix.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!page.commits[0].default_base_ancestor);
+        assert!(page.commits[1].default_base_ancestor);
+        let prefix_pages: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+        )
+        .bind(&repo_path)
+        .bind(&base_prefix)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let canonical_pages: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+        )
+        .bind(&repo_path)
+        .bind(&base_sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let prefix_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&base_prefix)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let canonical_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&base_sha)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(prefix_pages, 0);
+        assert_eq!(canonical_pages, 1);
+        assert_eq!(prefix_marks, 0);
+        assert_eq!(canonical_marks, 2);
+
+        let (spawns, warm) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            Some(base_sha.clone()),
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(warm.unwrap(), page);
+
+        // 2. Marks miss on a pre-existing `log_pages` row keyed by the 40-char
+        // prefix resolves to the 64-char OID, stores marks under the canonical
+        // OID, and populates the canonical `log_pages` key.
+        sqlx::query("DELETE FROM ancestry_marks")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM log_pages WHERE repo_path = ?")
+            .bind(&repo_path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        cache::store_log_page(
+            &pool,
+            &repo_path,
+            &head_sha,
+            &base_prefix,
+            0,
+            100,
+            &page.commits,
+            false,
+        )
+        .await;
+        let resolved_on_marks_miss = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            Some(base_prefix.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_on_marks_miss, page);
+        let prefix_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&base_prefix)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let canonical_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&base_sha)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(prefix_marks, 0);
+        assert_eq!(canonical_marks, 2);
+        let (spawns, canonical_hit) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            Some(base_sha.clone()),
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(canonical_hit.unwrap(), page);
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_literal_against_verifies_canonicalizes_and_keeps_warm_zero_spawn() {
+        let pool = test_pool().await;
+        let target = remote_target("/srv/repo");
+        let repo_path = "dev@host.example:/srv/repo";
+        seed_repo(&pool, repo_path).await;
+
+        let head_sha = "1".repeat(40);
+        let base_sha = "2".repeat(40);
+        let tree_oid = "a".repeat(40);
+        let missing_40 = "f".repeat(40);
+        let missing_64 = "e".repeat(64);
+        let log_records = format!(
+            "{head_sha}\0feature tip\0A U Thor\02026-01-02T03:04:05+00:00\0refs/heads/feature\0{base_sha}\n\
+             {base_sha}\0base commit\0A U Thor\02026-01-01T03:04:05+00:00\0refs/heads/main\0\n"
+        );
+
+        // (a) Tree OID in `against`: literal start batches rev-parse(start) +
+        // log + rev-parse(against) in 1 SSH call and rejects with
+        // `unresolvable_ref` without caching.
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (0, format!("{head_sha}\n").into_bytes()),
+            (0, log_records.as_bytes().to_vec()),
+            (128, Vec::new()),
+        ]]);
+        let err = commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_sha.clone()),
+            Some(tree_oid.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "unresolvable_ref");
+        {
+            let recorded = scripts.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(recorded[0].contains(&format!("'{tree_oid}^{{commit}}'")));
+        }
+
+        // Symbolic start + tree OID in `against`: Batch 1 resolves HEAD, Batch 2
+        // batches rev-parse(against) + log (0 extra SSH round trips) and rejects.
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![(0, format!("{head_sha}\nrefs/heads/feature\n").into_bytes())],
+            vec![(128, Vec::new()), (0, log_records.as_bytes().to_vec())],
+        ]);
+        let err = commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            None,
+            Some(tree_oid.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "unresolvable_ref");
+        {
+            let recorded = scripts.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[1].contains(&format!("'{tree_oid}^{{commit}}'")));
+        }
+        let tree_log_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+        )
+        .bind(repo_path)
+        .bind(&tree_oid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tree_log_rows, 0);
+
+        // (b) Nonexistent 40- and 64-char SHAs fail with `unresolvable_ref` on
+        // both non-empty and empty (`skip` past history) pages without caching.
+        for missing in [&missing_40, &missing_64] {
+            for (skip, log_out) in [(None, log_records.as_bytes().to_vec()), (Some(100), Vec::new())]
+            {
+                let (spawner, scripts) = batch_fake_spawner(vec![vec![
+                    (0, format!("{head_sha}\n").into_bytes()),
+                    (0, log_out),
+                    (128, Vec::new()),
+                ]]);
+                let err = commit_page_remote_with(
+                    &spawner,
+                    &pool,
+                    repo_path,
+                    &target,
+                    Some(head_sha.clone()),
+                    Some(missing.clone()),
+                    skip,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err.code, "unresolvable_ref");
+                assert_eq!(scripts.lock().unwrap().len(), 1);
+            }
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+            )
+            .bind(repo_path)
+            .bind(missing)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows, 0);
+        }
+
+        // (c) 40-char SHA-256 prefix in `against` resolves to canonical 64-char
+        // OID on page miss, passes `--not <canonical>^{commit}` to rev-list,
+        // and stores both `log_pages` and `ancestry_marks` under the 64-char OID.
+        let head_64 = "1".repeat(64);
+        let base_64 = "2".repeat(64);
+        let base_prefix = base_64[..40].to_string();
+        let sha256_log = format!(
+            "{head_64}\0sha256 feature\0A U Thor\02026-01-02T03:04:05+00:00\0refs/heads/feature\0{base_64}\n\
+             {base_64}\0sha256 base\0A U Thor\02026-01-01T03:04:05+00:00\0refs/heads/main\0\n"
+        );
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, format!("{head_64}\n").into_bytes()),
+                (0, sha256_log.as_bytes().to_vec()),
+                (0, format!("{base_64}\n").into_bytes()),
+            ],
+            vec![(0, format!("{head_64}\n").into_bytes())],
+        ]);
+        let sha256_page = commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_64.clone()),
+            Some(base_prefix.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!sha256_page.commits[0].default_base_ancestor);
+        assert!(sha256_page.commits[1].default_base_ancestor);
+        {
+            let recorded = scripts.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[0].contains(&format!("'{base_prefix}^{{commit}}'")));
+            assert!(recorded[1].contains(&format!("'--not' '{base_64}^{{commit}}'")));
+        }
+        let prefix_pages: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+        )
+        .bind(repo_path)
+        .bind(&base_prefix)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let canonical_pages: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM log_pages WHERE repo_path = ? AND against_sha = ?",
+        )
+        .bind(repo_path)
+        .bind(&base_64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let prefix_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&base_prefix)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(prefix_pages, 0);
+        assert_eq!(canonical_pages, 1);
+        assert_eq!(prefix_marks, 0);
+
+        // (d) Warm (log_pages + ancestry_marks) hit with literal `against`
+        // (uppercase) serves with 0 SSH calls.
+        let (zero_spawner, zero_scripts) = batch_fake_spawner(vec![]);
+        let warm = commit_page_remote_with(
+            &zero_spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_64.to_ascii_uppercase()),
+            Some(base_64.to_ascii_uppercase()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zero_scripts.lock().unwrap().len(), 0);
+        assert_eq!(warm, sha256_page);
+
+        // Marks-miss edge case on a warm `log_pages` row:
+        // 1) Tree OID in `against` batches rev-parse + rev-list(... --not tree^{commit})
+        //    in 1 SSH call and rejects with `unresolvable_ref`.
+        cache::store_log_page(
+            &pool,
+            repo_path,
+            &head_64,
+            &tree_oid,
+            0,
+            100,
+            &sha256_page.commits,
+            false,
+        )
+        .await;
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (128, Vec::new()),
+            (128, Vec::new()),
+        ]]);
+        let err = commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_64.clone()),
+            Some(tree_oid.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "unresolvable_ref");
+        {
+            let recorded = scripts.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(recorded[0].contains(&format!("'{tree_oid}^{{commit}}'")));
+            assert!(recorded[0].contains(&format!("'--not' '{tree_oid}^{{commit}}'")));
+        }
+
+        // 2) 40-char SHA-256 prefix on a marks miss canonicalizes in 1 SSH call
+        //    and stores marks + canonical log_page under the 64-char OID.
+        sqlx::query("DELETE FROM ancestry_marks")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM log_pages WHERE repo_path = ?")
+            .bind(repo_path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        cache::store_log_page(
+            &pool,
+            repo_path,
+            &head_64,
+            &base_prefix,
+            0,
+            100,
+            &sha256_page.commits,
+            false,
+        )
+        .await;
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (0, format!("{base_64}\n").into_bytes()),
+            (0, format!("{head_64}\n").into_bytes()),
+        ]]);
+        let marks_miss_page = commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_64.clone()),
+            Some(base_prefix.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(marks_miss_page, sha256_page);
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+        let prefix_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&base_prefix)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let canonical_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ancestry_marks WHERE against_sha = ?")
+                .bind(&base_64)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(prefix_marks, 0);
+        assert_eq!(canonical_marks, 2);
+        let (zero_spawner, zero_scripts) = batch_fake_spawner(vec![]);
+        let canonical_warm = commit_page_remote_with(
+            &zero_spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_64.clone()),
+            Some(base_64.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zero_scripts.lock().unwrap().len(), 0);
+        assert_eq!(canonical_warm, sha256_page);
+    }
+
+    #[tokio::test]
+    async fn remote_untracked_patch_resolves_tilde_and_relative_roots_and_rejects_malformed() {
+        // 1. Tilde target batches `rev-parse --show-toplevel` into the untracked
+        //    check batch (0 extra SSH round trips) and diffs the resolved root.
+        let tilde_target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, "~/repos/demo").unwrap();
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, b"new.txt\0".to_vec()),
+                (0, b"/home/dev/repos/demo\n".to_vec()),
+            ],
+            vec![
+                (1, b"1\t0\tnew.txt\0".to_vec()),
+                (1, b"@@ -0,0 +1 @@\n+hello\n".to_vec()),
+            ],
+        ]);
+        let patch = review_patch_untracked_remote_with(&spawner, &tilde_target, "new.txt")
+            .await
+            .unwrap();
+        assert!(!patch.binary);
+        assert_eq!(patch.text, "@@ -0,0 +1 @@\n+hello\n");
+        {
+            let recorded = scripts.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[0].contains("'rev-parse' '--show-toplevel'"));
+            assert!(recorded[1].contains("'/home/dev/repos/demo/new.txt'"));
+            assert!(!recorded[1].contains("'~/repos/demo/new.txt'"));
+        }
+
+        // 2. Relative target preserves trailing spaces in the resolved root
+        //    across both LF and CRLF line endings.
+        let rel_target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, "repos/demo").unwrap();
+        for toplevel_out in [
+            b"/home/dev/my repo \n".as_slice(),
+            b"/home/dev/my repo \r\n".as_slice(),
+        ] {
+            let (spawner, scripts) = batch_fake_spawner(vec![
+                vec![(0, b"new.txt\0".to_vec()), (0, toplevel_out.to_vec())],
+                vec![
+                    (1, b"1\t0\tnew.txt\0".to_vec()),
+                    (1, b"@@ -0,0 +1 @@\n+space\n".to_vec()),
+                ],
+            ]);
+            let patch = review_patch_untracked_remote_with(&spawner, &rel_target, "new.txt")
+                .await
+                .unwrap();
+            assert_eq!(patch.text, "@@ -0,0 +1 @@\n+space\n");
+            let recorded = scripts.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(recorded[1].contains("'/home/dev/my repo /new.txt'"));
+        }
+
+        // 3. Malformed `--show-toplevel` outputs fail closed with
+        //    `git_output_malformed` before spawning the diff batch.
+        for bad_root in [
+            b"".as_slice(),
+            b"\n".as_slice(),
+            b"repos/demo\n".as_slice(),
+            b"/\n".as_slice(),
+            b"//srv/repo\n".as_slice(),
+            b"/srv/a\n/srv/b\n".as_slice(),
+            b"/srv/\x00bad\n".as_slice(),
+            b"/srv/\xff\n".as_slice(),
+        ] {
+            let (spawner, scripts) = batch_fake_spawner(vec![vec![
+                (0, b"new.txt\0".to_vec()),
+                (0, bad_root.to_vec()),
+            ]]);
+            let err = review_patch_untracked_remote_with(&spawner, &rel_target, "new.txt")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "git_output_malformed", "bad_root={bad_root:?}");
+            assert_eq!(scripts.lock().unwrap().len(), 1);
+        }
+
+        // 4. Failed `--show-toplevel` fails closed before the diff batch.
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (0, b"new.txt\0".to_vec()),
+            (128, Vec::new()),
+        ]]);
+        let err = review_patch_untracked_remote_with(&spawner, &tilde_target, "new.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "git_execution");
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+
+        // 5. Absolute targets keep the single-fragment check batch.
+        let abs_target = remote_target("/srv/repo");
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![(0, b"new.txt\0".to_vec())],
+            vec![
+                (1, b"1\t0\tnew.txt\0".to_vec()),
+                (1, b"@@ -0,0 +1 @@\n+abs\n".to_vec()),
+            ],
+        ]);
+        let patch = review_patch_untracked_remote_with(&spawner, &abs_target, "new.txt")
+            .await
+            .unwrap();
+        assert_eq!(patch.text, "@@ -0,0 +1 @@\n+abs\n");
+        let recorded = scripts.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(!recorded[0].contains("'--show-toplevel'"));
+        assert!(recorded[1].contains("'/srv/repo/new.txt'"));
     }
 }

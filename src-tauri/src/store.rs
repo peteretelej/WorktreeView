@@ -423,7 +423,7 @@ pub(crate) async fn normalize_stored_paths(pool: &SqlitePool) -> Result<(), sqlx
             .execute(&mut *tx)
             .await?;
     }
-    crate::retrospection::normalize_worktree_keys(&mut *tx).await?;
+    crate::retrospection::normalize_worktree_keys(&mut tx).await?;
     tx.commit().await?;
     Ok(())
 }

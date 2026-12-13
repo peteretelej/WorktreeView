@@ -10,9 +10,9 @@ use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 
 pub(crate) use exec::{
-    acceptable_diff_exit, fetch_remote_branch, fetch_remotes, git_args, git_execution_error,
-    raw_git_execution_error, run_git, run_git_with_env, run_git_with_stdin, stdin_git_command,
-    MAX_OUTPUT,
+    acceptable_diff_exit, dir_git_command, fetch_remote_branch, fetch_remotes, git_args,
+    git_execution_error, raw_git_execution_error, run_git, run_git_command, run_git_with_env,
+    run_git_with_stdin, stdin_git_command, MAX_OUTPUT,
 };
 #[cfg(test)]
 pub(crate) use exec::{read_bounded, spawn_counted, FETCH_TIMEOUT, GIT_TIMEOUT};
@@ -33,10 +33,10 @@ pub(crate) use parse::{
     CommitPage, Worktree,
 };
 pub(crate) use remote::{
-    classify_work_tree_probe, new_nonce, no_index_diff_fragment, process_spawner,
-    resolve_work_tree_with, run_remote_batch, run_remote_batch_with, run_remote_fetch_with,
-    run_remote_git_with_stdin_with, run_remote_read_with, validate_work_tree_with, BatchFragment,
-    BatchOutput, RemoteRead, RemoteTarget, Spawner,
+    classify_work_tree_probe, new_nonce, no_index_diff_fragment, parse_remote_toplevel,
+    process_spawner, resolve_work_tree_with, run_remote_batch, run_remote_batch_with,
+    run_remote_fetch_with, run_remote_git_with_stdin_with, run_remote_read_with,
+    validate_work_tree_with, BatchFragment, BatchOutput, RemoteRead, RemoteTarget, Spawner,
 };
 
 // Shared allowlisted fragment shapes the plumbing modules compose into

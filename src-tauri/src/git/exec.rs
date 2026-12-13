@@ -183,7 +183,7 @@ pub(crate) fn is_not_a_repository_diagnostic(stderr: &[u8]) -> bool {
         .contains("not a git repository")
 }
 
-fn dir_git_command(
+pub(crate) fn dir_git_command(
     path: &Path,
     args: &[&str],
     env: &[(&str, &str)],
@@ -241,13 +241,19 @@ fn dir_git_command(
     Ok(command)
 }
 
+pub(crate) async fn run_git_command(
+    command: Command,
+) -> Result<(i32, Vec<u8>, Vec<u8>), CommandError> {
+    run_bounded(command, GIT_TIMEOUT).await
+}
+
 pub(crate) async fn run_git_with_env(
     path: &Path,
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<(i32, Vec<u8>, Vec<u8>), CommandError> {
     let command = dir_git_command(path, args, env)?;
-    run_bounded(command, GIT_TIMEOUT).await
+    run_git_command(command).await
 }
 
 pub(crate) async fn run_git(path: &Path, args: &[&str]) -> Result<(i32, Vec<u8>, Vec<u8>), CommandError> {

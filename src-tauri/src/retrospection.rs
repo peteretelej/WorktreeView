@@ -1684,9 +1684,11 @@ mod tests {
         .unwrap()
         .is_some());
 
-        let captured = ok_scripts.lock().unwrap();
-        assert!(captured[0].contains("'refs/heads/main^{commit}'"));
-        assert!(captured[1].contains("'refs/remotes/origin/feature^{commit}'"));
+        {
+            let captured = ok_scripts.lock().unwrap();
+            assert!(captured[0].contains("'refs/heads/main^{commit}'"));
+            assert!(captured[1].contains("'refs/remotes/origin/feature^{commit}'"));
+        }
         let rows = surface_rows(&pool, &repo_path).await;
         assert_eq!(rows.len(), 2);
         assert!(rows

@@ -2397,11 +2397,8 @@ mod tests {
     async fn remote_open_copies_the_reviewed_file_to_a_temp_copy() {
         let bytes = b"file\x00bytes".to_vec();
         let (spawner, scripts) = crate::git::hybrid_fake_spawner(
-            vec![],
-            vec![
-                (0, b"true\n".to_vec(), Vec::new()),
-                (0, bytes.clone(), Vec::new()),
-            ],
+            vec![vec![(0, b"true\n".to_vec())]],
+            vec![(0, bytes.clone(), Vec::new())],
         );
         let target = RemoteTarget::from_parts(Some("dev"), "host.example", None, "/srv/repo")
             .unwrap();
@@ -2411,24 +2408,24 @@ mod tests {
         assert_eq!(temp.file_name().unwrap(), "doc.txt");
         assert!(std::fs::read(&temp).unwrap() == bytes);
         assert!(temp.starts_with(std::env::temp_dir()));
-        assert_eq!(scripts.lock().unwrap().len(), 2);
-        assert!(scripts.lock().unwrap()[0].contains("'rev-parse' '--is-inside-work-tree'"));
-        let read_command = &scripts.lock().unwrap()[1];
-        assert!(read_command.starts_with("LC_ALL=C LANG=C sh -c "));
-        assert!(read_command.contains("'/srv/repo'"));
-        assert!(read_command.contains("'src/doc.txt'"));
+        {
+            let scripts = scripts.lock().unwrap();
+            assert_eq!(scripts.len(), 2);
+            assert!(scripts[0].contains("'rev-parse' '--is-inside-work-tree'"));
+            let read_command = &scripts[1];
+            assert!(read_command.starts_with("LC_ALL=C LANG=C sh -c "));
+            assert!(read_command.contains("'/srv/repo'"));
+            assert!(read_command.contains("'src/doc.txt'"));
+        }
         std::fs::remove_dir_all(temp.parent().unwrap()).unwrap();
 
         let (spawner, _scripts) = crate::git::hybrid_fake_spawner(
-            vec![],
-            vec![
-                (0, b"true\n".to_vec(), Vec::new()),
-                (
-                    1,
-                    Vec::new(),
-                    b"wtv-read: No such file or directory\n".to_vec(),
-                ),
-            ],
+            vec![vec![(0, b"true\n".to_vec())]],
+            vec![(
+                1,
+                Vec::new(),
+                b"wtv-read: No such file or directory\n".to_vec(),
+            )],
         );
         let error = copy_review_file_to_temp_with(&spawner, &target, "gone.txt")
             .await
@@ -2438,11 +2435,8 @@ mod tests {
         // Remote POSIX paths containing Windows-like drive prefixes or
         // backslashes in parent segments stay valid on Windows desktops.
         let (spawner, scripts) = crate::git::hybrid_fake_spawner(
-            vec![],
-            vec![
-                (0, b"true\n".to_vec(), Vec::new()),
-                (0, b"posix-ok".to_vec(), Vec::new()),
-            ],
+            vec![vec![(0, b"true\n".to_vec())]],
+            vec![(0, b"posix-ok".to_vec(), Vec::new())],
         );
         let temp = copy_review_file_to_temp_with(&spawner, &target, r"C:dir\sub/doc.txt")
             .await
