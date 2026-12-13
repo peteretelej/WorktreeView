@@ -26,11 +26,14 @@ it); the active project stays marked while collapsed.
 **Add remote project...** in the sidebar adds a repository that lives
 on another machine. The form asks for the host, an optional user and
 port, and the repository's path on the host (POSIX form, for example
-`/srv/git/project`); the project is stored as one identity,
-`user@host:path`. Adding validates on the host right away, and the
-typed failures (unreachable host, authentication refused, the path is
-not a Git work tree) render in the form with what to do next. Your own
-`ssh` makes the connection, so the host aliases, keys, and
+`/srv/git/project` or `~/project`; a non-default SSH port requires an
+absolute path or `~/...` home path). Adding validates on the host right
+away and canonicalizes tilde (`~/...`) and relative paths to the host's
+absolute work-tree path before storing the project as one identity
+(`user@host:path`, or `ssh://user@host:port/path` for a non-default
+port); the typed failures (unreachable host, authentication refused, the
+path is not a Git work tree) render in the form with what to do next.
+Your own `ssh` makes the connection, so the host aliases, keys, and
 `known_hosts` state your terminal already has are exactly what the app
 uses.
 
@@ -124,7 +127,7 @@ review there.
 
 A worktree whose branch has exactly one remote copy is the exception: its default review opens against that copy (`origin/feature` for a `feature` worktree), whatever the stored base.
 
-The default branch is the one `origin/HEAD` names (`git clone` sets it), else `main`, else `master`; a remote project does not consult `origin/HEAD`, so its default is `main`, else `master`. When a project's worktrees start from another branch, pick it in the **base** chip in the project header. It lists **Local** and **Remote** branches in folding groups with one search box over both, and stores the choice per project. A remote-tracking base such as `origin/develop` follows every fetch, while a local `develop` moves with your own commits, merges and rebases. The stored base drives the default review base (a worktree's unique remote copy wins, as above), the merged chip and the ahead/behind fallback. A remote branch is reviewed against remote state, so a local base reaches it through the remote's copy of that branch (`origin/develop` for a local `develop`) when the remote has one, else against the remote's own default branch. **Built-in default**, or deleting the stored branch, returns to the default branch. The compare chip still overrides the base for a single review.
+The default branch is the one `origin/HEAD` names (`git clone` sets it), else `main`, else `master`, for both local and remote projects. When a project's worktrees start from another branch, pick it in the **base** chip in the project header. It lists **Local** and **Remote** branches in folding groups with one search box over both, and stores the choice per project. A remote-tracking base such as `origin/develop` follows every fetch, while a local `develop` moves with your own commits, merges and rebases. The stored base drives the default review base (a worktree's unique remote copy wins, as above), the merged chip and the ahead/behind fallback. A remote branch is reviewed against remote state, so a local base reaches it through the remote's copy of that branch (`origin/develop` for a local `develop`) when the remote has one, else against the remote's own default branch. **Built-in default**, or deleting the stored branch, returns to the default branch. The compare chip still overrides the base for a single review.
 
 ![Base branch picker with search](images/guide-base-branch.webp)
 

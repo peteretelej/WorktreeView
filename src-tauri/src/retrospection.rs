@@ -328,25 +328,46 @@ pub(crate) async fn set_surface_pinned_in_pool(
             .await
         }
         ReadTarget::Remote(target) => {
-            // Remote worktree keys are host-side POSIX paths, compared raw.
-            set_surface_pinned(
+            set_surface_pinned_remote_with(
+                &crate::git::process_spawner(),
                 pool,
                 path,
+                &target,
                 kind,
                 identity_key,
                 pinned,
-                SurfaceIdentity::Remote(&target),
             )
             .await
         }
     }
 }
 
+async fn set_surface_pinned_remote_with(
+    spawner: &crate::git::Spawner,
+    pool: &SqlitePool,
+    repo_path: &str,
+    target: &crate::git::RemoteTarget,
+    kind: &str,
+    identity_key: &str,
+    pinned: bool,
+) -> Result<Option<i64>, CommandError> {
+    // Remote worktree keys are host-side POSIX paths, compared raw.
+    set_surface_pinned(
+        pool,
+        repo_path,
+        kind,
+        identity_key,
+        pinned,
+        SurfaceIdentity::Remote(target, spawner),
+    )
+    .await
+}
+
 // Where a not-yet-recorded surface's identity resolves: live inventory over
 // Git on the local checkout or, batched, on the host.
 enum SurfaceIdentity<'a> {
     Local(&'a Path),
-    Remote(&'a crate::git::RemoteTarget),
+    Remote(&'a crate::git::RemoteTarget, &'a crate::git::Spawner),
 }
 
 async fn set_surface_pinned(
@@ -416,7 +437,9 @@ async fn set_surface_pinned(
     sqlx::query(
         "INSERT INTO retrospected_surfaces \
          (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pin')",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pin') \
+         ON CONFLICT (repo_path, kind, identity_key) DO UPDATE SET \
+         pinned_at = excluded.pinned_at",
     )
     .bind(repo_path)
     .bind(kind)
@@ -429,6 +452,20 @@ async fn set_surface_pinned(
     .execute(pool)
     .await?;
     Ok(pinned_at)
+}
+
+fn is_pinnable_branch_ref(identity_key: &str) -> bool {
+    if let Some(name) = identity_key.strip_prefix("refs/heads/") {
+        return !name.is_empty() && crate::git::validate_branch_name(name, "branch").is_ok();
+    }
+    if let Some(rest) = identity_key.strip_prefix("refs/remotes/") {
+        return matches!(
+            rest.split_once('/'),
+            Some((remote, branch))
+                if !remote.is_empty() && !branch.is_empty() && branch != "HEAD"
+        ) && crate::git::validate_branch_name(identity_key, "branch").is_ok();
+    }
+    false
 }
 
 // Pin-time identity for a surface the app never recorded. Branches resolve
@@ -453,8 +490,12 @@ async fn resolve_surface_identity(
     };
     match (kind, repo) {
         ("branch", SurfaceIdentity::Local(path)) => {
+            if !is_pinnable_branch_ref(identity_key) {
+                return Err(not_recorded());
+            }
+            let target_ref = format!("{identity_key}^{{commit}}");
             let (exit_code, stdout, _stderr) =
-                run_git(path, &["rev-parse", "--verify", identity_key]).await?;
+                run_git(path, &["rev-parse", "--verify", &target_ref]).await?;
             if exit_code != 0 {
                 return Err(not_recorded());
             }
@@ -472,17 +513,21 @@ async fn resolve_surface_identity(
                 head_sha.to_string(),
             ))
         }
-        ("branch", SurfaceIdentity::Remote(target)) => {
-            let batch = crate::git::run_remote_batch(
+        ("branch", SurfaceIdentity::Remote(target, spawner)) => {
+            if !is_pinnable_branch_ref(identity_key) {
+                return Err(not_recorded());
+            }
+            let batch = crate::git::run_remote_batch_with(
+                spawner,
                 target,
                 &[crate::git::batch_fragment(vec![
                     "rev-parse".into(),
                     "--verify".into(),
-                    identity_key.into(),
+                    format!("{identity_key}^{{commit}}"),
                 ])],
             )
             .await?;
-            let fragment = batch.ok(0)?;
+            let fragment = batch.ok(0).map_err(|_| not_recorded())?;
             let head_sha = String::from_utf8_lossy(&fragment.stdout).trim().to_string();
             if head_sha.is_empty() {
                 return Err(not_recorded());
@@ -519,10 +564,13 @@ async fn resolve_surface_identity(
             }
             Err(not_recorded())
         }
-        ("worktree", SurfaceIdentity::Remote(target)) => {
-            let batch =
-                crate::git::run_remote_batch(target, &[crate::git::worktree_list_fragment()])
-                    .await?;
+        ("worktree", SurfaceIdentity::Remote(target, spawner)) => {
+            let batch = crate::git::run_remote_batch_with(
+                spawner,
+                target,
+                &[crate::git::worktree_list_fragment()],
+            )
+            .await?;
             for worktree in parse_worktrees(&batch.ok(0)?.stdout)? {
                 if worktree.path == identity_key {
                     return Ok((
@@ -553,28 +601,120 @@ fn worktree_label(branch: &str) -> String {
 // Keep `Worktree`'s fields `pub(crate)` in `git::parse.rs` so retrospection
 // can read them; no accessor layer needed.
 
+fn plain_worktree_str(value: &str) -> String {
+    plain_path(Path::new(value)).to_string_lossy().into_owned()
+}
+
 // Re-key repo-scoped retrospection rows when normalize_stored_paths
 // rewrites a verbatim path, matching the cache carry's precedent: plain
-// rows win if both forms exist.
+// rows win if both forms exist. Ordering plain keys before `\\?\` keys
+// keeps collisions deterministic even when a lowercase drive letter sorts
+// after `\` in ASCII.
 pub(crate) async fn carry_repo_path(
     conn: &mut sqlx::SqliteConnection,
     old_path: &str,
     new_path: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT OR IGNORE INTO retrospected_surfaces \
-         (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
-         SELECT ?, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin \
-         FROM retrospected_surfaces WHERE repo_path = ?",
-    )
-    .bind(new_path)
-    .bind(old_path)
-    .execute(&mut *conn)
-    .await?;
+    let rows: Vec<(String, String, String, String, String, i64, Option<i64>, String)> =
+        sqlx::query_as(
+            r"SELECT kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin
+              FROM retrospected_surfaces
+              WHERE repo_path = ?
+              ORDER BY CASE WHEN identity_key LIKE '\\?\%' THEN 1 ELSE 0 END ASC",
+        )
+        .bind(old_path)
+        .fetch_all(&mut *conn)
+        .await?;
+    for (kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) in rows {
+        let (new_key, new_detail) = if kind == "worktree" {
+            (plain_worktree_str(&identity_key), plain_worktree_str(&detail))
+        } else {
+            (identity_key, detail)
+        };
+        sqlx::query(
+            "INSERT OR IGNORE INTO retrospected_surfaces \
+             (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(new_path)
+        .bind(&kind)
+        .bind(&new_key)
+        .bind(&label)
+        .bind(&new_detail)
+        .bind(&head_sha)
+        .bind(last_seen_at)
+        .bind(pinned_at)
+        .bind(&origin)
+        .execute(&mut *conn)
+        .await?;
+    }
     sqlx::query("DELETE FROM retrospected_surfaces WHERE repo_path = ?")
         .bind(old_path)
         .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+// Startup invariant for local (`remote = 0`) worktree rows: strip Windows
+// verbatim `\\?\` prefixes left behind in already-migrated stores where
+// `repos.path` was normalized earlier without normalizing `identity_key`
+// or `detail`.
+pub(crate) async fn normalize_worktree_keys(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<(), sqlx::Error> {
+    let rows: Vec<(String, String, String, String, String, i64, Option<i64>, String)> =
+        sqlx::query_as(
+            "SELECT rs.repo_path, rs.identity_key, rs.label, rs.detail, rs.head_sha, \
+                    rs.last_seen_at, rs.pinned_at, rs.origin \
+             FROM retrospected_surfaces rs \
+             JOIN repos r ON r.path = rs.repo_path \
+             WHERE r.remote = 0 AND rs.kind = 'worktree'",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+    for (repo_path, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) in rows
+    {
+        let new_key = plain_worktree_str(&identity_key);
+        let new_detail = plain_worktree_str(&detail);
+        if new_key == identity_key && new_detail == detail {
+            continue;
+        }
+        if new_key == identity_key {
+            sqlx::query(
+                "UPDATE retrospected_surfaces SET detail = ? \
+                 WHERE repo_path = ? AND kind = 'worktree' AND identity_key = ?",
+            )
+            .bind(&new_detail)
+            .bind(&repo_path)
+            .bind(&identity_key)
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT OR IGNORE INTO retrospected_surfaces \
+                 (repo_path, kind, identity_key, label, detail, head_sha, last_seen_at, pinned_at, origin) \
+                 VALUES (?, 'worktree', ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&repo_path)
+            .bind(&new_key)
+            .bind(&label)
+            .bind(&new_detail)
+            .bind(&head_sha)
+            .bind(last_seen_at)
+            .bind(pinned_at)
+            .bind(&origin)
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "DELETE FROM retrospected_surfaces \
+                 WHERE repo_path = ? AND kind = 'worktree' AND identity_key = ?",
+            )
+            .bind(&repo_path)
+            .bind(&identity_key)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1334,6 +1474,359 @@ mod tests {
         assert_eq!(
             rows[0].summary,
             format!("head moved to {}", crate::requests::short_sha(&"b".repeat(40)))
+        );
+    }
+
+    #[tokio::test]
+    async fn pinning_branch_rejects_non_branch_refs_and_non_commit_objects() {
+        let origin = test_repo("pin-strict-origin");
+        test_git(&origin, &["branch", "-M", "main"]);
+        let repo = test_repo("pin-strict-local");
+        test_git(&repo, &["branch", "-M", "main"]);
+        test_git(&repo, &["tag", "-a", "v1", "-m", "annotated tag"]);
+        let head_sha = test_rev_parse(&repo, "HEAD");
+        let tree_sha = test_rev_parse(&repo, "HEAD^{tree}");
+        std::fs::write(
+            repo.join(".git/refs/heads/not-a-commit"),
+            format!("{tree_sha}\n"),
+        )
+        .unwrap();
+        test_git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        test_git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/feature", &head_sha],
+        );
+        test_git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/feature",
+            ],
+        );
+
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+
+        for rejected in [
+            "refs/tags/v1",
+            "HEAD",
+            "main",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin",
+            "refs/heads/main~1",
+            "refs/heads/main^0",
+            "refs/heads/main@{0}",
+        ] {
+            let (spawns, result) = spawn_counted(set_surface_pinned_in_pool(
+                &pool, &repo_path, "branch", rejected, true,
+            ))
+            .await;
+            assert_eq!(spawns, 0, "expected zero git spawns for {rejected}");
+            let error = result.expect_err(&format!("expected {rejected} to be rejected"));
+            assert_eq!(error.code, "persistence", "expected persistence for {rejected}");
+        }
+
+        // A ref under refs/heads/ pointing at a tree must fail `^{commit}`.
+        let (spawns, tree_result) = spawn_counted(set_surface_pinned_in_pool(
+            &pool,
+            &repo_path,
+            "branch",
+            "refs/heads/not-a-commit",
+            true,
+        ))
+        .await;
+        assert_eq!(spawns, 1);
+        assert_eq!(tree_result.unwrap_err().code, "persistence");
+        assert!(surface_rows(&pool, &repo_path).await.is_empty());
+
+        // Valid local and remote-tracking branch refs succeed and record the commit SHA.
+        assert!(
+            set_surface_pinned_in_pool(&pool, &repo_path, "branch", "refs/heads/main", true)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(set_surface_pinned_in_pool(
+            &pool,
+            &repo_path,
+            "branch",
+            "refs/remotes/origin/feature",
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some());
+        let rows = surface_rows(&pool, &repo_path).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|row| row.1 == "refs/heads/main" && row.3 == head_sha));
+        assert!(rows
+            .iter()
+            .any(|row| row.1 == "refs/remotes/origin/feature" && row.3 == head_sha));
+
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn pinning_remote_branch_validates_refs_uses_commit_peel_and_maps_missing_to_persistence()
+    {
+        let pool = test_pool().await;
+        let target = crate::git::RemoteTarget::parse_identity("dev@host.example:/srv/repo").unwrap();
+        let repo_path = target.identity();
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at) \
+             VALUES (?, 'repo', 1, 1, 1)",
+        )
+        .bind(&repo_path)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (no_spawn, scripts) = crate::git::batch_fake_spawner(vec![]);
+        for rejected in [
+            "refs/tags/v1",
+            "HEAD",
+            "main",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin",
+            "refs/heads/main~1",
+            "refs/heads/main^0",
+            "refs/heads/main@{0}",
+        ] {
+            let error = set_surface_pinned_remote_with(
+                &no_spawn, &pool, &repo_path, &target, "branch", rejected, true,
+            )
+            .await
+            .expect_err(&format!("expected {rejected} to be rejected remotely"));
+            assert_eq!(error.code, "persistence", "expected persistence for {rejected}");
+        }
+        assert!(
+            scripts.lock().unwrap().is_empty(),
+            "rejected branch refs must not spawn SSH"
+        );
+        assert!(surface_rows(&pool, &repo_path).await.is_empty());
+
+        // Missing remote branch: nonzero rev-parse must map to persistence, not git_execution.
+        let (missing_spawner, missing_scripts) = crate::git::batch_fake_spawner_with_stderr(
+            vec![(128, Vec::new())],
+            b"fatal: Needed a single revision\n".to_vec(),
+        );
+        let missing_err = set_surface_pinned_remote_with(
+            &missing_spawner,
+            &pool,
+            &repo_path,
+            &target,
+            "branch",
+            "refs/heads/missing",
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.code, "persistence");
+        assert!(
+            missing_scripts.lock().unwrap()[0].contains("'refs/heads/missing^{commit}'"),
+            "remote branch pin must resolve with ^{{commit}}"
+        );
+        assert!(surface_rows(&pool, &repo_path).await.is_empty());
+
+        // Valid remote local-branch and remote-tracking branch refs succeed using ^{commit}.
+        let main_sha = "a".repeat(40);
+        let feature_sha = "b".repeat(40);
+        let (ok_spawner, ok_scripts) = crate::git::batch_fake_spawner(vec![
+            vec![(0, format!("{main_sha}\n").into_bytes())],
+            vec![(0, format!("{feature_sha}\n").into_bytes())],
+        ]);
+        assert!(set_surface_pinned_remote_with(
+            &ok_spawner,
+            &pool,
+            &repo_path,
+            &target,
+            "branch",
+            "refs/heads/main",
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some());
+        assert!(set_surface_pinned_remote_with(
+            &ok_spawner,
+            &pool,
+            &repo_path,
+            &target,
+            "branch",
+            "refs/remotes/origin/feature",
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some());
+
+        let captured = ok_scripts.lock().unwrap();
+        assert!(captured[0].contains("'refs/heads/main^{commit}'"));
+        assert!(captured[1].contains("'refs/remotes/origin/feature^{commit}'"));
+        let rows = surface_rows(&pool, &repo_path).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|row| row.1 == "refs/heads/main" && row.2 == "main" && row.3 == main_sha));
+        assert!(rows.iter().any(|row| row.1 == "refs/remotes/origin/feature"
+            && row.2 == "origin/feature"
+            && row.3 == feature_sha));
+    }
+
+    #[tokio::test]
+    async fn concurrent_pin_upsert_preserves_racing_review_row_without_unique_error() {
+        use std::sync::Arc;
+
+        let pool = test_pool().await;
+        let target = crate::git::RemoteTarget::parse_identity("dev@host.example:/srv/repo").unwrap();
+        let repo_path = target.identity();
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at) \
+             VALUES (?, 'repo', 1, 1, 1)",
+        )
+        .bind(&repo_path)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let pin_sha = "c".repeat(40);
+        let review_sha = "d".repeat(40);
+        let (inner, _) =
+            crate::git::batch_fake_spawner(vec![vec![(0, format!("{pin_sha}\n").into_bytes())]]);
+        let pool_for_race = pool.clone();
+        let repo_for_race = repo_path.clone();
+        let review_sha_for_race = review_sha.clone();
+        // Fires inside resolve_surface_identity, deterministically hitting the window
+        // between set_surface_pinned's initial SELECT origin and its final INSERT.
+        let racing_spawner: crate::git::Spawner = Arc::new(move |spawn| {
+            let inner = inner.clone();
+            let pool = pool_for_race.clone();
+            let repo = repo_for_race.clone();
+            let sha = review_sha_for_race.clone();
+            Box::pin(async move {
+                record_surface_open(
+                    &pool,
+                    &repo,
+                    "branch",
+                    "refs/heads/raced",
+                    "raced-review",
+                    "refs/heads/raced",
+                    &sha,
+                )
+                .await;
+                inner(spawn).await
+            })
+        });
+
+        let pinned_at = set_surface_pinned_remote_with(
+            &racing_spawner,
+            &pool,
+            &repo_path,
+            &target,
+            "branch",
+            "refs/heads/raced",
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("expected pinned_at timestamp");
+
+        let row = sqlx::query(
+            "SELECT label, head_sha, pinned_at, origin FROM retrospected_surfaces \
+             WHERE repo_path = ? AND kind = 'branch' AND identity_key = 'refs/heads/raced'",
+        )
+        .bind(&repo_path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("origin"), "review");
+        assert_eq!(row.get::<Option<i64>, _>("pinned_at"), Some(pinned_at));
+        assert_eq!(row.get::<String, _>("label"), "raced-review");
+        assert_eq!(row.get::<String, _>("head_sha"), review_sha);
+    }
+
+    #[tokio::test]
+    async fn carry_and_normalize_worktree_keys_preserve_plain_rows_and_long_paths() {
+        let pool = test_pool().await;
+        let sha = "e".repeat(40);
+        let old_repo = r"\\?\C:\carry-src";
+        let new_repo = r"C:\carry-src";
+        seed_repo(&pool, old_repo).await;
+        seed_repo(&pool, new_repo).await;
+
+        for (kind, key, label, detail) in [
+            ("worktree", r"\\?\a:\wt", "verbatim-loser", r"\\?\a:\wt"),
+            ("worktree", r"a:\wt", "plain-winner", r"a:\wt"),
+            ("branch", "refs/heads/main", "main", "refs/heads/main"),
+        ] {
+            record_surface_open(&pool, old_repo, kind, key, label, detail, &sha).await;
+        }
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            carry_repo_path(&mut conn, old_repo, new_repo).await.unwrap();
+        }
+        let carried: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT kind, identity_key, label, detail FROM retrospected_surfaces \
+             WHERE repo_path = ? ORDER BY kind, identity_key",
+        )
+        .bind(new_repo)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            carried,
+            [
+                (
+                    "branch".into(),
+                    "refs/heads/main".into(),
+                    "main".into(),
+                    "refs/heads/main".into()
+                ),
+                (
+                    "worktree".into(),
+                    r"a:\wt".into(),
+                    "plain-winner".into(),
+                    r"a:\wt".into()
+                ),
+            ]
+        );
+
+        let plain_260 = format!(r"C:\{}", "a".repeat(257));
+        let verbatim_260 = format!(r"\\?\{plain_260}");
+        let verbatim_261 = format!(r"\\?\C:\{}", "b".repeat(258));
+        record_surface_open(&pool, new_repo, "worktree", &verbatim_260, "p260", &verbatim_260, &sha)
+            .await;
+        record_surface_open(&pool, new_repo, "worktree", &verbatim_261, "p261", &verbatim_261, &sha)
+            .await;
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            normalize_worktree_keys(&mut conn).await.unwrap();
+            normalize_worktree_keys(&mut conn).await.unwrap();
+        }
+        let normalized: Vec<(String, String)> = sqlx::query_as(
+            "SELECT identity_key, detail FROM retrospected_surfaces \
+             WHERE repo_path = ? AND kind = 'worktree' ORDER BY identity_key",
+        )
+        .bind(new_repo)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            normalized,
+            [
+                (plain_260.clone(), plain_260),
+                (verbatim_261.clone(), verbatim_261),
+                (r"a:\wt".into(), r"a:\wt".into()),
+            ]
         );
     }
 }
