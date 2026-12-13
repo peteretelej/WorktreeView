@@ -20,6 +20,7 @@ import {
   resolveSource,
   sourceForConnection,
   sourceKeyOf,
+  withoutServerProject,
   type ServerConnectionRow,
   type SseFrame,
 } from "./remote.ts";
@@ -135,6 +136,19 @@ test("fallbackActiveRepo prefers local repos, then first server project, then em
   const emptyConn: ServerConnectionRow = { ...lab, id: 1, projects: [] };
   assert.deepEqual(fallbackActiveRepo([], [emptyConn, home]), { path: "/srv/demo", connectionId: 3 });
   assert.deepEqual(fallbackActiveRepo([], [emptyConn]), { path: "", connectionId: null });
+});
+
+test("withoutServerProject removes only the matching connection project and updates fallback selection", () => {
+  const afterLabDemo = withoutServerProject(connections, 2, "/srv/demo");
+  assert.deepEqual(afterLabDemo[0].projects.map((project) => project.repo_path), ["/srv/other"]);
+  assert.deepEqual(afterLabDemo[1].projects.map((project) => project.repo_path), ["/srv/demo"]);
+  assert.deepEqual(fallbackActiveRepo([], afterLabDemo), { path: "/srv/other", connectionId: 2 });
+
+  const afterLabOther = withoutServerProject(afterLabDemo, 2, "/srv/other");
+  assert.deepEqual(fallbackActiveRepo([], afterLabOther), { path: "/srv/demo", connectionId: 3 });
+
+  const afterHomeDemo = withoutServerProject(afterLabOther, 3, "/srv/demo");
+  assert.deepEqual(fallbackActiveRepo([], afterHomeDemo), { path: "", connectionId: null });
 });
 
 test("connectionLabel prefers the label and falls back to the host", () => {
