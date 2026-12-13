@@ -264,9 +264,9 @@ pub(crate) fn parse_numstat(output: &[u8]) -> Result<(i64, i64, bool), CommandEr
     Ok((additions, deletions, binary))
 }
 
-// `list_commits` log records: fields joined by \x1f, each record terminated by
-// \x1e plus a newline. Subjects may contain any character except the
-// separators, so records are never split on lines.
+// `list_commits` log records: six NUL-separated single-line fields per
+// newline-terminated record. Commit metadata cannot carry NUL bytes, and
+// lossy UTF-8 decoding tolerates legacy non-UTF-8 commits.
 pub(crate) fn parse_commits(output: &[u8]) -> Result<Vec<CommitInfo>, CommandError> {
     let malformed = || {
         CommandError::new(
@@ -274,17 +274,14 @@ pub(crate) fn parse_commits(output: &[u8]) -> Result<Vec<CommitInfo>, CommandErr
             "Git returned malformed commit data.",
         )
     };
-    let text = std::str::from_utf8(output).map_err(|_| malformed())?;
+    let text = String::from_utf8_lossy(output);
     let mut commits = Vec::new();
-    for record in text.split('\u{1e}') {
-        // Record edges carry git's record-terminating newlines. Edges are the
-        // hex sha and the whitespace-split parents list, so edge whitespace is
-        // never meaningful data.
-        let record = record.trim();
-        if record.is_empty() {
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = record.split('\u{1f}').collect();
+        let fields: Vec<&str> = line.split('\0').collect();
         if fields.len() != 6 || fields[0].is_empty() {
             return Err(malformed());
         }
@@ -318,7 +315,7 @@ pub(crate) fn parse_branch_records(output: &[u8]) -> Result<Vec<BranchRecord>, C
             "Git returned malformed branch data.",
         )
     };
-    let text = std::str::from_utf8(output).map_err(|_| malformed())?;
+    let text = String::from_utf8_lossy(output);
     let mut branches = Vec::new();
     for record in text.split('\u{1e}') {
         let record = record.trim();
@@ -620,15 +617,33 @@ bare
     }
 
     #[test]
+    fn parse_branch_records_decodes_non_utf8_lossily() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"refs/heads/main\x1f");
+        raw.extend_from_slice("a".repeat(40).as_bytes());
+        raw.extend_from_slice(b"\x1f1768176000\x1fRen\xe9 \xff\x1fcaf\xe9 \xff\x1frefs/remotes/origin/main\x1f[ahead 1]\x1e\n");
+        let branches = parse_branch_records(&raw).unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].ref_name, "refs/heads/main");
+        assert_eq!(branches[0].author, "Ren\u{FFFD} \u{FFFD}");
+        assert_eq!(branches[0].subject, "caf\u{FFFD} \u{FFFD}");
+        assert_eq!(
+            branches[0].upstream.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(branches[0].track, "[ahead 1]");
+    }
+
+    #[test]
     fn parses_commit_log_records_with_edge_subjects() {
         let record = |sha: &str, subject: &str, refs: &str, parents: &str| {
-            format!("{sha}\u{1f}{subject}\u{1f}A U Thor\u{1f}2026-01-02T03:04:05+00:00\u{1f}{refs}\u{1f}{parents}\u{1e}\n")
+            format!("{sha}\0{subject}\0A U Thor\02026-01-02T03:04:05+00:00\0{refs}\0{parents}\n")
         };
         let output = format!(
             "{}{}{}",
             record(
                 &"a".repeat(40),
-                "handles, commas, 100% signs and naïve 🌲 subjects",
+                "handles\u{1f}control\u{1e}, commas, 100% signs and naïve 🌲 subjects",
                 "refs/heads/main, refs/remotes/origin/main",
                 "",
             ),
@@ -639,7 +654,7 @@ bare
         assert_eq!(commits.len(), 3);
         assert_eq!(
             commits[0].subject,
-            "handles, commas, 100% signs and naïve 🌲 subjects"
+            "handles\u{1f}control\u{1e}, commas, 100% signs and naïve 🌲 subjects"
         );
         assert_eq!(
             commits[0].refs,
@@ -652,15 +667,27 @@ bare
         assert_eq!(commits[2].refs, ["refs/tags/v1"]);
         assert!(commits[2].parents.is_empty());
 
+        // CRLF line endings and non-UTF-8 bytes decode lossily without error.
+        let mut raw = Vec::new();
+        raw.extend_from_slice("d".repeat(40).as_bytes());
+        raw.extend_from_slice(b"\0caf\xe9 \xff\0Ren\xe9\02026-01-02T03:04:05+00:00\0\0\r\n");
+        let lossy = parse_commits(&raw).unwrap();
+        assert_eq!(lossy.len(), 1);
+        assert_eq!(lossy[0].subject, "caf\u{FFFD} \u{FFFD}");
+        assert_eq!(lossy[0].author, "Ren\u{FFFD}");
+
         assert!(parse_commits(b"").unwrap().is_empty());
         assert!(parse_commits(b"\n").unwrap().is_empty());
-        let short_record = format!("{}\u{1f}subject\u{1e}\n", "b".repeat(40));
+        assert!(parse_commits(b"\r\n").unwrap().is_empty());
+        let short_record = format!("{}\0subject\n", "b".repeat(40));
         assert!(parse_commits(short_record.as_bytes()).is_err());
         let extra_record = format!(
-            "{}\u{1f}sub\u{1f}ject\u{1f}author\u{1f}date\u{1f}refs\u{1f}parents\u{1e}\n",
+            "{}\0sub\0ject\0author\0date\0refs\0parents\n",
             "c".repeat(40)
         );
         assert!(parse_commits(extra_record.as_bytes()).is_err());
+        let empty_sha = b"\0subject\0author\0date\0\0\n";
+        assert!(parse_commits(empty_sha).is_err());
         let no_fields = b"garbage-without-separators";
         assert!(parse_commits(no_fields).is_err());
     }

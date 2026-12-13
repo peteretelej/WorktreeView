@@ -1,9 +1,7 @@
 use crate::git::{
     git_args, git_execution_error, is_default_row, parse_branch_records, parse_worktrees,
-    primary_branch_preferring, read_target, run_git, run_remote_batch_with, BatchFragment,
-    ReadTarget, RemoteTarget,
-    BranchRecord,
-    BranchSummary,
+    primary_branch_preferring, read_target, run_git, run_git_with_env, run_remote_batch_with,
+    BatchFragment, BranchRecord, BranchSummary, ReadTarget, RemoteTarget,
 };
 use crate::store::repo_default_base_in_pool;
 use crate::CommandError;
@@ -36,6 +34,7 @@ pub struct BranchInventory {
 // parser tolerates these bytes appearing inside commit metadata. Subjects may
 // contain any character except the separators, mirroring parse_commits.
 const BRANCH_FORMAT: &str = "--format=%(refname)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(authorname)\u{1f}%(contents:subject)\u{1f}%(upstream)\u{1f}%(upstream:track)\u{1e}";
+const BRANCH_INVENTORY_ENV: &[(&str, &str)] = &[("LC_ALL", "C"), ("LANG", "C")];
 
 pub(crate) async fn branch_inventory(
     pool: &SqlitePool,
@@ -49,8 +48,12 @@ pub(crate) async fn branch_inventory(
 }
 
 async fn branch_inventory_local(path: &Path, stored: Option<String>) -> Result<BranchInventory, CommandError> {
-    let (exit_code, stdout, stderr) =
-        run_git(path, &["for-each-ref", "refs/heads", "refs/remotes", BRANCH_FORMAT]).await?;
+    let (exit_code, stdout, stderr) = run_git_with_env(
+        path,
+        &["for-each-ref", "refs/heads", "refs/remotes", BRANCH_FORMAT],
+        BRANCH_INVENTORY_ENV,
+    )
+    .await?;
     if exit_code != 0 {
         return Err(git_execution_error(&stderr));
     }
@@ -165,8 +168,8 @@ fn branch_summary(
 }
 
 // The remote inventory rides at most two batched invocations: the
-// unconditional reads (branch records, origin URL, worktree list) in one,
-// then the conditional merged/fallback probes, which need the resolved
+// unconditional reads (branch records, origin URL, worktree list, origin/HEAD)
+// in one, then the conditional merged/fallback probes, which need the resolved
 // default branch, in a second sized exactly to what is needed. Batch-level
 // failures propagate like local spawn failures; fragment-level failures
 // degrade exactly like the local probes.
@@ -195,6 +198,11 @@ async fn branch_inventory_remote_with(
                 "remote.origin.url".into(),
             ]),
             crate::git::worktree_list_fragment(),
+            crate::git::batch_fragment(vec![
+                "for-each-ref".into(),
+                "refs/remotes/origin/HEAD".into(),
+                "--format=%(symref)".into(),
+            ]),
         ],
     )
     .await?;
@@ -211,6 +219,10 @@ async fn branch_inventory_remote_with(
         .filter(|worktree| worktree.branch.starts_with("refs/heads/"))
         .map(|worktree| worktree.branch)
         .collect();
+    let origin_head = unconditional
+        .ok(3)
+        .ok()
+        .and_then(|fragment| crate::review::parse_origin_head(&fragment.stdout));
 
     // The symbolic refs/remotes/<remote>/HEAD is a pointer, not a branch.
     let local: Vec<&BranchRecord> = records
@@ -231,7 +243,11 @@ async fn branch_inventory_remote_with(
         .iter()
         .map(|record| record.ref_name.clone())
         .collect();
-    let default_branch = primary_branch_preferring(&heads, &remote_names, preferred).map(str::to_string);
+    let effective_preferred =
+        crate::review::select_preferred_base(&heads, &remote_names, preferred, origin_head);
+    let default_branch =
+        primary_branch_preferring(&heads, &remote_names, effective_preferred.as_deref())
+            .map(str::to_string);
     // The default's own rows never wear the merged flag; see the local
     // inventory.
     let default_row = |refname: &str| {
@@ -462,7 +478,7 @@ async fn worktree_branches(path: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::git::batch_fake_spawner;
-    use crate::testutil::{test_git, test_pool, test_repo};
+    use crate::testutil::{test_git, test_path, test_pool, test_repo};
     use std::process::Command as StdCommand;
 
     #[test]
@@ -842,6 +858,7 @@ mod tests {
                     0,
                     b"worktree /srv/main\nHEAD a\nbranch refs/heads/master\n\nworktree /srv/feature\nHEAD b\nbranch refs/heads/feature\n\n".to_vec(),
                 ),
+                (0, Vec::new()),
             ],
             vec![(0, b"refs/heads/master\n".to_vec()), (0, b"0 1\n".to_vec())],
         ]);
@@ -874,5 +891,150 @@ mod tests {
             .find(|branch| branch.ref_name == "refs/heads/master")
             .unwrap();
         assert!(!master.merged);
+    }
+
+    #[tokio::test]
+    async fn remote_branch_inventory_uses_origin_head_and_prefers_stored_base() {
+        let record = |refname: &str, upstream: &str, track: &str| {
+            format!(
+                "{refname}\u{1f}{}\u{1f}1768176000\u{1f}A U Thor\u{1f}subject\u{1f}{upstream}\u{1f}{track}\u{1e}\n",
+                "a".repeat(40)
+            )
+        };
+        let records = format!(
+            "{}{}{}",
+            record("refs/heads/develop", "refs/remotes/origin/develop", ""),
+            record("refs/heads/feature", "", ""),
+            record("refs/remotes/origin/develop", "", ""),
+        );
+        let worktrees = b"worktree /srv/dev\nHEAD a\nbranch refs/heads/develop\n\n".to_vec();
+        let target = crate::git::RemoteTarget::from_parts(
+            Some("dev"),
+            "host.example",
+            None,
+            "/srv/repo",
+        )
+        .unwrap();
+
+        // Without a stored base, origin/HEAD selects refs/remotes/origin/develop
+        // in Batch 1 with no extra SSH round trip.
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, records.as_bytes().to_vec()),
+                (1, Vec::new()),
+                (0, worktrees.clone()),
+                (0, b"refs/remotes/origin/develop\n".to_vec()),
+            ],
+            vec![(0, b"refs/remotes/origin/develop\n".to_vec())],
+        ]);
+        let inventory = branch_inventory_remote_with(&spawner, &target, None)
+            .await
+            .unwrap();
+        assert_eq!(scripts.lock().unwrap().len(), 2);
+        assert!(scripts.lock().unwrap()[0]
+            .contains("'for-each-ref' 'refs/remotes/origin/HEAD' '--format=%(symref)'"));
+        assert_eq!(
+            inventory.default_branch.as_deref(),
+            Some("refs/remotes/origin/develop")
+        );
+
+        // An existing stored base wins over origin/HEAD.
+        let (spawner, _scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, records.as_bytes().to_vec()),
+                (1, Vec::new()),
+                (0, worktrees.clone()),
+                (0, b"refs/remotes/origin/develop\n".to_vec()),
+            ],
+            vec![(0, b"refs/heads/feature\n".to_vec())],
+        ]);
+        let inventory = branch_inventory_remote_with(&spawner, &target, Some("refs/heads/feature"))
+            .await
+            .unwrap();
+        assert_eq!(
+            inventory.default_branch.as_deref(),
+            Some("refs/heads/feature")
+        );
+
+        // A deleted stored base falls back to origin/HEAD.
+        let (spawner, _scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, records.into_bytes()),
+                (1, Vec::new()),
+                (0, worktrees),
+                (0, b"refs/remotes/origin/develop\n".to_vec()),
+            ],
+            vec![(0, b"refs/remotes/origin/develop\n".to_vec())],
+        ]);
+        let inventory = branch_inventory_remote_with(&spawner, &target, Some("refs/heads/gone"))
+            .await
+            .unwrap();
+        assert_eq!(
+            inventory.default_branch.as_deref(),
+            Some("refs/remotes/origin/develop")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_branch_inventory_pins_c_locale_for_upstream_track() {
+        assert!(BRANCH_INVENTORY_ENV.contains(&("LC_ALL", "C")));
+        assert!(BRANCH_INVENTORY_ENV.contains(&("LANG", "C")));
+
+        let origin = test_repo("locale-track-origin");
+        test_git(&origin, &["branch", "-M", "main"]);
+        let clone = test_path("locale-track-clone");
+        let cloned = StdCommand::new("git")
+            .args(["clone", "--quiet"])
+            .arg(&origin)
+            .arg(&clone)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        test_git(&clone, &["config", "user.name", "WorktreeView Tests"]);
+        test_git(&clone, &["config", "user.email", "tests@example.com"]);
+
+        std::fs::write(clone.join("local.txt"), "local\n").unwrap();
+        test_git(&clone, &["add", "local.txt"]);
+        test_git(&clone, &["commit", "--quiet", "-m", "local ahead"]);
+
+        for n in 1..=2 {
+            std::fs::write(origin.join(format!("remote-{n}.txt")), "remote\n").unwrap();
+            test_git(&origin, &["add", &format!("remote-{n}.txt")]);
+            test_git(&origin, &["commit", "--quiet", "-m", &format!("remote {n}")]);
+        }
+        test_git(&clone, &["fetch", "--quiet", "origin"]);
+
+        let inventory = branch_inventory_local(&clone, None).await.unwrap();
+        let main = inventory
+            .branches
+            .iter()
+            .find(|branch| branch.ref_name == "refs/heads/main")
+            .unwrap();
+        assert_eq!((main.ahead, main.behind), (Some(1), Some(2)));
+
+        // Isolated child git seeded with German locale env and overridden by
+        // BRANCH_INVENTORY_ENV still emits English `[ahead 1, behind 2]`.
+        let mut cmd = StdCommand::new("git");
+        cmd.arg("-C")
+            .arg(&clone)
+            .args(["for-each-ref", "refs/heads", "--format=%(upstream:track)"])
+            .env("LC_ALL", "de_DE.UTF-8")
+            .env("LANG", "de_DE.UTF-8")
+            .env("LANGUAGE", "de");
+        for (name, value) in BRANCH_INVENTORY_ENV {
+            cmd.env(name, value);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let track = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(track.trim(), "[ahead 1, behind 2]");
+        assert_eq!(parse_track(track.trim()), Some((1, 2)));
+
+        let _ = std::fs::remove_dir_all(&origin);
+        let _ = std::fs::remove_dir_all(&clone);
     }
 }
