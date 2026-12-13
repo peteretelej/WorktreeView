@@ -7,6 +7,7 @@ import { ZOOM_LEVELS, snapZoom } from "./zoom.ts";
 import { TEXT_SCALE_LEVELS, snapTextScale } from "./textScale.ts";
 import { connectionLabel, call, probeConnection, type RemoteSource, type ServerConnectionRow } from "./remote.ts";
 import { type SkillTarget } from "./skillTargets.ts";
+import { type SettingsLoadState } from "./arrivals.ts";
 import { diagramThemeChanged } from "./markdown.tsx";
 
 export type Theme = "system" | "light" | "dark";
@@ -113,8 +114,8 @@ function formatDate(unixMillis: number) {
   return new Date(unixMillis).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-function SettingSwitch({ checked, label, onChange }: { checked: boolean; label: string; onChange: (next: boolean) => void }) {
-  return <button type="button" role="switch" aria-checked={checked} aria-label={label} className={`settings-switch${checked ? " on" : ""}`} onClick={() => onChange(!checked)}><span className="settings-switch-knob" /></button>;
+function SettingSwitch({ checked, label, disabled = false, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange: (next: boolean) => void }) {
+  return <button type="button" role="switch" aria-checked={checked} aria-label={label} disabled={disabled} className={`settings-switch${checked ? " on" : ""}`} onClick={() => onChange(!checked)}><span className="settings-switch-knob" /></button>;
 }
 
 function CopyButton({ value, label }: { value: string; label: string }) {
@@ -144,7 +145,7 @@ function StatusLine({ status }: { status: McpStatus | null }) {
 // tokens (secret revealed once, with a connection snippet while it is
 // visible) and deletes them; the status line surfaces the live listener,
 // including a non-fatal bind failure.
-function AgentApiSection({ settings, onChange, targets, onInstall }: { settings: Settings; onChange: (next: Settings) => void; targets: SkillTarget[]; onInstall: (path: string) => Promise<SkillTarget> }) {
+function AgentApiSection({ settings, preferencesDisabled, onChange, targets, onInstall }: { settings: Settings; preferencesDisabled: boolean; onChange: (patch: Partial<Settings>) => void; targets: SkillTarget[]; onInstall: (path: string) => Promise<SkillTarget> }) {
   const [tokens, setTokens] = useState<AgentToken[]>([]);
   const [status, setStatus] = useState<McpStatus | null>(null);
   const [startAtLogin, setStartAtLoginState] = useState<boolean | null>(null);
@@ -230,7 +231,7 @@ function AgentApiSection({ settings, onChange, targets, onInstall }: { settings:
       <h2 id="settings-mcp-heading">Agent API</h2>
       <div className="settings-row">
         <div className="settings-row-copy"><strong>Agent endpoint</strong><span>Let coding agents deliver reviews, comment, and ping for refresh.</span></div>
-        <SettingSwitch checked={settings.mcp_enabled} label="Agent endpoint" onChange={(mcp_enabled) => onChange({ ...settings, mcp_enabled })} />
+        <SettingSwitch checked={settings.mcp_enabled} label="Agent endpoint" disabled={preferencesDisabled} onChange={(mcp_enabled) => onChange({ mcp_enabled })} />
       </div>
       <div className="settings-row">
         <div className="settings-row-copy"><strong>Start at login</strong><span>Register the app to start when you log in so agents reach the endpoint after a reboot without opening it; off by default. Closing the window already keeps the app running in the tray.</span></div>
@@ -238,11 +239,11 @@ function AgentApiSection({ settings, onChange, targets, onInstall }: { settings:
       </div>
       <div className="settings-row">
         <div className="settings-row-copy"><strong>Listen address</strong><span>Beyond 127.0.0.1 the token is the real auth boundary.</span></div>
-        <input className="settings-select settings-input-address" type="text" spellCheck={false} aria-label="Listen address" value={settings.mcp_listen_address} onChange={(event) => onChange({ ...settings, mcp_listen_address: event.currentTarget.value })} />
+        <input className="settings-select settings-input-address" type="text" spellCheck={false} aria-label="Listen address" disabled={preferencesDisabled} value={settings.mcp_listen_address} onChange={(event) => onChange({ mcp_listen_address: event.currentTarget.value })} />
       </div>
       <div className="settings-row">
         <div className="settings-row-copy"><strong>Port</strong><span>1-65535; a port already in use surfaces below without blocking startup.</span></div>
-        <input className="settings-select settings-input-port" type="number" min={1} max={65535} step={1} aria-label="Listen port" value={String(settings.mcp_port)} onChange={(event) => { const port = Number(event.currentTarget.value); if (Number.isInteger(port) && port >= 1 && port <= 65535) onChange({ ...settings, mcp_port: port }); }} />
+        <input className="settings-select settings-input-port" type="number" min={1} max={65535} step={1} aria-label="Listen port" disabled={preferencesDisabled} value={String(settings.mcp_port)} onChange={(event) => { const port = Number(event.currentTarget.value); if (Number.isInteger(port) && port >= 1 && port <= 65535) onChange({ mcp_port: port }); }} />
       </div>
       <div className="settings-row">
         <div className="settings-row-copy"><strong>Listener</strong><StatusLine status={status} /></div>
@@ -446,80 +447,114 @@ function ServerManagementSection({ connection }: { connection: ServerConnectionR
   const [newTokenName, setNewTokenName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [armed, setArmed] = useState<string | null>(null);
+  const genRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const gen = ++genRef.current;
+    const nextSource: RemoteSource = { kind: "server", connectionId: connection.id, url: connection.url, token: connection.token };
+    setUsers([]);
+    setTokens([]);
+    setRevealedUser(null);
+    setRevealedToken(null);
+    setNewUserName("");
+    setNewTokenName("");
+    setArmed(null);
+    setError("");
+    setBusy(false);
+    setLoading(true);
     void (async () => {
       try {
         const [loadedUsers, loadedTokens] = await Promise.all([
-          call<ServerUser[]>("list_users", undefined, source),
-          call<AgentToken[]>("list_agent_tokens", undefined, source),
+          call<ServerUser[]>("list_users", undefined, nextSource),
+          call<AgentToken[]>("list_agent_tokens", undefined, nextSource),
         ]);
-        if (!mounted) return;
+        if (!mountedRef.current || gen !== genRef.current) return;
         setUsers(loadedUsers);
         setTokens(loadedTokens);
       } catch (caught) {
-        if (mounted) setError(errorMessageOf(caught));
+        if (!mountedRef.current || gen !== genRef.current) return;
+        setError(errorMessageOf(caught));
+      } finally {
+        if (mountedRef.current && gen === genRef.current) setLoading(false);
       }
     })();
-    return () => { mounted = false; };
-  }, []);
+  }, [connection.id, connection.url, connection.token]);
 
-  async function reload() {
+  async function reload(gen: number, activeSource: RemoteSource) {
     const [loadedUsers, loadedTokens] = await Promise.all([
-      call<ServerUser[]>("list_users", undefined, source),
-      call<AgentToken[]>("list_agent_tokens", undefined, source),
+      call<ServerUser[]>("list_users", undefined, activeSource),
+      call<AgentToken[]>("list_agent_tokens", undefined, activeSource),
     ]);
+    if (!mountedRef.current || gen !== genRef.current) return;
     setUsers(loadedUsers);
     setTokens(loadedTokens);
   }
 
-  async function run(action: () => Promise<void>) {
+  async function run(action: (gen: number, activeSource: RemoteSource) => Promise<void>) {
+    if (busy || loading) return;
+    const gen = genRef.current;
+    const activeSource = source;
     setError("");
     setBusy(true);
     try {
-      await action();
+      await action(gen, activeSource);
     } catch (caught) {
-      setError(errorMessageOf(caught));
+      if (mountedRef.current && gen === genRef.current) setError(errorMessageOf(caught));
     } finally {
-      setBusy(false);
+      if (mountedRef.current && gen === genRef.current) setBusy(false);
     }
   }
 
   // The delete buttons arm with a confirming second click; refusals land
   // in the section's error line.
-  function armThen(key: string, action: () => Promise<void>) {
+  function armThen(key: string, action: (gen: number, activeSource: RemoteSource) => Promise<void>) {
+    if (busy || loading) return;
     if (armed !== key) {
+      const gen = genRef.current;
       setArmed(key);
-      window.setTimeout(() => setArmed((current) => (current === key ? null : current)), 4000);
+      window.setTimeout(() => {
+        if (mountedRef.current && gen === genRef.current) {
+          setArmed((current) => (current === key ? null : current));
+        }
+      }, 4000);
       return;
     }
     setArmed(null);
     void run(action);
   }
 
-  async function createUser() {
-    const created = await call<CreatedServerUser>("create_user", { name: newUserName.trim() }, source);
+  async function createUser(gen: number, activeSource: RemoteSource) {
+    const created = await call<CreatedServerUser>("create_user", { name: newUserName.trim() }, activeSource);
+    if (!mountedRef.current || gen !== genRef.current) return;
     setRevealedUser(created);
     setNewUserName("");
-    await reload();
+    await reload(gen, activeSource);
   }
 
-  async function createToken() {
-    const created = await call<CreatedAgentToken>("create_agent_token", { name: newTokenName.trim() }, source);
+  async function createToken(gen: number, activeSource: RemoteSource) {
+    const created = await call<CreatedAgentToken>("create_agent_token", { name: newTokenName.trim() }, activeSource);
+    if (!mountedRef.current || gen !== genRef.current) return;
     setRevealedToken(created);
     setNewTokenName("");
-    await reload();
+    await reload(gen, activeSource);
   }
 
   return <section className="settings-section" aria-labelledby={`settings-server-${connection.id}-heading`}>
     <h2 id={`settings-server-${connection.id}-heading`}>Manage {label}</h2>
+    {loading && <p className="request-form-hint" role="status">Loading server accounts...</p>}
     <div className="settings-row settings-row-flush">
       <div className="settings-row-copy"><strong>Create a user</strong><span>Names the member and mints their first bearer token, shown once.</span></div>
       <span className="settings-row-actions">
-        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`User name on ${label}`} placeholder="name" value={newUserName} onChange={(event) => setNewUserName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && newUserName.trim()) void run(createUser); }} />
-        <button className="settings-select settings-button" type="button" disabled={busy || !newUserName.trim()} onClick={() => void run(createUser)}>Create user</button>
+        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`User name on ${label}`} placeholder="name" value={newUserName} onChange={(event) => setNewUserName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && !busy && !loading && newUserName.trim()) void run(createUser); }} />
+        <button className="settings-select settings-button" type="button" disabled={busy || loading || !newUserName.trim()} onClick={() => void run(createUser)}>Create user</button>
       </span>
     </div>
     {revealedUser && <div className="settings-reveal" role="status">
@@ -533,18 +568,19 @@ function ServerManagementSection({ connection }: { connection: ServerConnectionR
           <strong>{user.name}{user.is_admin && <span className="settings-badge default">admin</span>}</strong>
           <span>Created {formatDate(user.created_at)}</span>
         </div>
-        <button className={armed === `user-${user.id}` ? "settings-select settings-button settings-button-danger" : "settings-select settings-button"} type="button" onClick={() => armThen(`user-${user.id}`, async () => {
-          await call("delete_user", { id: user.id }, source);
-          if (revealedUser?.user.id === user.id) setRevealedUser(null);
-          await reload();
+        <button className={armed === `user-${user.id}` ? "settings-select settings-button settings-button-danger" : "settings-select settings-button"} type="button" disabled={busy} onClick={() => armThen(`user-${user.id}`, async (gen, activeSource) => {
+          await call("delete_user", { id: user.id }, activeSource);
+          if (!mountedRef.current || gen !== genRef.current) return;
+          setRevealedUser((current) => (current?.user.id === user.id ? null : current));
+          await reload(gen, activeSource);
         })}>{armed === `user-${user.id}` ? "Confirm delete" : "Delete"}</button>
       </div>)}
     </div>}
     <div className="settings-row settings-row-flush">
       <div className="settings-row-copy"><strong>Mint an agent token</strong><span>Name the agent and paste the secret into its config on the server host, once.</span></div>
       <span className="settings-row-actions">
-        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`Agent token name on ${label}`} placeholder="codex" value={newTokenName} onChange={(event) => setNewTokenName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && newTokenName.trim()) void run(createToken); }} />
-        <button className="settings-select settings-button" type="button" disabled={busy || !newTokenName.trim()} onClick={() => void run(createToken)}>Create token</button>
+        <input className="settings-select settings-input-name" type="text" spellCheck={false} aria-label={`Agent token name on ${label}`} placeholder="codex" value={newTokenName} onChange={(event) => setNewTokenName(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter" && !busy && !loading && newTokenName.trim()) void run(createToken); }} />
+        <button className="settings-select settings-button" type="button" disabled={busy || loading || !newTokenName.trim()} onClick={() => void run(createToken)}>Create token</button>
       </span>
     </div>
     {revealedToken && <div className="settings-reveal" role="status">
@@ -559,10 +595,11 @@ function ServerManagementSection({ connection }: { connection: ServerConnectionR
           <strong>{token.name}{token.is_default && <span className="settings-badge default">built-in</span>}</strong>
           <span>{token.is_default ? "Renewed at every server start; discovery clients re-read it automatically." : `Created ${formatDate(token.created_at)}${token.last_used_at ? ` · last used ${formatDate(token.last_used_at)}` : " · never used"}`}</span>
         </div>
-        {!token.is_default && <button className={armed === `token-${token.id}` ? "settings-select settings-button settings-button-danger" : "settings-select settings-button"} type="button" onClick={() => armThen(`token-${token.id}`, async () => {
-          await call("delete_agent_token", { id: token.id }, source);
-          if (revealedToken?.token.id === token.id) setRevealedToken(null);
-          await reload();
+        {!token.is_default && <button className={armed === `token-${token.id}` ? "settings-select settings-button settings-button-danger" : "settings-select settings-button"} type="button" disabled={busy} onClick={() => armThen(`token-${token.id}`, async (gen, activeSource) => {
+          await call("delete_agent_token", { id: token.id }, activeSource);
+          if (!mountedRef.current || gen !== genRef.current) return;
+          setRevealedToken((current) => (current?.token.id === token.id ? null : current));
+          await reload(gen, activeSource);
         })}>{armed === `token-${token.id}` ? "Confirm delete" : "Delete"}</button>}
       </div>)}
     </div>}
@@ -640,8 +677,9 @@ const SETTINGS_PAGES: { id: SettingsPageId; label: string }[] = [
   { id: "about", label: "About" },
 ];
 
-export function SettingsPage({ settings, saveError, skillTargets, onInstallSkillTarget, onBack, onChange, onConnectionsChanged }: { settings: Settings; saveError: string; skillTargets: SkillTarget[]; onInstallSkillTarget: (path: string) => Promise<SkillTarget>; onBack: () => void; onChange: (next: Settings) => void; onConnectionsChanged: () => void }) {
+export function SettingsPage({ settings, settingsLoadState, saveError, skillTargets, onInstallSkillTarget, onBack, onChange, onConnectionsChanged }: { settings: Settings; settingsLoadState: SettingsLoadState; saveError: string; skillTargets: SkillTarget[]; onInstallSkillTarget: (path: string) => Promise<SkillTarget>; onBack: () => void; onChange: (patch: Partial<Settings>) => void; onConnectionsChanged: () => void }) {
   const [page, setPage] = useState<SettingsPageId>("general");
+  const preferencesDisabled = settingsLoadState !== "loaded";
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -660,22 +698,24 @@ export function SettingsPage({ settings, saveError, skillTargets, onInstallSkill
       </nav>
     </aside>
     <div className="settings-content">
+      {(page === "general" || page === "agents") && settingsLoadState === "pending" && <div className="settings-section"><p className="request-form-hint" role="status">Loading preferences...</p></div>}
+      {(page === "general" || page === "agents") && settingsLoadState === "failed" && <div className="settings-section"><div className="settings-inline-error" role="status" aria-live="polite">Preferences could not be loaded from storage. Reload WorktreeView before changing them.</div></div>}
       {page === "general" && <>
         <section id="settings-appearance" className="settings-section" aria-labelledby="settings-appearance-heading">
           <h2 id="settings-appearance-heading">Appearance</h2>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Theme</strong><span>Interface color scheme; system follows the OS color scheme.</span></div>
-            <div className="scope-toggle" role="group" aria-label="Theme">{THEME_OPTIONS.map((option) => <button key={option.value} type="button" className={settings.theme === option.value ? "active" : ""} aria-pressed={settings.theme === option.value} onClick={() => onChange({ ...settings, theme: option.value })}>{option.label}</button>)}</div>
+            <div className="scope-toggle" role="group" aria-label="Theme">{THEME_OPTIONS.map((option) => <button key={option.value} type="button" disabled={preferencesDisabled} className={settings.theme === option.value ? "active" : ""} aria-pressed={settings.theme === option.value} onClick={() => onChange({ theme: option.value })}>{option.label}</button>)}</div>
           </div>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Zoom</strong><span>Interface scale; Ctrl +, Ctrl -, and Ctrl 0 also work.</span></div>
-            <select className="settings-select" aria-label="Interface zoom" value={String(snapZoom(settings.zoom))} onChange={(event) => onChange({ ...settings, zoom: Number(event.currentTarget.value) })}>
+            <select className="settings-select" aria-label="Interface zoom" disabled={preferencesDisabled} value={String(snapZoom(settings.zoom))} onChange={(event) => onChange({ zoom: Number(event.currentTarget.value) })}>
               {ZOOM_LEVELS.map((level) => <option key={level} value={String(level)}>{zoomLabel(level)}</option>)}
             </select>
           </div>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Text size</strong><span>Reading text in comments, canvas documents, and diffs, independent of zoom. The A buttons in a review panel's header resize that panel alone.</span></div>
-            <select className="settings-select" aria-label="Reading text size" value={String(snapTextScale(settings.text_scale))} onChange={(event) => onChange({ ...settings, text_scale: Number(event.currentTarget.value) })}>
+            <select className="settings-select" aria-label="Reading text size" disabled={preferencesDisabled} value={String(snapTextScale(settings.text_scale))} onChange={(event) => onChange({ text_scale: Number(event.currentTarget.value) })}>
               {TEXT_SCALE_LEVELS.map((level) => <option key={level} value={String(level)}>{zoomLabel(level)}</option>)}
             </select>
           </div>
@@ -684,31 +724,31 @@ export function SettingsPage({ settings, saveError, skillTargets, onInstallSkill
           <h2 id="settings-diff-heading">Diff</h2>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Diff layout</strong><span>How changed files are rendered in reviews.</span></div>
-            <div className="scope-toggle" role="group" aria-label="Diff layout">{DIFF_LAYOUT_OPTIONS.map((option) => <button key={option.value} type="button" className={settings.diff_layout === option.value ? "active" : ""} aria-pressed={settings.diff_layout === option.value} onClick={() => onChange({ ...settings, diff_layout: option.value })}>{option.label}</button>)}</div>
+            <div className="scope-toggle" role="group" aria-label="Diff layout">{DIFF_LAYOUT_OPTIONS.map((option) => <button key={option.value} type="button" disabled={preferencesDisabled} className={settings.diff_layout === option.value ? "active" : ""} aria-pressed={settings.diff_layout === option.value} onClick={() => onChange({ diff_layout: option.value })}>{option.label}</button>)}</div>
           </div>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Syntax highlighting</strong><span>Colorize code tokens in rendered patches.</span></div>
-            <SettingSwitch checked={settings.syntax_visible} label="Syntax highlighting" onChange={(syntax_visible) => onChange({ ...settings, syntax_visible })} />
+            <SettingSwitch checked={settings.syntax_visible} label="Syntax highlighting" disabled={preferencesDisabled} onChange={(syntax_visible) => onChange({ syntax_visible })} />
           </div>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Whitespace visibility</strong><span>Show whitespace changes in rendered patches.</span></div>
-            <SettingSwitch checked={settings.whitespace_visible} label="Whitespace visibility" onChange={(whitespace_visible) => onChange({ ...settings, whitespace_visible })} />
+            <SettingSwitch checked={settings.whitespace_visible} label="Whitespace visibility" disabled={preferencesDisabled} onChange={(whitespace_visible) => onChange({ whitespace_visible })} />
           </div>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Line wrap</strong><span>Wrap long lines instead of scrolling horizontally.</span></div>
-            <SettingSwitch checked={settings.line_wrap} label="Line wrap" onChange={(line_wrap) => onChange({ ...settings, line_wrap })} />
+            <SettingSwitch checked={settings.line_wrap} label="Line wrap" disabled={preferencesDisabled} onChange={(line_wrap) => onChange({ line_wrap })} />
           </div>
         </section>
         <section id="settings-notifications" className="settings-section" aria-labelledby="settings-notifications-heading">
           <h2 id="settings-notifications-heading">Notifications</h2>
           <div className="settings-row">
             <div className="settings-row-copy"><strong>Notifications</strong><span>Arrival cue and desktop toasts when agents deliver reviews or start reviewing.</span></div>
-            <SettingSwitch checked={settings.notifications_enabled} label="Notifications" onChange={(notifications_enabled) => onChange({ ...settings, notifications_enabled })} />
+            <SettingSwitch checked={settings.notifications_enabled} label="Notifications" disabled={preferencesDisabled} onChange={(notifications_enabled) => onChange({ notifications_enabled })} />
           </div>
         </section>
       </>}
       {page === "servers" && <ServerConnectionsSection onChanged={onConnectionsChanged} />}
-      {page === "agents" && <AgentApiSection settings={settings} onChange={onChange} targets={skillTargets} onInstall={onInstallSkillTarget} />}
+      {page === "agents" && <AgentApiSection settings={settings} preferencesDisabled={preferencesDisabled} onChange={onChange} targets={skillTargets} onInstall={onInstallSkillTarget} />}
       {page === "about" && <AboutSection />}
       {saveError && <div className="settings-inline-error" role="status" aria-live="polite">{saveError}</div>}
     </div>

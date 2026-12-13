@@ -2607,6 +2607,7 @@ button:disabled {
 .settings-switch-knob { position: absolute; top: 50%; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); transform: translateY(-50%); transition: transform 0.12s ease, background 0.12s ease; }
 .settings-switch.on { border-color: var(--primary); background: var(--primary); }
 .settings-switch.on .settings-switch-knob { background: var(--background); transform: translate(14px, -50%); }
+.settings-select:disabled, .settings-switch:disabled, .settings-section .scope-toggle button:disabled { opacity: 0.45; cursor: default; }
 
 .settings-status { display: inline-flex; align-items: center; gap: 7px; font-size: 10px; color: var(--muted); }
 .settings-status code { font-size: 10px; color: var(--foreground); }
