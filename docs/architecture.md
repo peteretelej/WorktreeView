@@ -316,9 +316,13 @@ SQLite stores repositories, pin order, settings, retrospected surface
 identities, review sessions with their comments and agent submissions,
 review requests, the server's named human accounts and their bearer
 tokens, plus a commit history cache shared by local and remote projects:
-`list_commits` resolves the start ref with one fresh `git rev-parse`,
-then serves log pages and default-base ancestry marks from the cache
-when the resolved SHAs match what was fetched before. Pages key on
+for named refs, `list_commits` resolves the start ref with one fresh
+`git rev-parse`, then serves log pages and default-base ancestry marks
+from the cache when the resolved SHAs match what was fetched before;
+for literal SHAs, warm cache hits are served without spawning Git when
+no comparison is requested or the comparison's ancestry marks are
+already cached, while misses resolve via `git rev-parse` and fetch via
+`git log`. Pages key on
 `(repo_path, start_sha, against_sha, skip, limit)` and store repo-scoped
 decorations in `log_pages.commit_refs`, while shared `commits` rows stay
 immutable content-addressed metadata keyed by SHA and ancestry marks key

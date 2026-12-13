@@ -315,38 +315,48 @@ pub(crate) fn parse_branch_records(output: &[u8]) -> Result<Vec<BranchRecord>, C
             "Git returned malformed branch data.",
         )
     };
-    let text = String::from_utf8_lossy(output);
     let mut branches = Vec::new();
-    for record in text.split('\u{1e}') {
-        let record = record.trim();
+    for raw_record in output.split(|&byte| byte == 0x1e) {
+        let record = raw_record.trim_ascii();
         if record.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = record.split('\u{1f}').collect();
+        let fields: Vec<&[u8]> = record.split(|&byte| byte == 0x1f).collect();
         // A record separator inside commit metadata truncates both halves;
         // dropping those rows beats denying the whole inventory.
         if fields.len() < 7 {
             continue;
         }
-        if !fields[0].starts_with("refs/heads/") && !fields[0].starts_with("refs/remotes/") {
+        let ref_name = std::str::from_utf8(fields[0]).map_err(|_| malformed())?;
+        if !ref_name.starts_with("refs/heads/") && !ref_name.starts_with("refs/remotes/") {
             return Err(malformed());
         }
-        let commit_date = fields[2]
+        let head = std::str::from_utf8(fields[1]).map_err(|_| malformed())?;
+        let commit_date = std::str::from_utf8(fields[2])
+            .map_err(|_| malformed())?
             .parse::<i64>()
             .map_err(|_| malformed())?;
         let last = fields.len();
+        let author = String::from_utf8_lossy(fields[3]).into_owned();
+        let subject = fields[4..last - 2]
+            .iter()
+            .map(|part| String::from_utf8_lossy(part))
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        let upstream_raw = std::str::from_utf8(fields[last - 2]).map_err(|_| malformed())?;
+        let track = std::str::from_utf8(fields[last - 1]).map_err(|_| malformed())?;
         branches.push(BranchRecord {
-            ref_name: fields[0].to_string(),
-            head: fields[1].to_string(),
+            ref_name: ref_name.to_string(),
+            head: head.to_string(),
             commit_date,
-            author: fields[3].to_string(),
-            subject: fields[4..last - 2].join("\u{1f}"),
-            upstream: if fields[last - 2].is_empty() {
+            author,
+            subject,
+            upstream: if upstream_raw.is_empty() {
                 None
             } else {
-                Some(fields[last - 2].to_string())
+                Some(upstream_raw.to_string())
             },
-            track: fields[last - 1].to_string(),
+            track: track.to_string(),
         });
     }
     Ok(branches)
@@ -632,6 +642,39 @@ bare
             Some("refs/remotes/origin/main")
         );
         assert_eq!(branches[0].track, "[ahead 1]");
+
+        // Non-UTF-8 in machine-interpreted ref/head/date/upstream/track fields fails closed.
+        let sha = "a".repeat(40);
+        let bad_cases: &[Vec<u8>] = &[
+            [
+                b"refs/heads/bad\xff\x1f".as_slice(),
+                sha.as_bytes(),
+                b"\x1f1768176000\x1fA\x1fS\x1frefs/remotes/origin/main\x1f\x1e\n",
+            ]
+            .concat(),
+            [
+                b"refs/heads/main\x1f".as_slice(),
+                sha.as_bytes(),
+                b"\x1f1768176000\x1fA\x1fS\x1frefs/remotes/origin/bad\xff\x1f\x1e\n",
+            ]
+            .concat(),
+            [
+                b"refs/heads/main\x1f".as_slice(),
+                b"bad\xffsha",
+                b"\x1f1768176000\x1fA\x1fS\x1f\x1f\x1e\n",
+            ]
+            .concat(),
+            [
+                b"refs/heads/main\x1f".as_slice(),
+                sha.as_bytes(),
+                b"\x1f1768176000\x1fA\x1fS\x1f\x1f[bad\xff]\x1e\n",
+            ]
+            .concat(),
+        ];
+        for bad in bad_cases {
+            let err = parse_branch_records(bad).unwrap_err();
+            assert_eq!(err.code, "git_output_malformed", "bad={bad:?}");
+        }
     }
 
     #[test]

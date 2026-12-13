@@ -2,20 +2,16 @@ use crate::cache;
 use crate::store::repo_default_base_in_pool;
 use crate::git::{
     acceptable_diff_exit, batch_fragment, classify_work_tree_probe, configured_filter_names,
-    effective_head_ref, ensure_work_tree, filter_override_args, fragment_sha, git_args,
-    git_execution_error, has_git_dir_segment, no_index_diff_fragment,
-    parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
-    parse_name_status, parse_numstat, parse_remote_toplevel, parse_untracked_paths,
-    partial_clone_blob_failure,
+    effective_head_ref, ensure_no_applicable_filters, ensure_work_tree, filter_override_args,
+    fragment_sha, git_args, git_execution_error, has_git_dir_segment, no_index_diff_fragment,
+    parse_commits, parse_configured_filter_names, parse_name_status, parse_numstat,
+    parse_remote_toplevel, parse_untracked_paths, partial_clone_blob_failure,
     partial_clone_failure, partial_clone_tree_failure, primary_branch_preferring, read_target,
-    read_worktree_target, reject_applicable_filters,
-    resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch_with,
-    run_remote_git_with_stdin_with, run_remote_read_with, stdin_git_command,
-    unsupported_filter_error,
-    validate_file, validate_posix_file, validate_ref, validate_scope_combination,
-    validate_untracked_combination,
-    BatchFragment, ChangedFile, CommitInfo, CommitPage, ReadTarget, RemoteRead, RemoteTarget,
-    MAX_OUTPUT,
+    read_worktree_target, reject_applicable_filters, resolve_empty_tree, resolve_ref, run_git,
+    run_git_with_stdin, run_remote_batch_with, run_remote_git_with_stdin_with,
+    run_remote_read_with, stdin_git_command, validate_file, validate_posix_file, validate_ref,
+    validate_scope_combination, validate_untracked_combination, BatchFragment, ChangedFile,
+    CommitInfo, CommitPage, ReadTarget, RemoteRead, RemoteTarget, MAX_OUTPUT,
 };
 use crate::retrospection;
 use crate::CommandError;
@@ -926,7 +922,7 @@ async fn commit_page_local(
             // Pre-0012 rows lack repo-scoped `commit_refs`: refresh via Git
             // when the commit is still live, or fall back to the legacy page
             // if GC already pruned it.
-            legacy => match resolve_ref(&path, &start_key).await {
+            legacy => match resolve_ref(&path, &start_ref).await {
                 Ok(sha) => {
                     start_sha = sha;
                     cached = None;
@@ -1204,12 +1200,12 @@ async fn commit_page_remote_with(
                             "rev-parse".into(),
                             "--verify".into(),
                             "--quiet".into(),
-                            format!("{start_key}^{{commit}}"),
+                            format!("{start_ref}^{{commit}}"),
                         ]),
-                        batch_fragment(log_args(&start_key)),
+                        batch_fragment(log_args(&start_ref)),
                     ];
                     let against_slot = if !against_verified {
-                        against_sha.as_deref().map(|raw_against| {
+                        against.as_deref().map(|raw_against| {
                             let slot = miss_fragments.len();
                             miss_fragments.push(batch_fragment(vec![
                                 "rev-parse".into(),
@@ -1226,7 +1222,7 @@ async fn commit_page_remote_with(
                     // Evaluate `rev-parse` first so a GC-pruned literal SHA either
                     // falls back to a pre-0012 cached page or reports
                     // `content_unavailable` instead of the `log` fragment's error.
-                    match fragment_sha(&batch, 0, &start_key) {
+                    match fragment_sha(&batch, 0, &start_ref) {
                         Ok(start_sha) => {
                             if let Some(slot) = against_slot {
                                 against_sha = Some(fragment_sha(
@@ -1361,7 +1357,6 @@ async fn commit_page_remote_with(
                             spawner,
                             target,
                             &mut commits,
-                            against_sha,
                             against.as_deref().unwrap_or(against_sha),
                         )
                         .await?
@@ -1397,7 +1392,7 @@ async fn commit_page_remote_with(
             Some(stdout) => stdout,
             None => {
                 if !against_verified {
-                    if let Some(raw_against) = against_sha.as_deref() {
+                    if let Some(raw_against) = against.as_deref() {
                         let log_batch = run_remote_batch_with(
                             spawner,
                             target,
@@ -1412,11 +1407,7 @@ async fn commit_page_remote_with(
                             ],
                         )
                         .await?;
-                        against_sha = Some(fragment_sha(
-                            &log_batch,
-                            0,
-                            against.as_deref().unwrap_or(raw_against),
-                        )?);
+                        against_sha = Some(fragment_sha(&log_batch, 0, raw_against)?);
                         log_batch.ok(1)?.stdout.clone()
                     } else {
                         let log_batch = run_remote_batch_with(
@@ -1513,22 +1504,21 @@ async fn resolve_and_mark_default_base_ancestors_remote_with(
     spawner: &crate::git::Spawner,
     target: &RemoteTarget,
     commits: &mut [CommitInfo],
-    against_sha: &str,
-    against_label: &str,
+    raw_against: &str,
 ) -> Result<String, CommandError> {
     let resolve = batch_fragment(vec![
         "rev-parse".into(),
         "--verify".into(),
         "--quiet".into(),
-        format!("{against_sha}^{{commit}}"),
+        format!("{raw_against}^{{commit}}"),
     ]);
     if commits.is_empty() {
         let batch = run_remote_batch_with(spawner, target, &[resolve]).await?;
-        return fragment_sha(&batch, 0, against_label);
+        return fragment_sha(&batch, 0, raw_against);
     }
-    let rev_list = batch_fragment(ancestry_rev_list_args(commits, against_sha));
+    let rev_list = batch_fragment(ancestry_rev_list_args(commits, raw_against));
     let batch = run_remote_batch_with(spawner, target, &[resolve, rev_list]).await?;
-    let canonical = fragment_sha(&batch, 0, against_label)?;
+    let canonical = fragment_sha(&batch, 0, raw_against)?;
     let fragment = batch.ok(1)?;
     apply_ancestry_marks(commits, &fragment.stdout);
     Ok(canonical)
@@ -1929,10 +1919,7 @@ async fn review_changes_remote_with(
             if exit_code != 0 {
                 return Err(git_execution_error(&stderr));
             }
-            let applicable = parse_applicable_filter_paths(&stdout, &filters);
-            if !applicable.is_empty() {
-                return Err(unsupported_filter_error());
-            }
+            ensure_no_applicable_filters(&stdout, paths.len(), &filters)?;
         }
     }
     let (additions, deletions) = match num_slot {
@@ -2350,10 +2337,7 @@ async fn review_patch_remote_with(
                 if exit_code != 0 {
                     return Err(git_execution_error(&stderr));
                 }
-                let applicable = parse_applicable_filter_paths(&stdout, &filters);
-                if !applicable.is_empty() {
-                    return Err(unsupported_filter_error());
-                }
+                ensure_no_applicable_filters(&stdout, 1, &filters)?;
             }
             overrides
         } else {
@@ -5569,15 +5553,71 @@ repo.to_str().unwrap().into(),
         .await
         .unwrap_err();
         assert_eq!(err.code, "git_filter_unsupported");
-        let recorded_scripts = scripts.lock().unwrap();
-        let recorded_stdins = stdins.lock().unwrap();
-        assert_eq!(recorded_scripts.len(), 2);
-        assert!(!recorded_scripts[1].contains("printf"));
-        assert!(recorded_scripts[1].contains("'check-attr' '-z' '--stdin' 'filter'"));
-        assert_eq!(
-            recorded_stdins[1].as_deref(),
-            Some(b"asset.lfs\0".as_slice())
-        );
+        {
+            let recorded_scripts = scripts.lock().unwrap();
+            let recorded_stdins = stdins.lock().unwrap();
+            assert_eq!(recorded_scripts.len(), 2);
+            assert!(!recorded_scripts[1].contains("printf"));
+            assert!(recorded_scripts[1].contains("'check-attr' '-z' '--stdin' 'filter'"));
+            assert_eq!(
+                recorded_stdins[1].as_deref(),
+                Some(b"asset.lfs\0".as_slice())
+            );
+        }
+
+        // 3. Empty or truncated check-attr stdout fails closed with `git_output_malformed`
+        //    rather than silently treating missing records as "no applicable filter".
+        for bad_attr in [b"".as_slice(), b"a.txt\0filter\0unspecified\0".as_slice()] {
+            let (spawner, _, _) = wrap_with_stdin(vec![
+                vec![
+                    (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+                    (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+                    (0, b"filter.lfs.clean\ngit-lfs clean -- %f\0".to_vec()),
+                    (0, Vec::new()),
+                ],
+                vec![
+                    (0, b"M\0a.txt\0M\0asset.lfs\0".to_vec()),
+                    (0, b"1\t0\ta.txt\x001\t0\tasset.lfs\0".to_vec()),
+                ],
+                vec![(0, bad_attr.to_vec())],
+            ]);
+            let err = review_changes_remote_with(
+                &spawner,
+                &pool,
+                "dev@host.example:/srv/repo",
+                &target,
+                "HEAD".into(),
+                "HEAD".into(),
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, "git_output_malformed", "bad_attr={bad_attr:?}");
+        }
+
+        let (spawner, _, _) = wrap_with_stdin(vec![
+            vec![
+                (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+                (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+                (0, b"filter.lfs.clean\ngit-lfs clean -- %f\0".to_vec()),
+            ],
+            vec![(0, Vec::new())],
+        ]);
+        let err = review_patch_remote_with(
+            &spawner,
+            &target,
+            "HEAD".into(),
+            "HEAD".into(),
+            false,
+            false,
+            "asset.lfs".into(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "git_output_malformed");
     }
 
     #[tokio::test]
@@ -7433,6 +7473,111 @@ repo.to_str().unwrap().into(),
         .unwrap();
         assert_eq!(zero_scripts.lock().unwrap().len(), 0);
         assert_eq!(canonical_warm, sha256_page);
+
+        // (e) Uppercase 40-char hex branch shorthand preserves its original uppercase
+        //     spelling on remote rev-parse (and rev-list on marks miss) across all
+        //     three cold/marks-miss paths while cache lookups stay lowercase.
+        let upper_against = "A".repeat(40);
+        let lower_against = upper_against.to_ascii_lowercase();
+        let resolved_against = "3".repeat(40);
+        let fresh_head = "4".repeat(40);
+        let fresh_log = format!(
+            "{fresh_head}\0tip\0A U Thor\02026-01-02T03:04:05+00:00\0refs/heads/feature\0{resolved_against}\n\
+             {resolved_against}\0base\0A U Thor\02026-01-01T03:04:05+00:00\0refs/heads/main\0\n"
+        );
+
+        // 1) Literal start + page miss: rev-parse receives uppercase spelling.
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, format!("{fresh_head}\n").into_bytes()),
+                (0, fresh_log.as_bytes().to_vec()),
+                (0, format!("{resolved_against}\n").into_bytes()),
+            ],
+            vec![(0, format!("{fresh_head}\n").into_bytes())],
+        ]);
+        let page = commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(fresh_head.clone()),
+            Some(upper_against.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!page.commits[0].default_base_ancestor);
+        assert!(page.commits[1].default_base_ancestor);
+        assert!(scripts.lock().unwrap()[0].contains(&format!("'{upper_against}^{{commit}}'")));
+
+        // 2) Symbolic start + page miss: rev-parse receives uppercase spelling.
+        sqlx::query("DELETE FROM log_pages WHERE repo_path = ?")
+            .bind(repo_path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![(0, format!("{fresh_head}\nrefs/heads/feature\n").into_bytes())],
+            vec![
+                (0, format!("{resolved_against}\n").into_bytes()),
+                (0, fresh_log.as_bytes().to_vec()),
+            ],
+            vec![(0, format!("{fresh_head}\n").into_bytes())],
+        ]);
+        commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            None,
+            Some(upper_against.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(scripts.lock().unwrap()[1].contains(&format!("'{upper_against}^{{commit}}'")));
+
+        // 3) Warm page hit (keyed lowercase) + marks miss: both rev-parse and rev-list
+        //    receive the caller's original uppercase spelling.
+        sqlx::query("DELETE FROM ancestry_marks")
+            .execute(&pool)
+            .await
+            .unwrap();
+        cache::store_log_page(
+            &pool,
+            repo_path,
+            &fresh_head,
+            &lower_against,
+            0,
+            100,
+            &page.commits,
+            false,
+        )
+        .await;
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (0, format!("{resolved_against}\n").into_bytes()),
+            (0, format!("{fresh_head}\n").into_bytes()),
+        ]]);
+        commit_page_remote_with(
+            &spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(fresh_head.clone()),
+            Some(upper_against.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let recorded = scripts.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(recorded[0].contains(&format!("'{upper_against}^{{commit}}'")));
+            assert!(recorded[0].contains(&format!("'--not' '{upper_against}^{{commit}}'")));
+        }
     }
 
     #[tokio::test]
@@ -7464,32 +7609,31 @@ repo.to_str().unwrap().into(),
             assert!(!recorded[1].contains("'~/repos/demo/new.txt'"));
         }
 
-        // 2. Relative target preserves trailing spaces in the resolved root
-        //    across both LF and CRLF line endings.
+        // 2. Relative target preserves trailing spaces in the resolved root on LF output.
         let rel_target =
             RemoteTarget::from_parts(Some("dev"), "host.example", None, "repos/demo").unwrap();
-        for toplevel_out in [
-            b"/home/dev/my repo \n".as_slice(),
-            b"/home/dev/my repo \r\n".as_slice(),
-        ] {
-            let (spawner, scripts) = batch_fake_spawner(vec![
-                vec![(0, b"new.txt\0".to_vec()), (0, toplevel_out.to_vec())],
-                vec![
-                    (1, b"1\t0\tnew.txt\0".to_vec()),
-                    (1, b"@@ -0,0 +1 @@\n+space\n".to_vec()),
-                ],
-            ]);
-            let patch = review_patch_untracked_remote_with(&spawner, &rel_target, "new.txt")
-                .await
-                .unwrap();
-            assert_eq!(patch.text, "@@ -0,0 +1 @@\n+space\n");
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, b"new.txt\0".to_vec()),
+                (0, b"/home/dev/my repo \n".to_vec()),
+            ],
+            vec![
+                (1, b"1\t0\tnew.txt\0".to_vec()),
+                (1, b"@@ -0,0 +1 @@\n+space\n".to_vec()),
+            ],
+        ]);
+        let patch = review_patch_untracked_remote_with(&spawner, &rel_target, "new.txt")
+            .await
+            .unwrap();
+        assert_eq!(patch.text, "@@ -0,0 +1 @@\n+space\n");
+        {
             let recorded = scripts.lock().unwrap();
             assert_eq!(recorded.len(), 2);
             assert!(recorded[1].contains("'/home/dev/my repo /new.txt'"));
         }
 
-        // 3. Malformed `--show-toplevel` outputs fail closed with
-        //    `git_output_malformed` before spawning the diff batch.
+        // 3. Malformed `--show-toplevel` outputs (including trailing CR in CRLF)
+        //    fail closed with `git_output_malformed` before spawning the diff batch.
         for bad_root in [
             b"".as_slice(),
             b"\n".as_slice(),
@@ -7499,6 +7643,7 @@ repo.to_str().unwrap().into(),
             b"/srv/a\n/srv/b\n".as_slice(),
             b"/srv/\x00bad\n".as_slice(),
             b"/srv/\xff\n".as_slice(),
+            b"/home/dev/my repo \r\n".as_slice(),
         ] {
             let (spawner, scripts) = batch_fake_spawner(vec![vec![
                 (0, b"new.txt\0".to_vec()),

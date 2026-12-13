@@ -657,6 +657,12 @@ fn ssh_invocation(
     stdin: Option<Vec<u8>>,
 ) -> SshSpawn {
     let mut args: Vec<String> = vec!["-T".into(), "-o".into(), "BatchMode=yes".into()];
+    if stdin.is_some() {
+        args.push("-o".into());
+        args.push("StdinNull=no".into());
+        args.push("-o".into());
+        args.push("ForkAfterAuthentication=no".into());
+    }
     args.extend(control_master_options(multiplex_socket));
     if let Some(port) = target.port {
         args.push("-p".into());
@@ -1241,9 +1247,10 @@ pub(crate) async fn resolve_work_tree_with(
     let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
 
     if first_line == b"false"
-        || String::from_utf8_lossy(stderr)
-            .to_ascii_lowercase()
-            .contains("must be run in a work tree")
+        || (exit_code != 0
+            && String::from_utf8_lossy(stderr)
+                .to_ascii_lowercase()
+                .contains("must be run in a work tree"))
     {
         return Err(CommandError::new(
             "not_a_work_tree",
@@ -1276,10 +1283,7 @@ pub(crate) fn parse_remote_toplevel(stdout: &[u8]) -> Result<String, CommandErro
             "Git returned an invalid remote work tree path.",
         )
     };
-    let line = stdout
-        .strip_suffix(b"\r\n")
-        .or_else(|| stdout.strip_suffix(b"\n"))
-        .unwrap_or(stdout);
+    let line = stdout.strip_suffix(b"\n").unwrap_or(stdout);
     let resolved = std::str::from_utf8(line).map_err(|_| malformed_path())?;
     if !resolved.starts_with('/') || validate_path(resolved).is_err() {
         return Err(malformed_path());
@@ -3273,7 +3277,17 @@ pub(crate) fn batch_fake_spawner(
             "git_execution"
         );
 
-        // Missing second line, non-absolute path, slash-only, control chars, or invalid UTF-8 -> git_output_malformed.
+        // Noisy stderr text matching the bare-repo diagnostic must not fail an exit-0 work tree probe.
+        let (noisy_stderr, _) = batch_fake_spawner_with_stderr(
+            vec![(0, b"true\n/srv/repo\n".to_vec())],
+            b"warning: shell profile said must be run in a work tree\n".to_vec(),
+        );
+        assert_eq!(
+            resolve_work_tree_with(&noisy_stderr, &tilde).await.unwrap(),
+            "/srv/repo"
+        );
+
+        // Missing second line, non-absolute path, slash-only, control chars (including CR), or invalid UTF-8 -> git_output_malformed.
         for bad_stdout in [
             b"true".as_slice(),
             b"true\n".as_slice(),
@@ -3281,6 +3295,8 @@ pub(crate) fn batch_fake_spawner(
             b"true\n/\n".as_slice(),
             b"true\n/srv/a\n/srv/b\n".as_slice(),
             b"true\n/srv/\x00bad\n".as_slice(),
+            b"true\n/srv/repo\r\n".as_slice(),
+            b"true\n/home/dev/my repo \r\n".as_slice(),
         ] {
             let (spawner, _) = batch_fake_spawner(vec![vec![(0, bad_stdout.to_vec())]]);
             assert_eq!(
@@ -3365,6 +3381,28 @@ pub(crate) fn batch_fake_spawner(
         let spawn = recorded.lock().unwrap().take().unwrap();
         assert_eq!(spawn.stdin.as_deref(), Some(payload.as_slice()));
         assert!(!spawn.args.last().unwrap().contains("printf"));
+        let sep = spawn.args.iter().position(|arg| arg == "--").unwrap();
+        let before_sep = &spawn.args[..sep];
+        assert!(
+            before_sep
+                .windows(2)
+                .any(|pair| pair == ["-o", "StdinNull=no"]),
+            "missing StdinNull=no before --: {:?}",
+            spawn.args
+        );
+        assert!(
+            before_sep
+                .windows(2)
+                .any(|pair| pair == ["-o", "ForkAfterAuthentication=no"]),
+            "missing ForkAfterAuthentication=no before --: {:?}",
+            spawn.args
+        );
+        let no_stdin = ssh_invocation(&target(), "ssh", "true", None, None);
+        assert!(!no_stdin.args.iter().any(|arg| arg == "StdinNull=no"));
+        assert!(!no_stdin
+            .args
+            .iter()
+            .any(|arg| arg == "ForkAfterAuthentication=no"));
 
         // Truncated/missing frame maps to remote_framing.
         let truncated = canned_spawner(0, b"banner only\n", b"");
@@ -3429,6 +3467,10 @@ pub(crate) fn batch_fake_spawner(
         let child = (spawner)(SshSpawn {
             program: "git".into(),
             args: vec![
+                "--git-dir".into(),
+                repo.join(".git").to_string_lossy().into_owned(),
+                "--work-tree".into(),
+                repo.to_string_lossy().into_owned(),
                 "-C".into(),
                 repo.to_string_lossy().into_owned(),
                 "check-attr".into(),
@@ -3442,7 +3484,9 @@ pub(crate) fn batch_fake_spawner(
         .unwrap();
         let (exit_code, stdout, stderr) = run_child(child, REMOTE_TIMEOUT).await.unwrap();
         assert_eq!(exit_code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-        let applicable = super::super::parse_applicable_filter_paths(&stdout, &["lfs".to_string()]);
+        let applicable =
+            super::super::parse_applicable_filter_paths(&stdout, 5000, &["lfs".to_string()])
+                .unwrap();
         assert_eq!(applicable, vec!["matched.lfs".to_string()]);
         let nul_count = stdout.iter().filter(|&&b| b == 0).count();
         assert_eq!(nul_count, 5000 * 3);
@@ -3454,6 +3498,8 @@ pub(crate) fn batch_fake_spawner(
         let child = (spawner)(SshSpawn {
             program: "git".into(),
             args: vec![
+                "--git-dir".into(),
+                missing.join(".git").to_string_lossy().into_owned(),
                 "-C".into(),
                 missing.to_string_lossy().into_owned(),
                 "rev-parse".into(),
