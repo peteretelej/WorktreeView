@@ -361,6 +361,15 @@ async fn route(
         }
         "read_review_file" => {
             let args: ReviewReadArgs = parse_args(body)?;
+            if let Err(error) = crate::commands::verify_registered_local_worktree(
+                &state.pool,
+                args.repo_path.as_deref(),
+                &args.path,
+            )
+            .await
+            {
+                return json_result::<()>(Err(error));
+            }
             json_result(
                 crate::review::review_file_content(
                     &state.pool,
@@ -378,6 +387,15 @@ async fn route(
         }
         "read_review_file_bytes" => {
             let args: ReviewReadArgs = parse_args(body)?;
+            if let Err(error) = crate::commands::verify_registered_local_worktree(
+                &state.pool,
+                args.repo_path.as_deref(),
+                &args.path,
+            )
+            .await
+            {
+                return bytes_result(Err(error));
+            }
             bytes_result(
                 crate::review::review_file_bytes(
                     &state.pool,
@@ -1016,5 +1034,126 @@ mod tests {
         let revoke = serde_json::json!({ "id": token_id });
         let response = serve(&state, &admin, "delete_user_token", revoke.to_string().as_bytes()).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn read_review_file_routes_require_registered_local_worktree() {
+        let pool = test_pool().await;
+        let state = test_state(pool.clone()).await;
+        let (admin, _) = admin_and_member(&pool).await;
+
+        let repo = crate::testutil::test_repo("dispatch-read-gate");
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join("tracked.txt"), "hello tracked").unwrap();
+        crate::testutil::test_git(&repo, &["add", ".gitignore", "tracked.txt"]);
+        crate::testutil::test_git(&repo, &["commit", "-m", "seed tracked and gitignore"]);
+        std::fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        let base_sha = crate::testutil::test_rev_parse(&repo, "HEAD");
+
+        let worktree = crate::testutil::test_path("dispatch-read-gate-wt");
+        crate::testutil::test_git(
+            &repo,
+            &["worktree", "add", "-b", "wt-branch", worktree.to_str().unwrap()],
+        );
+
+        let args_for = |path: &std::path::Path, file: &str| {
+            serde_json::json!({
+                "path": path.to_str().unwrap(),
+                "base": base_sha,
+                "headRef": null,
+                "committedOnly": false,
+                "reversed": false,
+                "file": file,
+                "untracked": false,
+            })
+            .to_string()
+        };
+
+        // Unregistered repository is refused on both read routes.
+        for route in ["read_review_file", "read_review_file_bytes"] {
+            let response =
+                serve(&state, &admin, route, args_for(&repo, "tracked.txt").as_bytes()).await;
+            let (status, payload) = body(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}");
+            assert_eq!(payload["code"], "invalid_path", "{route}");
+        }
+
+        // Register the repository, then verify main repo, linked worktree, and gitignored secret.
+        open_repo_path(repo.to_str().unwrap(), &pool).await.unwrap();
+
+        let response = serve(
+            &state,
+            &admin,
+            "read_review_file",
+            args_for(&repo, "tracked.txt").as_bytes(),
+        )
+        .await;
+        let (status, payload) = body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["text"], "hello tracked");
+
+        let response = serve(
+            &state,
+            &admin,
+            "read_review_file_bytes",
+            args_for(&repo, "tracked.txt").as_bytes(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(raw.as_ref(), b"hello tracked");
+
+        let response = serve(
+            &state,
+            &admin,
+            "read_review_file",
+            args_for(&worktree, "tracked.txt").as_bytes(),
+        )
+        .await;
+        let (status, payload) = body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["text"], "hello tracked");
+
+        let response = serve(
+            &state,
+            &admin,
+            "read_review_file_bytes",
+            args_for(&worktree, "tracked.txt").as_bytes(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(raw.as_ref(), b"hello tracked");
+
+        let response = serve(
+            &state,
+            &admin,
+            "read_review_file",
+            args_for(&repo, ".env").as_bytes(),
+        )
+        .await;
+        let (status, payload) = body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["text"], "");
+
+        let response = serve(
+            &state,
+            &admin,
+            "read_review_file_bytes",
+            args_for(&repo, ".env").as_bytes(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(raw.is_empty());
+
+        let _ = std::fs::remove_dir_all(&worktree);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
