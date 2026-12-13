@@ -111,17 +111,42 @@ where
 }
 
 fn split_bind(bind: &str) -> Result<(String, u16), String> {
-    let Some((address, port)) = bind.rsplit_once(':') else {
-        return Err(format!("--bind expects <addr:port>, got \"{bind}\""));
+    let trimmed = bind.trim();
+    let (address, port_str) = if trimmed.starts_with('[') {
+        let Some((addr, port_str)) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("]:"))
+        else {
+            return Err(format!("--bind expects <addr:port>, got \"{bind}\""));
+        };
+        let addr = addr.trim();
+        if addr.is_empty() || addr.contains('[') || addr.contains(']') {
+            return Err(format!("--bind expects <addr:port>, got \"{bind}\""));
+        }
+        (addr, port_str)
+    } else {
+        if trimmed.contains('[') || trimmed.contains(']') {
+            return Err(format!("--bind expects <addr:port>, got \"{bind}\""));
+        }
+        let Some((address, port_str)) = trimmed.rsplit_once(':') else {
+            return Err(format!("--bind expects <addr:port>, got \"{bind}\""));
+        };
+        let address = address.trim();
+        if address.is_empty() {
+            return Err(format!("--bind expects <addr:port>, got \"{bind}\""));
+        }
+        if address.contains(':') {
+            return Err(format!(
+                "--bind expects bracketed IPv6 like [::1]:9890, got \"{bind}\""
+            ));
+        }
+        (address, port_str)
     };
-    if address.trim().is_empty() {
-        return Err(format!("--bind expects <addr:port>, got \"{bind}\""));
-    }
-    let port: u16 = port
+    let port: u16 = port_str
         .trim()
         .parse()
         .map_err(|_| format!("--bind expects a port from 0 to 65535, got \"{bind}\""))?;
-    Ok((address.trim().to_string(), port))
+    Ok((address.to_string(), port))
 }
 
 fn serve_options(args: &[std::ffi::OsString]) -> Result<ServeOptions, String> {
@@ -234,19 +259,21 @@ async fn serve(data_dir: PathBuf, address: String, port: u16) -> i32 {
         request_changes,
     };
     match transport::start_with_events(pool, deps, config, status.clone(), Some(events)).await {
-        Ok(Some(_listener)) => {
+        Ok(Some(listener)) => {
             let live = status.lock_status();
-            eprintln!("worktreeview-server listening on {}:{}", live.address, live.port);
+            eprintln!(
+                "worktreeview-server listening on {}",
+                transport::format_host_port(&live.address, live.port)
+            );
             eprintln!("agent endpoint config: {}", live.config_path);
             drop(live);
-            // No graceful-shutdown channel exists in this phase: the
-            // process parks and the listener thread owns the sockets until
-            // the process is stopped. The next start rewrites the config
-            // file, so a stale one after a stop is survivable (clients
-            // re-read on refusal).
-            loop {
-                std::thread::park();
+            let outcome = tokio::task::spawn_blocking(move || listener.wait()).await;
+            match outcome {
+                Ok(Ok(())) => eprintln!("worktreeview-server listener stopped unexpectedly."),
+                Ok(Err(reason)) => eprintln!("worktreeview-server listener failed: {reason}"),
+                Err(error) => eprintln!("worktreeview-server listener join failed: {error}"),
             }
+            1
         }
         Ok(None) => {
             let error = status
@@ -414,6 +441,21 @@ mod tests {
         assert!(split_bind(":9890").is_err());
         assert!(split_bind("127.0.0.1:notaport").is_err());
         assert!(split_bind("127.0.0.1:99999").is_err());
+    }
+
+    #[test]
+    fn split_bind_handles_bracketed_ipv6_and_rejects_malformed_brackets() {
+        assert_eq!(split_bind("[::1]:9890").unwrap(), ("::1".to_string(), 9890));
+        assert_eq!(split_bind("[::]:0").unwrap(), ("::".to_string(), 0));
+        let unbracketed = split_bind("::1:9890").unwrap_err();
+        assert!(
+            unbracketed.contains("[::1]:9890"),
+            "expected bracketed IPv6 guidance, got: {unbracketed}"
+        );
+        assert!(split_bind("[::1:9890").is_err());
+        assert!(split_bind("::1]:9890").is_err());
+        assert!(split_bind("[]:9890").is_err());
+        assert!(split_bind("[] :9890").is_err());
     }
 
     #[test]

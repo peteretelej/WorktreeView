@@ -20,7 +20,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 // Fetch crosses the network; slow remotes must not trip the local probe
 // budget, and the child stays kill_on_drop so cancellation still works. A
 // fetch --all over thousands of remote refs takes minutes on slow links.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 // Test-only spawn counter: one increment per spawned git child, the
 // assertion mechanism for cache tests. While a counting window is open,

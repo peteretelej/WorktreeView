@@ -15,7 +15,7 @@ pub(crate) use exec::{
     MAX_OUTPUT,
 };
 #[cfg(test)]
-pub(crate) use exec::{read_bounded, spawn_counted};
+pub(crate) use exec::{read_bounded, spawn_counted, FETCH_TIMEOUT};
 #[cfg(test)]
 pub(crate) use remote::tests::{
     batch_fake_spawner, batch_fake_spawner_with_per_invocation_stderr,
