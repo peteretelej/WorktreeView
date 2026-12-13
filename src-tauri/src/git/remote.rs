@@ -2,7 +2,7 @@ use super::exec::{
     git_execution_error, is_not_a_repository_diagnostic, read_bounded, AbortOnDrop,
 };
 use super::parse::{parse_framed_output, FragmentOutput};
-use super::validate::validate_file;
+use super::validate::validate_posix_file;
 use crate::CommandError;
 use std::future::Future;
 use std::pin::Pin;
@@ -494,7 +494,9 @@ pub(crate) fn git_command_string(
     if machine_parsed {
         command.push_str("LC_ALL=C LANG=C ");
     }
-    command.push_str("GIT_NO_LAZY_FETCH=1 GIT_ATTR_NOSYSTEM=1 git");
+    command.push_str(
+        "GIT_NO_LAZY_FETCH=1 GIT_ATTR_NOSYSTEM=1 GIT_LITERAL_PATHSPECS=0 GIT_GLOB_PATHSPECS=0 GIT_NOGLOB_PATHSPECS=0 GIT_ICASE_PATHSPECS=0 git",
+    );
     for config in ["core.fsmonitor=false", "diff.autoRefreshIndex=false", "core.attributesFile="] {
         command.push_str(" -c ");
         command.push_str(&shell_quote(config));
@@ -973,25 +975,45 @@ fn host_file_path(worktree: &str, file: &str) -> String {
     format!("{}/{}", worktree.trim_end_matches('/'), file)
 }
 
-// POSIX.1-2001 regular-file containment script: uses parameter expansion
-// instead of dirname/basename so trailing newlines cannot be stripped, checks
-// parent-directory containment and `.git` exclusion before probing the target
-// (avoiding existence oracles on escaping parent symlinks), and verifies the
-// final path is a non-symlink regular file before `exec cat --`.
+// POSIX.1-2001 regular-file containment script: unsets CDPATH and anchors
+// relative worktree roots, preserves trailing newlines in physical symlinked
+// paths via a sentinel suffix on `pwd -P`, walks directory components one by
+// one (rejecting intermediate symlinks and `.git` segments while surfacing
+// `EACCES` on unsearchable parents as exit 3 rather than `Missing`), and
+// verifies the final path is a non-symlink regular file before `exec cat --`.
 const REMOTE_READ_SCRIPT: &str = "\
+CDPATH=; unset CDPATH; \
 wt=$1; rel=$2; \
-root=$(cd -P -- \"$wt\" 2>/dev/null && pwd -P) || { printf '%s\\n' 'wtv-read: invalid worktree' >&2; exit 2; }; \
-p=$root/$rel; \
-dir=${p%/*}; base=${p##*/}; \
-if [ -z \"$base\" ]; then printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2; fi; \
-if [ ! -e \"$dir\" ] && [ ! -L \"$dir\" ]; then printf '%s\\n' 'wtv-read: No such file or directory' >&2; exit 1; fi; \
-rdir=$(cd -P -- \"$dir\" 2>/dev/null && pwd -P) || { printf '%s\\n' 'wtv-read: invalid parent' >&2; exit 2; }; \
-case \"$rdir\" in \"$root\"|\"$root\"/*) ;; *) printf '%s\\n' 'wtv-read: Path outside worktree' >&2; exit 2 ;; esac; \
-rrel=${rdir#\"$root\"}; \
+case \"$wt\" in /*) ;; *) wt=./$wt ;; esac; \
+cd -P -- \"$wt\" >/dev/null 2>&1 || { printf '%s\\n' 'wtv-read: invalid worktree' >&2; exit 2; }; \
+root=$(pwd -P && printf x) || { printf '%s\\n' 'wtv-read: invalid worktree' >&2; exit 2; }; \
+root=${root%x}; root=${root%?}; \
+rest=$rel; \
+while :; do \
+case \"$rest\" in \
+*/*) \
+seg=${rest%%/*}; rest=${rest#*/}; \
+case \"$seg\" in \"\"|.|..|.[gG][iI][tT]) printf '%s\\n' 'wtv-read: Path outside worktree' >&2; exit 2 ;; esac; \
+if [ -L \"./$seg\" ]; then printf '%s\\n' 'wtv-read: Path outside worktree' >&2; exit 2; fi; \
+if [ ! -e \"./$seg\" ]; then printf '%s\\n' 'wtv-read: No such file or directory' >&2; exit 1; fi; \
+if [ ! -d \"./$seg\" ]; then printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2; fi; \
+cd -- \"./$seg\" >/dev/null || exit 3 ;; \
+*) break ;; \
+esac; \
+done; \
+base=$rest; \
+case \"$base\" in \"\"|.|..|.[gG][iI][tT]) printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2 ;; esac; \
+rdir=$(pwd -P && printf x) || { printf '%s\\n' 'wtv-read: invalid parent' >&2; exit 2; }; \
+rdir=${rdir%x}; rdir=${rdir%?}; \
+case \"$root\" in \
+/) rrel=$rdir ;; \
+*) case \"$rdir\" in \"$root\"|\"$root\"/*) rrel=${rdir#\"$root\"} ;; *) printf '%s\\n' 'wtv-read: Path outside worktree' >&2; exit 2 ;; esac ;; \
+esac; \
 case \"$rrel\" in /.[gG][iI][tT]|/.[gG][iI][tT]/*|*/.[gG][iI][tT]|*/.[gG][iI][tT]/*) printf '%s\\n' 'wtv-read: Path outside worktree' >&2; exit 2 ;; esac; \
-target=$rdir/$base; \
-if [ ! -e \"$target\" ] && [ ! -L \"$target\" ]; then printf '%s\\n' 'wtv-read: No such file or directory' >&2; exit 1; fi; \
-if [ -L \"$target\" ] || [ ! -f \"$target\" ]; then printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2; fi; \
+target=./$base; \
+if [ -L \"$target\" ]; then printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2; fi; \
+if [ ! -e \"$target\" ]; then printf '%s\\n' 'wtv-read: No such file or directory' >&2; exit 1; fi; \
+if [ ! -f \"$target\" ]; then printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2; fi; \
 exec cat -- \"$target\"";
 
 // The bounded read command: one fixed POSIX `sh -c` template whose only
@@ -1002,7 +1024,7 @@ exec cat -- \"$target\"";
 // pinned because stderr is machine-classified.
 pub(crate) fn read_command_string(worktree: &str, file: &str) -> Result<String, CommandError> {
     validate_path(worktree)?;
-    validate_file(file)?;
+    validate_posix_file(file)?;
     if file.chars().any(|character| character.is_control()) {
         return Err(CommandError::new(
             "invalid_path",
@@ -1295,14 +1317,16 @@ pub(crate) fn batch_fake_spawner(
         let machine =
             git_command_string(&target, &["log".to_string(), "it's".to_string()], true);
         assert!(machine.starts_with(
-            "LC_ALL=C LANG=C GIT_NO_LAZY_FETCH=1 GIT_ATTR_NOSYSTEM=1 git"
+            "LC_ALL=C LANG=C GIT_NO_LAZY_FETCH=1 GIT_ATTR_NOSYSTEM=1 GIT_LITERAL_PATHSPECS=0 GIT_GLOB_PATHSPECS=0 GIT_NOGLOB_PATHSPECS=0 GIT_ICASE_PATHSPECS=0 git"
         ));
         assert!(machine.contains("-C '/srv/my repo'"));
         assert!(machine.contains("'it'\\''s'"));
         assert!(machine.contains("-c 'core.fsmonitor=false'"));
         assert!(machine.contains("-c 'core.attributesFile='"));
         let plain = git_command_string(&target, &[], false);
-        assert!(plain.starts_with("GIT_NO_LAZY_FETCH=1"));
+        assert!(plain.starts_with(
+            "GIT_NO_LAZY_FETCH=1 GIT_ATTR_NOSYSTEM=1 GIT_LITERAL_PATHSPECS=0 GIT_GLOB_PATHSPECS=0 GIT_NOGLOB_PATHSPECS=0 GIT_ICASE_PATHSPECS=0 git"
+        ));
         assert!(!plain.starts_with("LC_ALL"));
     }
 
@@ -1324,6 +1348,13 @@ pub(crate) fn batch_fake_spawner(
             shell_quote("/srv/re po"),
             shell_quote("it's file.txt")
         )));
+
+        // Valid POSIX relative names that Windows Path::components would
+        // reject (drive-like prefixes, literal backslashes) stay legal on
+        // remote POSIX hosts regardless of the desktop host OS.
+        assert!(read_command_string("/srv/repo", "C:notes.txt").is_ok());
+        assert!(read_command_string("/srv/repo", r"\notes.txt").is_ok());
+        assert!(read_command_string("/srv/repo", r"dir/a\b.txt").is_ok());
 
         // The template is the gate: traversal, absolute paths, option-shaped
         // names, .git paths, control characters, and invalid worktree paths
@@ -1673,6 +1704,39 @@ pub(crate) fn batch_fake_spawner(
         (spawner, scripts)
     }
 
+    pub(crate) fn batch_fake_spawner_with_per_invocation_stderr(
+        per_invocation: Vec<(Vec<(i32, Vec<u8>)>, Vec<u8>)>,
+    ) -> (Spawner, Arc<std::sync::Mutex<Vec<String>>>) {
+        let scripts: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = scripts.clone();
+        let spawner: Spawner = Arc::new(move |spawn: SshSpawn| {
+            let script = spawn.args.last().cloned().unwrap_or_default();
+            let nonce = script
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("echo WTV-")
+                        .and_then(|rest| rest.strip_suffix("-begin"))
+                })
+                .unwrap_or_default()
+                .to_string();
+            let index = recorder.lock().unwrap().len();
+            let (frames, stderr) = per_invocation
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+            let mut output = String::new();
+            for (exit_code, body) in frames {
+                output.push_str(&format!("WTV-{nonce}-begin\n"));
+                output.push_str(&String::from_utf8_lossy(&body));
+                output.push_str(&format!("WTV-{nonce}-exit-{exit_code}\n"));
+            }
+            recorder.lock().unwrap().push(script);
+            let child = canned_child(0, output.as_bytes(), &stderr);
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        (spawner, scripts)
+    }
+
     // A fake runner for flows that mix framed batches with single-shot
     // commands (a batched probe followed by the raw read or fetch): scripts
     // containing a begin marker get the next canned batch's frames, every
@@ -1944,12 +2008,14 @@ pub(crate) fn batch_fake_spawner(
         let outside = base.join("outside");
         std::fs::create_dir_all(worktree.join("src")).unwrap();
         std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        std::fs::create_dir_all(worktree.join("ignored-dir")).unwrap();
         std::fs::create_dir_all(dash_wt.join("dir")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
         std::fs::write(worktree.join("src/normal.txt"), b"hello normal\n").unwrap();
         std::fs::write(worktree.join("it's file.txt"), b"quoted ok\n").unwrap();
         std::fs::write(worktree.join(".git/config"), b"[core]\n").unwrap();
+        std::fs::write(worktree.join("ignored-dir/b.txt"), b"IGNORED\n").unwrap();
         std::fs::write(dash_wt.join("dir/-file.txt"), b"dash ok\n").unwrap();
         std::fs::write(outside.join("secret.txt"), b"OUTSIDE SECRET\n").unwrap();
         std::fs::write(worktree.join("secret\n"), b"NEWLINE FILE\n").unwrap();
@@ -1960,6 +2026,7 @@ pub(crate) fn batch_fake_spawner(
         symlink(worktree.join("does-not-exist"), worktree.join("broken-link.txt")).unwrap();
         symlink(&outside, worktree.join("sub-outside")).unwrap();
         symlink(worktree.join(".git"), worktree.join("sub-git")).unwrap();
+        symlink(worktree.join("ignored-dir"), worktree.join("in-root-link")).unwrap();
         symlink(outside.join("secret.txt"), worktree.join("secret")).unwrap();
 
         let fifo_path = worktree.join("pipe.fifo");
@@ -2044,12 +2111,67 @@ pub(crate) fn batch_fake_spawner(
             "sub-outside/secret.txt",
             "sub-outside/nonexistent.txt",
             "sub-git/config",
+            "in-root-link/b.txt",
+            "in-root-link/missing.txt",
             "pipe.fifo",
         ] {
             let error = run_remote_read_with(&sh_spawner, &wt_target, disallowed)
                 .await
                 .expect_err(&format!("expected refusal for {disallowed}"));
             assert_eq!(error.code, "invalid_path", "{disallowed}");
+        }
+
+        // Trailing newline in a symlinked physical worktree directory name
+        // must survive `pwd -P` command substitution.
+        let nl_dir = base.join("real\n");
+        let nl_link = base.join("nl-link");
+        std::fs::create_dir_all(nl_dir.join("sub")).unwrap();
+        std::fs::write(nl_dir.join("sub/f.txt"), b"nl root ok\n").unwrap();
+        symlink(&nl_dir, &nl_link).unwrap();
+        let nl_target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, nl_link.to_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            run_remote_read_with(&sh_spawner, &nl_target, "sub/f.txt")
+                .await
+                .unwrap(),
+            RemoteRead::File(b"nl root ok\n".to_vec())
+        );
+
+        // Exported CDPATH must not divert a relative remote worktree path.
+        let cdpath_decoy = base.join("decoy");
+        let cdpath_cwd = base.join("cwd");
+        std::fs::create_dir_all(cdpath_decoy.join("relwt")).unwrap();
+        std::fs::create_dir_all(cdpath_cwd.join("relwt")).unwrap();
+        std::fs::write(cdpath_decoy.join("relwt/a.txt"), b"DECOY\n").unwrap();
+        std::fs::write(cdpath_cwd.join("relwt/a.txt"), b"REAL\n").unwrap();
+        let cdpath_out = std::process::Command::new("/bin/sh")
+            .args(["-c", REMOTE_READ_SCRIPT, "sh", "relwt", "a.txt"])
+            .current_dir(&cdpath_cwd)
+            .env("CDPATH", &cdpath_decoy)
+            .output()
+            .unwrap();
+        assert!(cdpath_out.status.success());
+        assert_eq!(cdpath_out.stdout, b"REAL\n");
+
+        // Unsearchable parent directory (`chmod 000`) must fail as a read
+        // error, never collapse into RemoteRead::Missing (skip when root).
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false);
+        if !is_root {
+            use std::os::unix::fs::PermissionsExt;
+            let private = worktree.join("private");
+            std::fs::create_dir_all(private.join("nested")).unwrap();
+            std::fs::write(private.join("nested/f.txt"), b"secret\n").unwrap();
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = run_remote_read_with(&sh_spawner, &wt_target, "private/nested/f.txt")
+                .await
+                .expect_err("expected unsearchable parent to fail rather than return Missing");
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(err.code, "git_execution");
         }
 
         // Direct REMOTE_READ_SCRIPT check for a filename with trailing newline beside

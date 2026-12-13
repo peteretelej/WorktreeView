@@ -9,8 +9,8 @@ use crate::git::{
     read_target, read_worktree_target, repo_is_remote, remote_branch_of_tracking_ref, run_git,
     run_git_with_env, run_remote_batch_with, run_remote_fetch_with, run_remote_read_with,
     validate_fetch_name,
-    validate_file, validate_ref, validate_work_tree_with, CommitPage, ReadTarget,
-    RemoteTarget, Worktree,
+    validate_file, validate_posix_file, validate_ref, validate_work_tree_with, CommitPage,
+    ReadTarget, RemoteTarget, Worktree,
 };
 use crate::overview::{branch_inventory, BranchInventory};
 use crate::portal::{
@@ -1308,12 +1308,36 @@ pub(crate) async fn describe_commit(
 }
 
 // Handing a reviewed file to the OS shell is user-initiated and must stay
-// inside the reviewed worktree: the renderer supplies only a diff-relative
-// path, the command joins the app-known worktree root, and anything
-// resolving outside that root (absolute paths, `..`, symlinks out) is
-// refused before the opener runs. Remote projects resolve on the app side:
-// the file's content is fetched under the same bounds, copied to a local
-// temp file, and that copy is what the OS opens.
+// inside a verified registered worktree: the renderer supplies `worktree_path`
+// (and optional `repo_path`) alongside the diff-relative `path`, the backend
+// verifies registration and joins inside the canonical root, and anything
+// resolving outside that root (absolute paths, `..`, symlinks out) is refused
+// before the opener runs. Remote projects resolve on the app side: the file's
+// content is fetched under the same bounds, copied to a local temp file, and
+// that copy is what the OS opens.
+fn has_git_metadata(root: &Path) -> bool {
+    let git_entry = root.join(".git");
+    if git_entry.is_dir() {
+        return git_entry.join("HEAD").is_file();
+    }
+    if git_entry.is_file() {
+        let Ok(file) = std::fs::File::open(&git_entry) else {
+            return false;
+        };
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut buf).is_err() {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            return false;
+        };
+        if let Some(rest) = text.strip_prefix("gitdir:") {
+            return !rest.trim().is_empty();
+        }
+    }
+    false
+}
+
 pub(crate) async fn verify_registered_local_worktree(
     pool: &SqlitePool,
     repo_path: Option<&str>,
@@ -1325,9 +1349,10 @@ pub(crate) async fn verify_registered_local_worktree(
             "The worktree folder does not exist.",
         ));
     }
-    let target = plain_path(&Path::new(worktree_path).canonicalize().map_err(|_| {
+    let canonical_target = Path::new(worktree_path).canonicalize().map_err(|_| {
         CommandError::new("invalid_path", "The worktree folder could not be resolved.")
-    })?);
+    })?;
+    let target = plain_path(&canonical_target);
     let stored: Vec<String> = sqlx::query_scalar("SELECT path FROM repos WHERE remote = 0")
         .fetch_all(pool)
         .await?;
@@ -1368,7 +1393,13 @@ pub(crate) async fn verify_registered_local_worktree(
         None => candidates,
     };
     if candidates.iter().any(|(_, canonical)| canonical == &target) {
-        return Ok(target);
+        if has_git_metadata(&canonical_target) {
+            return Ok(target);
+        }
+        return Err(CommandError::new(
+            "invalid_path",
+            "The worktree is no longer a Git repository.",
+        ));
     }
     for (_, canonical) in &candidates {
         let Ok(worktrees) = list_worktrees_local(canonical).await else {
@@ -1399,10 +1430,20 @@ async fn resolve_local_review_file(
 ) -> Result<PathBuf, CommandError> {
     validate_file(path)?;
     let root = verify_registered_local_worktree(pool, repo_path, worktree_path).await?;
-    let resolved = plain_path(&root.join(path).canonicalize().map_err(|_| {
+    let canonical_root = root.canonicalize().map_err(|_| {
+        CommandError::new("invalid_path", "The worktree folder could not be resolved.")
+    })?;
+    // Push validated relative components onto the raw canonical root so
+    // Windows verbatim `\\?\` paths use native separators and `strip_prefix`
+    // compares matching raw canonical forms even beyond 260 characters.
+    let mut candidate = canonical_root.clone();
+    for component in Path::new(path).components() {
+        candidate.push(component);
+    }
+    let canonical_resolved = candidate.canonicalize().map_err(|_| {
         CommandError::new("invalid_path", "The file is no longer in the worktree.")
-    })?);
-    let Ok(rel) = resolved.strip_prefix(&root) else {
+    })?;
+    let Ok(rel) = canonical_resolved.strip_prefix(&canonical_root) else {
         return Err(CommandError::new(
             "invalid_path",
             "The file is outside the worktree.",
@@ -1414,13 +1455,13 @@ async fn resolve_local_review_file(
             "The file is inside .git metadata.",
         ));
     }
-    if !resolved.is_file() {
+    if !canonical_resolved.is_file() {
         return Err(CommandError::new(
             "invalid_path",
             "The path is not a regular file.",
         ));
     }
-    Ok(resolved)
+    Ok(plain_path(&canonical_resolved))
 }
 
 #[tauri::command]
@@ -1434,7 +1475,6 @@ pub(crate) async fn open_review_file(
     if path.trim().is_empty() {
         return Err(CommandError::new("invalid_path", "Select a non-empty file."));
     }
-    validate_file(&path)?;
     let target = match repo_path.as_deref() {
         Some(repo) => Some(read_worktree_target(&state.pool, repo, &worktree_path).await?),
         None => None,
@@ -1534,7 +1574,7 @@ async fn copy_review_file_to_temp_with(
     target: &RemoteTarget,
     file: &str,
 ) -> Result<PathBuf, CommandError> {
-    validate_file(file)?;
+    validate_posix_file(file)?;
     let name = safe_temp_filename(file)?;
     validate_work_tree_with(spawner, target).await?;
     let bytes = match run_remote_read_with(spawner, target, file).await? {
@@ -2392,6 +2432,23 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "invalid_path");
+
+        // Remote POSIX paths containing Windows-like drive prefixes or
+        // backslashes in parent segments stay valid on Windows desktops.
+        let (spawner, scripts) = crate::git::hybrid_fake_spawner(
+            vec![],
+            vec![
+                (0, b"true\n".to_vec(), Vec::new()),
+                (0, b"posix-ok".to_vec(), Vec::new()),
+            ],
+        );
+        let temp = copy_review_file_to_temp_with(&spawner, &target, r"C:dir\sub/doc.txt")
+            .await
+            .unwrap();
+        assert_eq!(temp.file_name().unwrap(), "doc.txt");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"posix-ok");
+        assert!(scripts.lock().unwrap()[1].contains(r"'C:dir\sub/doc.txt'"));
+        std::fs::remove_dir_all(temp.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
@@ -2563,5 +2620,60 @@ mod tests {
 
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn local_opener_rejects_registered_root_after_git_metadata_is_removed() {
+        let pool = test_pool().await;
+        let repo = test_repo("opener-stale-git");
+        seed_repo(&pool, repo.to_str().unwrap()).await;
+
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+
+        let (spawns, result) = spawn_counted(verify_registered_local_worktree(
+            &pool,
+            None,
+            repo.to_str().unwrap(),
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(result.unwrap_err().code, "invalid_path");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn local_opener_resolves_deep_paths_beyond_260_chars() {
+        let pool = test_pool().await;
+        let repo = test_repo("opener-long-path");
+        seed_repo(&pool, repo.to_str().unwrap()).await;
+
+        let canonical_repo = repo.canonicalize().unwrap();
+        let deep_segments = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        ];
+        let rel = format!("{}/leaf.txt", deep_segments.join("/"));
+        let mut disk_dir = canonical_repo.clone();
+        for seg in deep_segments {
+            disk_dir.push(seg);
+        }
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let disk_file = disk_dir.join("leaf.txt");
+        std::fs::write(&disk_file, "deep content\n").unwrap();
+        assert!(
+            crate::plain_path(&disk_file).to_string_lossy().chars().count() > 260,
+            "test fixture must exceed 260 chars"
+        );
+
+        let resolved =
+            resolve_local_review_file(&pool, None, repo.to_str().unwrap(), &rel)
+                .await
+                .unwrap();
+        assert_eq!(resolved, crate::plain_path(&disk_file.canonicalize().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&canonical_repo);
     }
 }

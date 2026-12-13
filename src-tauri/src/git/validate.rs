@@ -76,6 +76,24 @@ pub(crate) fn has_git_dir_segment(path: &Path) -> bool {
     })
 }
 
+pub(crate) fn validate_posix_file(value: &str) -> Result<(), CommandError> {
+    let invalid_segment = |segment: &str| {
+        segment.is_empty() || matches!(segment, "." | "..") || is_git_dir_segment(segment)
+    };
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.starts_with('/')
+        || value.contains('\0')
+        || value.split('/').any(invalid_segment)
+    {
+        return Err(CommandError::new(
+            "invalid_path",
+            "The file must be a relative path inside the worktree.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_file(value: &str) -> Result<(), CommandError> {
     let path = Path::new(value);
     let invalid_component = path.components().any(|component| {
@@ -93,11 +111,15 @@ pub(crate) fn validate_file(value: &str) -> Result<(), CommandError> {
     let has_invalid_segment = value.split(['/', '\\']).any(invalid_segment);
     #[cfg(not(windows))]
     let has_invalid_segment = value.split('/').any(invalid_segment);
+    #[cfg(windows)]
+    let starts_with_backslash = value.starts_with('\\');
+    #[cfg(not(windows))]
+    let starts_with_backslash = false;
 
     if value.is_empty()
         || value.starts_with('-')
         || value.starts_with('/')
-        || value.starts_with('\\')
+        || starts_with_backslash
         || value.contains('\0')
         || !path.is_relative()
         || invalid_component
@@ -409,8 +431,6 @@ mod tests {
     fn validate_file_blocks_escapes_and_git_metadata_while_keeping_valid_paths() {
         for rejected in [
             "/etc/passwd",
-            r"\Windows\win.ini",
-            r"\\server\share\file",
             "a/./b",
             ".",
             "..",
@@ -428,7 +448,14 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            for rejected in ["C:secret.txt", r"C:\secret.txt", r"a\.\b", r"sub\.git\config"] {
+            for rejected in [
+                r"\Windows\win.ini",
+                r"\\server\share\file",
+                "C:secret.txt",
+                r"C:\secret.txt",
+                r"a\.\b",
+                r"sub\.git\config",
+            ] {
                 let error = validate_file(rejected)
                     .expect_err(&format!("expected validate_file to reject {rejected:?}"));
                 assert_eq!(error.code, "invalid_path", "{rejected:?}");
@@ -444,7 +471,50 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            assert!(validate_file(r"dir/a\b.txt").is_ok());
+            for accepted in [
+                r"\notes.txt",
+                r"dir/a\b.txt",
+                r"\Windows\win.ini",
+                "C:notes.txt",
+            ] {
+                assert!(validate_file(accepted).is_ok(), "{accepted:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_posix_file_follows_posix_rules_regardless_of_host_os() {
+        for rejected in [
+            "",
+            "-file.txt",
+            "/etc/passwd",
+            "a/./b",
+            "a//b",
+            "dir/",
+            ".",
+            "..",
+            "src/../secret",
+            "a\0b",
+            ".git/config",
+            ".GIT/HEAD",
+            "sub/.git/config",
+            ".git./config",
+            ".git /config",
+        ] {
+            let error = validate_posix_file(rejected)
+                .expect_err(&format!("expected validate_posix_file to reject {rejected:?}"));
+            assert_eq!(error.code, "invalid_path", "{rejected:?}");
+        }
+        for accepted in [
+            "src/file.txt",
+            "C:notes.txt",
+            r"\notes.txt",
+            r"dir/a\b.txt",
+            r"a\.\b",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+        ] {
+            assert!(validate_posix_file(accepted).is_ok(), "{accepted:?}");
         }
     }
 

@@ -103,10 +103,10 @@ for every caller on every face.
   working-changes reads reject `.git` segments, verify the file is tracked
   in the Git index (`git ls-files -z -- :(literal)<file>`) before opening
   disk (returning empty when absent so staged deletions render cleanly
-  while `.gitignore`d files are never opened), refuse final-component
-  symlinks and post-symlink `.git` targets, and then read through `cap-std`
-  (relative paths only, the root pinned to a verified worktree, regular
-  files only).
+  while `.gitignore`d files are never opened), refuse symlinks along the
+  path (intermediate or final) and post-symlink `.git` targets, and then
+  read through `cap-std` (relative paths only, the root pinned to a
+  verified worktree, regular files only).
 - A desktop remote project reads the same content from its own host.
   Working-changes reads batch the host worktree probe and tracked-index
   check (`git ls-files -z -- :(literal)<file>`) before reading, and both
@@ -134,30 +134,33 @@ for every caller on every face.
   files on a viewer's machine, and a viewer's client cannot open files on
   the server's.
 - On the desktop, the action is user-initiated, never part of review
-  computation, and makes no network requests. The webview supplies only a
-  diff-relative path; desktop `open_review_file` validates that relative
-  path, verifies `worktree_path` belongs to a registered local repository
-  (matching registered repo roots directly with zero Git spawns for main
-  worktrees, and falling back to read-only `git worktree list` for linked
+  computation, and makes no network requests. The webview passes
+  `worktree_path` (and optional `repo_path`) alongside the diff-relative
+  `path`; desktop `open_review_file` treats those inputs as untrusted,
+  validates the relative path, verifies `worktree_path` belongs to a
+  registered local repository (matching registered repo roots directly with
+  zero Git spawns for main worktrees after checking `.git` metadata still
+  exists, and falling back to read-only `git worktree list` for linked
   worktrees), joins and canonicalizes the target inside that verified root,
   and refuses anything outside the root or not a regular file, so renderer
   content cannot steer the OS opener to arbitrary locations. The action is
   offered whenever the review can name a plausible checkout root: the
   reviewed worktree, a branch target's owning worktree, or the repository's
-  main worktree folder. The root is always an app-known worktree path,
-  never renderer-supplied. Whether the file still exists on disk is only
-  decided at click time, when the canonicalize step refuses a missing file
-  with a visible error; no render-time filesystem probing runs, and the
-  opened file may differ from the reviewed content when the checkout is not
-  at the reviewed commit.
+  main worktree folder. Registration verification in the backend is the
+  security boundary for every renderer-supplied root. Whether the file still
+  exists on disk is only decided at click time, when the canonicalize step
+  refuses a missing file with a visible error; no render-time filesystem
+  probing runs, and the opened file may differ from the reviewed content
+  when the checkout is not at the reviewed commit.
 - A desktop remote project's reviewed file has no local path, so the open
   copies first: the file's content is fetched from the host under the
   reading-content bounds after the same worktree verification, written to
   a fresh nonce-named folder under the app's temp location, named after
   the reviewed file, and that local copy is what the OS opens or reveals.
-  The renderer still supplies only the diff-relative path and never a
-  resolved path; a failed fetch surfaces as a typed failure the frontend
-  uses to hide the action for that project.
+  The backend resolves the remote target from the registered `repo_path`
+  and validates both `worktree_path` and the diff-relative `path` before
+  fetching; a failed fetch surfaces as a typed failure the frontend uses to
+  hide the action for that project.
 - A server-backed project has no checkout on the viewer's machine at
   all, so the desktop client offers no OS-open there; reviewed content
   is read through the command API under the bounds above.
