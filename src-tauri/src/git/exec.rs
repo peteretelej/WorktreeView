@@ -214,7 +214,14 @@ fn dir_git_command(
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_ATTR_SOURCE");
+        .env_remove("GIT_ATTR_SOURCE")
+        // Ambient pathspec mode variables alter how Git parses `:(literal)`
+        // pathspecs (GIT_LITERAL_PATHSPECS=1 makes Git treat `:(literal)` as
+        // filename text), so every local spawn strips them.
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS");
     for (name, value) in env {
         command.env(name, value);
     }
@@ -746,6 +753,10 @@ mod tests {
             "GIT_OBJECT_DIRECTORY",
             "GIT_COMMON_DIR",
             "GIT_ATTR_SOURCE",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
         ] {
             assert!(
                 repo_envs

@@ -9,7 +9,8 @@ use crate::git::{
     primary_branch_preferring, read_target, read_worktree_target, reject_applicable_filters,
     resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch,
     run_remote_batch_with, run_remote_read_with, stdin_git_command, unsupported_filter_error,
-    validate_file, validate_ref, validate_scope_combination, validate_untracked_combination,
+    validate_file, validate_posix_file, validate_ref, validate_scope_combination,
+    validate_untracked_combination,
     BatchFragment, ChangedFile, CommitInfo, CommitPage, ReadTarget, RemoteRead, RemoteTarget,
     MAX_OUTPUT,
 };
@@ -1567,13 +1568,13 @@ pub(crate) async fn review_patch(
     let head_ref = effective_head_ref(head_ref);
     validate_ref(&head_ref, "head_ref")?;
     validate_scope_combination(&base, &head_ref, committed_only)?;
-    validate_file(&file)?;
     validate_untracked_combination(untracked, committed_only, reversed)?;
     let empty_tree_base = base == "empty-tree";
     // The review identity's repo key classifies the target when the caller
     // supplies it; otherwise the path itself is the store key.
     match read_worktree_target(pool, repo_path.as_deref().unwrap_or(&path), &path).await? {
         ReadTarget::Local(path) => {
+            validate_file(&file)?;
             review_patch_local(
                 path,
                 base,
@@ -1587,6 +1588,7 @@ pub(crate) async fn review_patch(
             .await
         }
         ReadTarget::Remote(target) => {
+            validate_posix_file(&file)?;
             if untracked {
                 return review_patch_untracked_remote(&target, &file).await;
             }
@@ -1641,7 +1643,12 @@ async fn review_patch_untracked_remote_with(
     let numstat = no_index_diff_fragment(&target.path, file, true);
     let patch = no_index_diff_fragment(&target.path, file, false);
     let diff_batch = run_remote_batch_with(spawner, target, &[numstat, patch]).await?;
-    if !acceptable_diff_exit(diff_batch.code(0), true) {
+    // `git diff --no-index -- /dev/null <file>` exits 1 with non-empty output
+    // for every existing file (even 0-byte files), whereas a vanished file
+    // exits 1 with empty stdout and a stderr diagnostic (`Could not access`).
+    if !acceptable_diff_exit(diff_batch.code(0), true)
+        || (diff_batch.code(0) == 1 && diff_batch.fragments[0].stdout.is_empty())
+    {
         return Err(git_execution_error(&diff_batch.stderr));
     }
     let (_, _, binary) = parse_numstat(&diff_batch.fragments[0].stdout)?;
@@ -1651,7 +1658,9 @@ async fn review_patch_untracked_remote_with(
             text: String::new(),
         });
     }
-    if !acceptable_diff_exit(diff_batch.code(1), true) {
+    if !acceptable_diff_exit(diff_batch.code(1), true)
+        || (diff_batch.code(1) == 1 && diff_batch.fragments[1].stdout.is_empty())
+    {
         return Err(git_execution_error(&diff_batch.stderr));
     }
     let text = String::from_utf8(diff_batch.fragments[1].stdout.clone()).map_err(|_| {
@@ -2201,14 +2210,15 @@ async fn resolve_review_file_bytes(
     let head_ref = effective_head_ref(head_ref);
     validate_ref(&head_ref, "head_ref")?;
     validate_scope_combination(&base, &head_ref, committed_only)?;
-    validate_file(&file)?;
     validate_untracked_combination(untracked, committed_only, reversed)?;
     match read_worktree_target(pool, repo_path.as_deref().unwrap_or(&path), &path).await? {
         ReadTarget::Local(path) => {
+            validate_file(&file)?;
             resolve_review_file_bytes_local(path, base, head_ref, committed_only, reversed, file, untracked)
                 .await
         }
         ReadTarget::Remote(target) => {
+            validate_posix_file(&file)?;
             resolve_review_file_bytes_remote(
                 &target, base, head_ref, committed_only, reversed, file, untracked,
             )
@@ -2265,30 +2275,43 @@ async fn resolve_review_file_bytes_local(
         let dir = Dir::open_ambient_dir(&path, ambient_authority()).map_err(|_| {
             CommandError::new("invalid_path", "The worktree folder could not be opened.")
         })?;
-        match dir.symlink_metadata(&file) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
+        // Walk every component from the worktree root so neither intermediate
+        // directory symlinks (including in-worktree aliases) nor a final
+        // symlink can bypass the tracked-index gate.
+        let mut prefix = std::path::PathBuf::new();
+        for component in Path::new(&file).components() {
+            let std::path::Component::Normal(part) = component else {
+                return Err(CommandError::new(
+                    "invalid_path",
+                    "The selected file could not be opened.",
+                ));
+            };
+            prefix.push(part);
+            match dir.symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CommandError::new(
+                            "invalid_path",
+                            "The selected file could not be opened.",
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(_) => {
                     return Err(CommandError::new(
                         "invalid_path",
                         "The selected file could not be opened.",
                     ));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Vec::new());
-            }
-            Err(_) => {
-                return Err(CommandError::new(
-                    "invalid_path",
-                    "The selected file could not be opened.",
-                ));
-            }
         }
-        let canonical_root = crate::plain_path(&path.canonicalize().map_err(|_| {
+        let canonical_root = path.canonicalize().map_err(|_| {
             CommandError::new("invalid_path", "The worktree folder could not be resolved.")
-        })?);
-        let resolved = match path.join(&file).canonicalize() {
-            Ok(resolved) => crate::plain_path(&resolved),
+        })?;
+        let resolved = match canonical_root.join(&prefix).canonicalize() {
+            Ok(resolved) => resolved,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Vec::new());
             }
@@ -2442,6 +2465,7 @@ mod tests {
     use super::*;
     use crate::git::read_bounded;
     use crate::git::batch_fake_spawner;
+    use crate::git::batch_fake_spawner_with_per_invocation_stderr;
     use crate::git::batch_fake_spawner_with_stderr;
     use crate::git::hybrid_fake_spawner;
     use crate::git::spawn_counted;
@@ -4469,6 +4493,87 @@ repo.to_str().unwrap().into(),
     }
 
     #[tokio::test]
+    async fn remote_untracked_patch_errors_when_no_index_exits_one_with_empty_stdout() {
+        let target = remote_target("/srv/repo");
+        let stderr = b"error: Could not access '/srv/repo/vanished.txt'\n".to_vec();
+
+        // Case 1: numstat exits 1 with 0-byte stdout (vanished file).
+        let (spawner, _) = batch_fake_spawner_with_per_invocation_stderr(vec![
+            (vec![(0, b"vanished.txt\0".to_vec())], Vec::new()),
+            (vec![(1, Vec::new()), (1, Vec::new())], stderr.clone()),
+        ]);
+        let err = review_patch_untracked_remote_with(&spawner, &target, "vanished.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "git_execution");
+        assert!(err.message.contains("Could not access"), "{}", err.message);
+
+        // Case 2: numstat succeeds as non-binary, patch exits 1 with 0-byte stdout.
+        let (spawner, _) = batch_fake_spawner_with_per_invocation_stderr(vec![
+            (vec![(0, b"vanished.txt\0".to_vec())], Vec::new()),
+            (
+                vec![
+                    (1, b"1\t0\t/srv/repo/vanished.txt\0".to_vec()),
+                    (1, Vec::new()),
+                ],
+                stderr,
+            ),
+        ]);
+        let err = review_patch_untracked_remote_with(&spawner, &target, "vanished.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "git_execution");
+        assert!(err.message.contains("Could not access"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn local_working_content_reads_tracked_deep_path_beyond_260_chars() {
+        let pool = test_pool().await;
+        let repo = test_repo("working-long-path");
+        test_git(&repo, &["config", "core.longpaths", "true"]);
+        let canonical_repo = repo.canonicalize().unwrap();
+        let deep_segments = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        ];
+        let rel = format!("{}/leaf.txt", deep_segments.join("/"));
+        let mut disk_dir = canonical_repo.clone();
+        for seg in deep_segments {
+            disk_dir.push(seg);
+        }
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let disk_file = disk_dir.join("leaf.txt");
+        std::fs::write(&disk_file, "deep working content\n").unwrap();
+        assert!(
+            crate::plain_path(&disk_file).to_string_lossy().chars().count() > 260,
+            "test fixture must exceed 260 chars"
+        );
+        test_git(&repo, &["add", &rel]);
+        test_git(&repo, &["commit", "--quiet", "-m", "add deep file"]);
+        let base_sha = test_rev_parse(&repo, "HEAD");
+        std::fs::write(&disk_file, "deep updated content\n").unwrap();
+
+        let content = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha,
+            None,
+            false,
+            false,
+            rel,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(content.text, "deep updated content\n");
+
+        let _ = std::fs::remove_dir_all(&canonical_repo);
+    }
+
+    #[tokio::test]
     async fn local_working_content_enforces_tracked_only_and_allows_staged_deletions() {
         let pool = test_pool().await;
         let repo = test_repo("working-tracked-gate");
@@ -4578,23 +4683,36 @@ repo.to_str().unwrap().into(),
 
         let pool = test_pool().await;
         let repo = test_repo("working-tracked-symlinks");
-        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env\nignored/\n").unwrap();
         std::fs::write(repo.join(".env"), "SECRET=topsecret\n").unwrap();
+        std::fs::create_dir_all(repo.join("ignored")).unwrap();
+        std::fs::write(repo.join("ignored/b.txt"), "IGNORED SECRET\n").unwrap();
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         std::fs::write(repo.join("sub/config"), "ordinary\n").unwrap();
+        std::fs::create_dir_all(repo.join("alias")).unwrap();
+        std::fs::write(repo.join("alias/b.txt"), "tracked\n").unwrap();
         symlink(".git/config", repo.join("leak-git.txt")).unwrap();
         symlink(".env", repo.join("leak-env.txt")).unwrap();
         test_git(
             &repo,
-            &["add", ".gitignore", "sub/config", "leak-git.txt", "leak-env.txt"],
+            &[
+                "add",
+                ".gitignore",
+                "sub/config",
+                "alias/b.txt",
+                "leak-git.txt",
+                "leak-env.txt",
+            ],
         );
         test_git(&repo, &["commit", "-m", "seed tracked symlinks and sub"]);
         let base_sha = test_rev_parse(&repo, "HEAD");
 
         std::fs::remove_dir_all(repo.join("sub")).unwrap();
         symlink(".git", repo.join("sub")).unwrap();
+        std::fs::remove_dir_all(repo.join("alias")).unwrap();
+        symlink("ignored", repo.join("alias")).unwrap();
 
-        for path in ["leak-git.txt", "leak-env.txt", "sub/config"] {
+        for path in ["leak-git.txt", "leak-env.txt", "sub/config", "alias/b.txt"] {
             let error = review_file_content(
                 &pool,
                 repo.to_str().unwrap().into(),
