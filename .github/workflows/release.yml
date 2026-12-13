@@ -9,7 +9,72 @@ permissions:
   contents: read
 
 jobs:
+  prepare-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+      is_prerelease: ${{ steps.draft.outputs.is_prerelease }}
+    steps:
+      - name: Create or reuse draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          is_prerelease=false
+          if [[ "$version" == *-* ]]; then
+            is_prerelease=true
+          fi
+
+          releases_json="$(gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" | jq 'add // []')"
+          published_id="$(printf '%s' "$releases_json" | jq -r --arg tag "$TAG" 'first(.[] | select(.tag_name == $tag and .draft == false) | .id) // empty')"
+          if [[ -n "$published_id" ]]; then
+            echo "Release ${TAG} is already published (id ${published_id}); refusing to overwrite." >&2
+            exit 1
+          fi
+
+          draft_count="$(printf '%s' "$releases_json" | jq -r --arg tag "$TAG" '[.[] | select(.tag_name == $tag and .draft == true)] | length')"
+          if (( draft_count > 1 )); then
+            draft_ids="$(printf '%s' "$releases_json" | jq -r --arg tag "$TAG" '[.[] | select(.tag_name == $tag and .draft == true) | .id] | join(", ")')"
+            echo "Found ${draft_count} draft releases for ${TAG} (${draft_ids}); remove duplicates before re-running." >&2
+            exit 1
+          elif (( draft_count == 1 )); then
+            release_id="$(printf '%s' "$releases_json" | jq -r --arg tag "$TAG" 'first(.[] | select(.tag_name == $tag and .draft == true) | .id)')"
+            echo "Reusing existing draft release ${release_id} for ${TAG}."
+          else
+            read -r -d '' body <<'EOF' || true
+          Installers for Windows, macOS, and Linux, plus headless server tarballs (worktreeview-server-<version>-<target>.tar.gz with a .sha256 beside it; see docs/server.md). Builds are unsigned, so Windows SmartScreen and macOS Gatekeeper warn on first launch; see CONTRIBUTING.md in case you'd prefer to build from source.
+
+          - Also on [Microsoft Store](https://apps.microsoft.com/detail/9PM1BN0JZDB3), though it may be a few versions behind.
+          - Installed apps can update themselves from Settings > About (or the tray menu), so upgrading is no longer a manual download.
+          EOF
+            release_id="$(gh api -X POST "repos/${GH_REPO}/releases" \
+              -f tag_name="$TAG" \
+              -f name="WorktreeView ${TAG}" \
+              -f body="$body" \
+              -F draft=true \
+              -F prerelease="$is_prerelease" \
+              -F generate_release_notes=true \
+              --jq '.id')"
+            echo "Created draft release ${release_id} for ${TAG} (prerelease=${is_prerelease})."
+          fi
+
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+
   release:
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -90,26 +155,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: v__VERSION__
-          releaseName: WorktreeView v__VERSION__
-          releaseBody: >-
-            Installers for Windows, macOS, and Linux, plus headless server
-            tarballs (worktreeview-server-<version>-<target>.tar.gz with a
-            .sha256 beside it; see docs/server.md). Builds are unsigned, so
-            Windows SmartScreen and macOS Gatekeeper warn on first launch;
-            see CONTRIBUTING.md in case you'd prefer to build from source.
-
-            - Also on [Microsoft Store](https://apps.microsoft.com/detail/9PM1BN0JZDB3),
-              though it may be a few versions behind.
-            - Installed apps can update themselves from Settings > About
-              (or the tray menu), so upgrading is no longer a manual
-              download.
-          releaseDraft: false
-          prerelease: false
-          generateReleaseNotes: true
-          uploadUpdaterJson: true
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          uploadUpdaterJson: false
           uploadUpdaterSignatures: true
-          updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
 
       - name: Build server binary
@@ -141,8 +189,69 @@ jobs:
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           gh release upload "${GITHUB_REF_NAME}" "$name.tar.gz" "$name.tar.gz.sha256" --clobber
 
+  publish-release:
+    needs:
+      - prepare-release
+      - release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        timeout-minutes: 2
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Build updater manifest
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          node scripts/build-updater-json.mjs \
+            --repo "$GH_REPO" \
+            --release-id "$RELEASE_ID" \
+            --version "${TAG#v}" \
+            --out latest.json
+
+      - name: Upload updater manifest and publish release
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" latest.json --clobber
+          make_latest="true"
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            make_latest="false"
+          fi
+          gh api -X PATCH "repos/${GH_REPO}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F prerelease="$IS_PRERELEASE" \
+            -f make_latest="$make_latest" \
+            --silent
+
   bump-version:
-    needs: release
+    needs:
+      - prepare-release
+      - publish-release
+    if: needs.prepare-release.outputs.is_prerelease != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -197,7 +306,7 @@ jobs:
           git push origin main
 
   trigger-desktop-e2e:
-    needs: release
+    needs: publish-release
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -209,4 +318,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh workflow run tauri-e2e.yml --ref main
+        run: gh workflow run tauri-e2e.yml --ref "${GITHUB_REF_NAME}"

@@ -176,13 +176,17 @@ container-store pruning.
 ## Releases
 
 A release is a pushed tag. The Release workflow reads the version from the
-tag (`vX.Y.Z`), stamps it into `package.json`, `package-lock.json`,
-`src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml` at build time, and
-after the installers publish, commits the stamped files back to `main` as
-`bump version to X.Y.Z`. Between releases the manifests on `main` keep the
-last released version, and development builds report that version. Before
-tagging, make sure `main` is pushed and the desktop e2e suite is green:
-pushing the tag publishes the release.
+tag (`vX.Y.Z` or prerelease `vX.Y.Z-pre`), creates a single draft release,
+stamps the version into `package.json`, `package-lock.json`,
+`src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml` at build time,
+builds all platform bundles and server tarballs into that draft, assembles
+`latest.json` once, and publishes the release atomically. Stable tags then
+commit the stamped files back to `main` as `bump version to X.Y.Z`;
+prerelease tags (containing `-`) publish as GitHub prereleases without
+moving `latest` or bumping `main`. Between releases the manifests on `main`
+keep the last released version, and development builds report that version.
+Before tagging, make sure `main` is pushed and the desktop e2e suite is
+green: pushing the tag publishes the release.
 
 ```sh
 git tag v0.2.2
@@ -196,10 +200,10 @@ step is skipped (visible as a warning on the workflow run); run
 `npm run set-version -- X.Y.Z` locally and commit then if you want the
 manifests aligned.
 
-The Release workflow builds Windows, macOS, and Linux bundles and
-publishes them directly as the GitHub Release for the tag, with
-generated release notes; publishing dispatches the desktop e2e suite.
-Builds are unsigned.
+The Release workflow builds Windows, macOS, and Linux bundles plus headless
+server tarballs into the draft release with generated release notes, writes
+`latest.json` once, publishes the release, and dispatches the desktop e2e
+suite against the tagged ref. Builds are unsigned.
 
 ## Documentation
 
