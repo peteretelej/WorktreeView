@@ -1982,7 +1982,7 @@ pub(crate) fn batch_fake_spawner(
                 let child = command.spawn().map_err(|_| {
                     CommandError::new("remote_spawn", "The /bin/sh child could not start.")
                 })?;
-                Ok(Box::new(SshChild(child)) as BoxChild)
+                Ok(Box::new(SshChild::new(child)) as BoxChild)
             }) as SpawnResult
         });
 
