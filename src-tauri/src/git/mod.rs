@@ -99,10 +99,10 @@ pub(crate) fn fragment_sha(
 }
 
 pub(crate) use validate::{
-    canonical_base_sha, effective_head_ref, ensure_work_tree, is_default_row, partial_clone_failure,
-    primary_branch_preferring, remote_branch_of_tracking_ref, resolve_empty_tree, resolve_ref,
-    validate_branch_name, validate_fetch_name, validate_file, validate_ref,
-    validate_scope_combination, validate_untracked_combination,
+    canonical_base_sha, effective_head_ref, ensure_work_tree, has_git_dir_segment, is_default_row,
+    partial_clone_failure, primary_branch_preferring, remote_branch_of_tracking_ref,
+    resolve_empty_tree, resolve_ref, validate_branch_name, validate_fetch_name, validate_file,
+    validate_ref, validate_scope_combination, validate_untracked_combination,
 };
 
 // The read target one plumbing group runs against: the repo kind is resolved
@@ -151,7 +151,8 @@ pub(crate) async fn read_worktree_target(
     worktree_path: &str,
 ) -> Result<ReadTarget, CommandError> {
     if repo_is_remote(pool, repo_path).await? {
-        if worktree_path.trim().is_empty() {
+        let trimmed = worktree_path.trim();
+        if trimmed.is_empty() {
             return Err(CommandError::new(
                 "invalid_path",
                 "Select a non-empty folder.",
@@ -162,7 +163,8 @@ pub(crate) async fn read_worktree_target(
         // callers pass the repo identity as the worktree path, and the
         // identity already carries the host-side repository path.
         if worktree_path != repo_path {
-            target.path = worktree_path.to_string();
+            remote::validate_path(trimmed)?;
+            target.path = trimmed.to_string();
         }
         return Ok(ReadTarget::Remote(target));
     }
@@ -248,5 +250,34 @@ mod tests {
             ReadTarget::Remote(_) => panic!("unregistered folders are local"),
         }
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_worktree_target_validates_remote_worktree_paths() {
+        let pool = test_pool().await;
+        let identity = "dev@host.example:/srv/re po";
+        sqlx::query(
+            "INSERT INTO repos (path, name, remote, last_opened_at, created_at) \
+             VALUES (?, 'demo', 1, 1, 1)",
+        )
+        .bind(identity)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for invalid in [r"\srv\wt", "/srv/wt\nid", "/srv/wt\0id", "/"] {
+            let error = read_worktree_target(&pool, identity, invalid)
+                .await
+                .expect_err(&format!("expected invalid remote worktree path {invalid:?}"));
+            assert_eq!(error.code, "invalid_remote_target", "{invalid:?}");
+        }
+
+        match read_worktree_target(&pool, identity, " /srv/re po wt ")
+            .await
+            .unwrap()
+        {
+            ReadTarget::Remote(target) => assert_eq!(target.path, "/srv/re po wt"),
+            ReadTarget::Local(_) => panic!("remote worktree reads must stay remote"),
+        }
     }
 }

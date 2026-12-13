@@ -65,18 +65,47 @@ pub(crate) fn validate_branch_name(value: &str, name: &str) -> Result<(), Comman
     Ok(())
 }
 
+fn is_git_dir_segment(segment: &str) -> bool {
+    segment.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")
+}
+
+pub(crate) fn has_git_dir_segment(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::Normal(part) => is_git_dir_segment(&part.to_string_lossy()),
+        _ => false,
+    })
+}
+
 pub(crate) fn validate_file(value: &str) -> Result<(), CommandError> {
     let path = Path::new(value);
+    let invalid_component = path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir
+                | std::path::Component::CurDir
+        )
+    });
+    let invalid_segment =
+        |segment: &str| matches!(segment, "." | "..") || is_git_dir_segment(segment);
+    #[cfg(windows)]
+    let has_invalid_segment = value.split(['/', '\\']).any(invalid_segment);
+    #[cfg(not(windows))]
+    let has_invalid_segment = value.split('/').any(invalid_segment);
+
     if value.is_empty()
         || value.starts_with('-')
+        || value.starts_with('/')
+        || value.starts_with('\\')
+        || value.contains('\0')
         || !path.is_relative()
-        || path
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
+        || invalid_component
+        || has_invalid_segment
     {
         return Err(CommandError::new(
             "invalid_path",
-            "The file must be a relative path without '..' segments.",
+            "The file must be a relative path inside the worktree.",
         ));
     }
     Ok(())
@@ -374,6 +403,49 @@ mod tests {
         assert!(validate_file("-file.txt").is_err());
         assert!(validate_file("../file.txt").is_err());
         assert!(validate_file("src/file.txt").is_ok());
+    }
+
+    #[test]
+    fn validate_file_blocks_escapes_and_git_metadata_while_keeping_valid_paths() {
+        for rejected in [
+            "/etc/passwd",
+            r"\Windows\win.ini",
+            r"\\server\share\file",
+            "a/./b",
+            ".",
+            "..",
+            "src/../secret",
+            "a\0b",
+            ".git/config",
+            ".GIT/HEAD",
+            "sub/.git/config",
+            ".git./config",
+            ".git /config",
+        ] {
+            let error = validate_file(rejected)
+                .expect_err(&format!("expected validate_file to reject {rejected:?}"));
+            assert_eq!(error.code, "invalid_path", "{rejected:?}");
+        }
+        #[cfg(windows)]
+        {
+            for rejected in ["C:secret.txt", r"C:\secret.txt", r"a\.\b", r"sub\.git\config"] {
+                let error = validate_file(rejected)
+                    .expect_err(&format!("expected validate_file to reject {rejected:?}"));
+                assert_eq!(error.code, "invalid_path", "{rejected:?}");
+            }
+        }
+        for accepted in [
+            "src/file.txt",
+            ".gitignore",
+            ".gitattributes",
+            ".github/workflows/ci.yml",
+        ] {
+            assert!(validate_file(accepted).is_ok(), "{accepted:?}");
+        }
+        #[cfg(unix)]
+        {
+            assert!(validate_file(r"dir/a\b.txt").is_ok());
+        }
     }
 
     #[test]
