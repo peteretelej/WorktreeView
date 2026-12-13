@@ -39,15 +39,20 @@ GitHub Actions runs two workflows:
 - Desktop e2e: the same `npm run test:desktop` command developers run
   locally, on manual dispatch and published releases, with failure
   diagnostics retained for 14 days.
-- Release: a `v*` tag push builds Tauri bundles for Windows (NSIS and
-  MSI), macOS (dmg, x64 and arm64), and Linux (deb, rpm, AppImage) and
-  publishes them to a GitHub Release for the tag, then dispatches the
-  desktop e2e suite (a release created by the workflow token does not
-  itself trigger other workflows). The app version comes from the tag:
-  the workflow runs the same `scripts/set-version.mjs` used for release
-  prep (`npm run set-version`) to inject it into the manifests at build
-  time, so a forgotten bump commit on `main` cannot mislabel a release;
-  it only leaves development builds reporting the previous version.
+- Release: a `v*` tag push creates a single draft GitHub Release, builds
+  Tauri bundles for Windows (NSIS and MSI), macOS (dmg, x64 and arm64),
+  and Linux (deb, rpm, AppImage) plus headless server tarballs across the
+  platform matrix, assembles `latest.json` once from the uploaded bundles
+  and signatures (`scripts/build-updater-json.mjs`), and publishes the
+  release atomically. Prerelease tags (containing `-`, such as
+  `v0.9.0-rc.1`) publish as GitHub prereleases without moving `latest` or
+  bumping `main`. Publishing dispatches the desktop e2e suite against the
+  released tag (a release created by the workflow token does not itself
+  trigger other workflows). The app version comes from the tag: the
+  workflow runs the same `scripts/set-version.mjs` used for release prep
+  (`npm run set-version`) to inject it into the manifests at build time,
+  so a forgotten bump commit on `main` cannot mislabel a release; it only
+  leaves development builds reporting the previous version.
 
 Release builds are unsigned: Windows shows a
 SmartScreen warning, and macOS requires the System Settings "Open Anyway"
