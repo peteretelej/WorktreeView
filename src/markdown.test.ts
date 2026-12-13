@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
@@ -11,6 +12,7 @@ import {
   markdownSchema,
   markdownUrlTransform,
   MERMAID_CACHE_LIMIT,
+  prepareMermaidDeepLinks,
   preserveMermaidAllowlistedHref,
   rehypeNormalizeDeepLinkScheme,
   scrubMermaidSvgElements,
@@ -437,4 +439,115 @@ test("setBoundedCacheEntry caps entries at MERMAID_CACHE_LIMIT and evicts oldest
   assert.equal(cache.size, MERMAID_CACHE_LIMIT);
   assert.equal(cache.get("k10"), "v10-updated");
   assert.equal(cache.has("k11"), false);
+});
+
+test("prepareMermaidDeepLinks preserves percent-encoded worktreeview URLs through Mermaid's sanitize-url and DOMPurify stages", () => {
+  const localRequire = createRequire(import.meta.url);
+  const mermaidRequire = createRequire(localRequire.resolve("mermaid"));
+  const { sanitizeUrl } = mermaidRequire("@braintree/sanitize-url") as { sanitizeUrl: (url?: string) => string };
+
+  const ampHashUrl = "worktreeview://review?path=/tmp/a%26b&file=src/foo%23bar.ts";
+  const pctQuerySlashUrl = "worktreeview://review?path=/tmp/a%25b&file=src/a%3Fb%5Cc%20d.ts";
+  const upperSchemeUrl = "WORKTREEVIEW://review?path=/tmp/x%26y";
+  const seqLinkUrl = "worktreeview://review?path=/tmp/seq%26link&file=src/a%23b.ts";
+  const seqJsonUrl = "worktreeview://review?path=/tmp/seq%25json&file=src/c%3Fd.ts";
+
+  // Confirm installed @braintree/sanitize-url actually corrupts these when unshielded.
+  assert.notEqual(sanitizeUrl(ampHashUrl), ampHashUrl);
+  assert.notEqual(sanitizeUrl(pctQuerySlashUrl), pctQuerySlashUrl);
+
+  const flowchart = [
+    "flowchart LR",
+    `  A["Open ${ampHashUrl}"]; click A "${ampHashUrl}" "Review link"`,
+    `  click B href "${pctQuerySlashUrl}" "Other" _blank`,
+    `  click C "${upperSchemeUrl}"`,
+    `  click D "https://example.com/a%26b"`,
+    `  click E "javascript:alert(1)"`,
+    `  click F "worktreeview:missing-slashes"`,
+  ].join("\n");
+
+  const preparedFlow = prepareMermaidDeepLinks(flowchart);
+  assert.equal(preparedFlow.restore.size, 3);
+  // Node label text must stay verbatim and never be replaced with a placeholder.
+  assert.ok(preparedFlow.code.includes(`A["Open ${ampHashUrl}"];`));
+  // Non-deep-links remain untouched in the source.
+  assert.ok(preparedFlow.code.includes('click D "https://example.com/a%26b"'));
+  assert.ok(preparedFlow.code.includes('click E "javascript:alert(1)"'));
+  assert.ok(preparedFlow.code.includes('click F "worktreeview:missing-slashes"'));
+
+  const sequence = [
+    "sequenceDiagram",
+    `  link Alice: Open @ ${seqLinkUrl}`,
+    `  links Bob: {"Review": "${seqJsonUrl}", "Docs": "https://example.com/a%26b"}`,
+  ].join("\r\n");
+
+  const preparedSeq = prepareMermaidDeepLinks(sequence);
+  assert.equal(preparedSeq.restore.size, 2);
+  assert.ok(preparedSeq.code.includes('"Docs":"https://example.com/a%26b"'));
+
+  const expectedByRun: Array<{ restore: ReadonlyMap<string, string>; expected: string[] }> = [
+    { restore: preparedFlow.restore, expected: [ampHashUrl, pctQuerySlashUrl, upperSchemeUrl] },
+    { restore: preparedSeq.restore, expected: [seqLinkUrl, seqJsonUrl] },
+  ];
+
+  for (const { restore, expected } of expectedByRun) {
+    const svg = new FakeSvgElement("svg");
+    const restoredOutputs: string[] = [];
+    for (const token of restore.keys()) {
+      const afterMermaidSanitize = sanitizeUrl(token);
+      assert.equal(afterMermaidSanitize, token);
+
+      const hookEvent: MermaidPurifyAttrHookEvent = {
+        attrName: "xlink:href",
+        attrValue: afterMermaidSanitize,
+      };
+      preserveMermaidAllowlistedHref({ localName: "a" }, hookEvent);
+      assert.equal(hookEvent.forceKeepAttr, true);
+
+      const anchor = new FakeSvgElement("a", { "xlink:href": afterMermaidSanitize });
+      svg.append(anchor);
+    }
+
+    scrubMermaidSvgElements(svg, restore);
+    for (const child of svg.children) {
+      assert.equal(child.getAttribute("href"), null);
+      assert.equal(child.getAttribute("xlink:href"), null);
+      restoredOutputs.push(child.getAttribute("data-mermaid-href") ?? "");
+    }
+    assert.deepEqual(restoredOutputs, expected);
+  }
+});
+
+test("prepareMermaidDeepLinks and scrubMermaidSvgElements reject spoofed or non-deepLink placeholder restorations", () => {
+  const plain = "flowchart LR\n  A --> B\n  click A \"https://example.com\"";
+  const preparedPlain = prepareMermaidDeepLinks(plain);
+  assert.equal(preparedPlain.code, plain);
+  assert.equal(preparedPlain.restore.size, 0);
+
+  // Control characters inside a deep link are never stashed.
+  const withCtrl = "flowchart LR\n  click A \"worktreeview://review?path=/tmp/a\u0007b\"";
+  const preparedCtrl = prepareMermaidDeepLinks(withCtrl);
+  assert.equal(preparedCtrl.code, withCtrl);
+  assert.equal(preparedCtrl.restore.size, 0);
+
+  // Even if a restore map were given a non-deepLink or control-char target,
+  // scrubMermaidSvgElements validates through classifyMermaidHref and strips it.
+  const tamperedRestore = new Map<string, string>([
+    ["worktreeview://__wtv-mermaid-link-fake-0__", "javascript:alert(1)"],
+    ["worktreeview://__wtv-mermaid-link-fake-1__", "https://spoof.example/phish"],
+    ["worktreeview://__wtv-mermaid-link-fake-2__", "worktreeview://review?path=/tmp/a\u0000b"],
+  ]);
+  const svg = new FakeSvgElement("svg");
+  const links = Array.from(tamperedRestore.keys()).map((token) =>
+    new FakeSvgElement("a", { href: token, class: "clickable" }),
+  );
+  svg.append(...links);
+  scrubMermaidSvgElements(svg, tamperedRestore);
+
+  for (const link of links) {
+    assert.equal(link.getAttribute("href"), null);
+    assert.equal(link.getAttribute("data-mermaid-href"), null);
+    assert.equal(link.getAttribute("role"), null);
+    assert.equal(link.getAttribute("class"), null);
+  }
 });

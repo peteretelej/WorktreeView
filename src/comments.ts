@@ -122,6 +122,69 @@ export function shouldClearPendingComment(
   if (previousFilePath !== currentFilePath && currentFilePath !== pending.comment.file_path) return true;
   return false;
 }
+
+export type PendingAnchorState = {
+  pending: AnchorJump | null;
+  consumedNonce: number;
+  scopeKey: string;
+};
+
+// Reconciles PatchPane's latched pending anchor with the producer's current
+// anchorJump, active file, review scope, and anchor-status readiness. Preserves
+// a pending anchor across the transient match_comment_anchors load window on
+// the same file (where statusesFilePath briefly becomes null), and clears it
+// when the review changes, the user navigates away, or the producer cancels
+// the jump once statuses settle.
+export function reconcilePatchPendingAnchor(
+  state: PendingAnchorState,
+  anchorJump: AnchorJump | null | undefined,
+  selectedFilePath: string | null,
+  reviewScopeKey: string,
+  statusesFilePath: string | null | undefined,
+): { state: PendingAnchorState; activated: AnchorJump | null } {
+  const scopeChanged = state.scopeKey !== reviewScopeKey;
+  let pending = scopeChanged ? null : state.pending;
+
+  if (pending && selectedFilePath !== pending.filePath) {
+    pending = null;
+  }
+
+  if (!anchorJump || anchorJump.filePath !== selectedFilePath) {
+    const awaitingStatuses = selectedFilePath !== null
+      && statusesFilePath !== undefined
+      && statusesFilePath !== selectedFilePath;
+    if (!awaitingStatuses) {
+      pending = null;
+    }
+    return {
+      state: { pending, consumedNonce: state.consumedNonce, scopeKey: reviewScopeKey },
+      activated: null,
+    };
+  }
+
+  if (state.consumedNonce !== anchorJump.nonce) {
+    return {
+      state: { pending: anchorJump, consumedNonce: anchorJump.nonce, scopeKey: reviewScopeKey },
+      activated: anchorJump,
+    };
+  }
+
+  if (
+    pending
+    && pending.nonce === anchorJump.nonce
+    && (pending.line !== anchorJump.line || pending.side !== anchorJump.side || pending.view !== anchorJump.view)
+  ) {
+    return {
+      state: { pending: anchorJump, consumedNonce: state.consumedNonce, scopeKey: reviewScopeKey },
+      activated: null,
+    };
+  }
+
+  return {
+    state: { pending, consumedNonce: state.consumedNonce, scopeKey: reviewScopeKey },
+    activated: null,
+  };
+}
 export type AnchorState = "current" | "moved" | "outdated";
 export type AnchorStatus = { comment_id: number; state: AnchorState; moved_line: number | null };
 // Marker-free patch line with logical line numbers, as match_comment_anchors

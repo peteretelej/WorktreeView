@@ -9,6 +9,7 @@ import {
   markdownSchema,
   markdownUrlTransform,
   MERMAID_CACHE_LIMIT,
+  prepareMermaidDeepLinks,
   rehypeNormalizeDeepLinkScheme,
   scrubMermaidSvgElements,
   setBoundedCacheEntry,
@@ -160,16 +161,17 @@ function MermaidBlock({ code }: { code: string }) {
             import("dompurify"),
           ]);
           mermaid.initialize(buildMermaidConfig(theme));
+          const prepared = prepareMermaidDeepLinks(code);
           const { svg: rendered } = await withMermaidPurifyHook(
             DOMPurify,
-            () => mermaid.render(figureId, code),
+            () => mermaid.render(figureId, prepared.code),
           );
           const doc = new DOMParser().parseFromString(rendered, "text/html");
           const svgEl = doc.body.firstElementChild;
           if (doc.body.children.length !== 1 || !svgEl || svgEl.localName.toLowerCase() !== "svg") {
             throw new Error("Unexpected Mermaid render output");
           }
-          scrubMermaidSvgElements(svgEl);
+          scrubMermaidSvgElements(svgEl, prepared.restore);
           return svgEl.outerHTML;
         }, () => cancelled);
         if (!cancelled && sanitizedSvg !== null) {
