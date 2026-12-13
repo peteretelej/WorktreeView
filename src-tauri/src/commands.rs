@@ -2172,7 +2172,7 @@ mod tests {
 
     #[tokio::test]
     async fn worktree_change_count_fails_closed_for_unsupported_filter_names() {
-        for filter_key in ["filter.a=b.clean", "filter.a b.clean"] {
+        for filter_key in ["filter.a=b.clean", "filter.a b.clean", "filter..clean"] {
             let repo = test_repo("status-unsupported-filter");
             test_git(&repo, &["config", filter_key, "cat"]);
             let error = worktree_change_count(&repo).await.unwrap_err();

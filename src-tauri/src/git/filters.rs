@@ -35,16 +35,15 @@ pub(crate) fn parse_configured_filter_names(output: &[u8]) -> Result<Vec<String>
             continue;
         }
         let key = std::str::from_utf8(key_bytes).map_err(|_| unsupported_filter_error())?;
-        let Some(name) = key
-            .strip_prefix("filter.")
-            .and_then(|rest| {
-                rest.strip_suffix(".clean")
-                    .or_else(|| rest.strip_suffix(".process"))
-            })
-            .filter(|name| !name.is_empty())
-        else {
+        let Some(name) = key.strip_prefix("filter.").and_then(|rest| {
+            rest.strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".process"))
+        }) else {
             continue;
         };
+        if name.is_empty() {
+            return Err(unsupported_filter_error());
+        }
         if !names.iter().any(|existing| existing == name) {
             names.push(name.to_string());
         }
@@ -157,9 +156,13 @@ mod tests {
             .unwrap(),
             ["a b", "a=b", "v"]
         );
-        assert!(parse_configured_filter_names(b"filter..clean\nx\0")
-            .unwrap()
-            .is_empty());
+        for empty in [
+            b"filter..clean\nx\0".as_slice(),
+            b"filter..process\nx\0".as_slice(),
+        ] {
+            let err = parse_configured_filter_names(empty).unwrap_err();
+            assert_eq!(err.code, "git_filter_unsupported");
+        }
         assert!(parse_configured_filter_names(b"filter.lfs.smudge\nx\0")
             .unwrap()
             .is_empty());
@@ -509,7 +512,12 @@ repo.to_str().unwrap().into(),
 
     #[tokio::test]
     async fn review_changes_fails_closed_for_unsupported_filter_names() {
-        for filter_key in ["filter.a=b.clean", "filter.a b.clean"] {
+        for filter_key in [
+            "filter.a=b.clean",
+            "filter.a b.clean",
+            "filter..clean",
+            "filter..process",
+        ] {
             let repo = test_repo("unsupported-filter-name");
             test_git(&repo, &["config", filter_key, "cat"]);
             std::fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
@@ -527,6 +535,20 @@ repo.to_str().unwrap().into(),
             .await
             .unwrap_err();
             assert_eq!(error.code, "git_filter_unsupported", "{filter_key}");
+            let patch_error = review_patch(
+                &pool,
+                repo.to_str().unwrap().into(),
+                None,
+                "HEAD".into(),
+                None,
+                false,
+                false,
+                "tracked.txt".into(),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(patch_error.code, "git_filter_unsupported", "{filter_key}");
             std::fs::remove_dir_all(repo).unwrap();
         }
     }

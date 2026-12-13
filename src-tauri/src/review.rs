@@ -4897,28 +4897,33 @@ repo.to_str().unwrap().into(),
         assert!(recorded[2].contains("'-c' 'filter.lfs.required=false'"));
         assert_eq!(recorded[2].matches("':(literal)app/[id].txt'").count(), 2);
 
-        let (spawner, scripts) = batch_fake_spawner(vec![vec![
-            (0, b"1111111111111111111111111111111111111111\n".to_vec()),
-            (0, b"2222222222222222222222222222222222222222\n".to_vec()),
-            (0, b"filter.a=b.clean\ncmd\0".to_vec()),
-        ]]);
-        let error = review_patch_remote_with(
-            &spawner,
-            &target,
-            "HEAD".into(),
-            "HEAD".into(),
-            false,
-            false,
-            "app/[id].txt".into(),
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, "git_filter_unsupported");
-        assert_eq!(
-            scripts.lock().unwrap().len(),
-            1,
-            "unsupported filter name must fail closed before spawning check-attr"
-        );
+        for config_stdout in [
+            b"filter.a=b.clean\ncmd\0".as_slice(),
+            b"filter..clean\ncmd\0".as_slice(),
+        ] {
+            let (spawner, scripts) = batch_fake_spawner(vec![vec![
+                (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+                (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+                (0, config_stdout.to_vec()),
+            ]]);
+            let error = review_patch_remote_with(
+                &spawner,
+                &target,
+                "HEAD".into(),
+                "HEAD".into(),
+                false,
+                false,
+                "app/[id].txt".into(),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "git_filter_unsupported");
+            assert_eq!(
+                scripts.lock().unwrap().len(),
+                1,
+                "unsupported filter name must fail closed before spawning check-attr"
+            );
+        }
     }
 }
