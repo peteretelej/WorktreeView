@@ -905,6 +905,23 @@ pub(crate) async fn validate_work_tree(target: &RemoteTarget) -> Result<(), Comm
     validate_work_tree_with(&process_spawner_impl(), target).await
 }
 
+pub(crate) fn classify_work_tree_probe(
+    exit_code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<(), CommandError> {
+    if exit_code != 0 && !is_not_a_repository_diagnostic(stderr) {
+        return Err(git_execution_error(stderr));
+    }
+    if exit_code != 0 || std::str::from_utf8(stdout).map(str::trim) != Ok("true") {
+        return Err(CommandError::new(
+            "not_a_work_tree",
+            "The remote path is not a Git work tree and was not added.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn validate_work_tree_with(
     spawner: &Spawner,
     target: &RemoteTarget,
@@ -918,16 +935,7 @@ pub(crate) async fn validate_work_tree_with(
     if exit_code == 255 {
         return Err(ssh_failure(&stderr));
     }
-    if exit_code != 0 && !is_not_a_repository_diagnostic(&stderr) {
-        return Err(git_execution_error(&stderr));
-    }
-    if exit_code != 0 || std::str::from_utf8(&stdout).map(str::trim) != Ok("true") {
-        return Err(CommandError::new(
-            "not_a_work_tree",
-            "The remote path is not a Git work tree and was not added.",
-        ));
-    }
-    Ok(())
+    classify_work_tree_probe(exit_code, &stdout, &stderr)
 }
 
 fn ssh_failure(stderr: &[u8]) -> CommandError {
@@ -965,21 +973,51 @@ fn host_file_path(worktree: &str, file: &str) -> String {
     format!("{}/{}", worktree.trim_end_matches('/'), file)
 }
 
-// The bounded read command: one fixed template (`cat`) whose only variable
-// slot is the shell-quoted host file path. It is the allowlist's single
-// non-git entry, so the template builder is the gate: nothing else can
-// reach the host through it. Output is bounded per stream by the runner and
-// raw bytes return to the caller; the C locale is pinned because the
-// missing-file classification reads stderr.
+// POSIX.1-2001 regular-file containment script: uses parameter expansion
+// instead of dirname/basename so trailing newlines cannot be stripped, checks
+// parent-directory containment and `.git` exclusion before probing the target
+// (avoiding existence oracles on escaping parent symlinks), and verifies the
+// final path is a non-symlink regular file before `exec cat --`.
+const REMOTE_READ_SCRIPT: &str = "\
+wt=$1; rel=$2; \
+root=$(cd -P -- \"$wt\" 2>/dev/null && pwd -P) || { printf '%s\\n' 'wtv-read: invalid worktree' >&2; exit 2; }; \
+p=$root/$rel; \
+dir=${p%/*}; base=${p##*/}; \
+if [ -z \"$base\" ]; then printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2; fi; \
+if [ ! -e \"$dir\" ] && [ ! -L \"$dir\" ]; then printf '%s\\n' 'wtv-read: No such file or directory' >&2; exit 1; fi; \
+rdir=$(cd -P -- \"$dir\" 2>/dev/null && pwd -P) || { printf '%s\\n' 'wtv-read: invalid parent' >&2; exit 2; }; \
+case \"$rdir\" in \"$root\"|\"$root\"/*) ;; *) printf '%s\\n' 'wtv-read: Path outside worktree' >&2; exit 2 ;; esac; \
+rrel=${rdir#\"$root\"}; \
+case \"$rrel\" in /.[gG][iI][tT]|/.[gG][iI][tT]/*|*/.[gG][iI][tT]|*/.[gG][iI][tT]/*) printf '%s\\n' 'wtv-read: Path outside worktree' >&2; exit 2 ;; esac; \
+target=$rdir/$base; \
+if [ ! -e \"$target\" ] && [ ! -L \"$target\" ]; then printf '%s\\n' 'wtv-read: No such file or directory' >&2; exit 1; fi; \
+if [ -L \"$target\" ] || [ ! -f \"$target\" ]; then printf '%s\\n' 'wtv-read: Not a regular file' >&2; exit 2; fi; \
+exec cat -- \"$target\"";
+
+// The bounded read command: one fixed POSIX `sh -c` template whose only
+// variable slots are the shell-quoted worktree root and relative file path.
+// It is the allowlist's single non-git entry, so the template builder is the
+// gate: nothing else can reach the host through it. Output is bounded per
+// stream by the runner and raw bytes return to the caller; the C locale is
+// pinned because stderr is machine-classified.
 pub(crate) fn read_command_string(worktree: &str, file: &str) -> Result<String, CommandError> {
+    validate_path(worktree)?;
     validate_file(file)?;
+    if file.chars().any(|character| character.is_control()) {
+        return Err(CommandError::new(
+            "invalid_path",
+            "The file contains invalid control characters.",
+        ));
+    }
     Ok(format!(
-        "LC_ALL=C LANG=C cat {}",
-        shell_quote(&host_file_path(worktree, file))
+        "LC_ALL=C LANG=C sh -c {} sh {} {}",
+        shell_quote(REMOTE_READ_SCRIPT),
+        shell_quote(worktree),
+        shell_quote(file)
     ))
 }
 
-// What the read command saw: `Some` carries the raw bounded bytes, `None`
+// What the read command saw: `File` carries the raw bounded bytes, `Missing`
 // marks a file that does not exist on the host (the caller decides whether
 // absence is empty content or a failure).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -988,12 +1026,16 @@ pub(crate) enum RemoteRead {
     Missing,
 }
 
-// cat's missing-file diagnostic, matched only because the command pins the
-// C locale; every other failure keeps its own diagnostic.
+// Missing-file diagnostic, matched only because the command pins the C locale;
+// every other failure keeps its own diagnostic.
 fn is_missing_file_diagnostic(stderr: &[u8]) -> bool {
     String::from_utf8_lossy(stderr)
         .to_ascii_lowercase()
         .contains("no such file or directory")
+}
+
+fn is_remote_read_refusal(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("wtv-read:")
 }
 
 // The bounded read through the injected spawner; entry points pass the
@@ -1016,8 +1058,14 @@ pub(crate) async fn run_remote_read_with(
         return Err(ssh_failure(&stderr));
     }
     if exit_code != 0 {
-        if is_missing_file_diagnostic(&stderr) {
+        if exit_code == 1 && is_missing_file_diagnostic(&stderr) {
             return Ok(RemoteRead::Missing);
+        }
+        if exit_code == 2 && is_remote_read_refusal(&stderr) {
+            return Err(CommandError::new(
+                "invalid_path",
+                "The selected file could not be opened.",
+            ));
         }
         return Err(git_execution_error(&stderr));
     }
@@ -1260,16 +1308,26 @@ pub(crate) fn batch_fake_spawner(
 
     #[test]
     fn read_command_template_quotes_the_only_variable_slot() {
-        assert_eq!(
-            read_command_string("/srv/repo", "src/file.rs").unwrap(),
-            "LC_ALL=C LANG=C cat '/srv/repo/src/file.rs'"
-        );
-        assert_eq!(
-            read_command_string("/srv/re po", "it's file.txt").unwrap(),
-            "LC_ALL=C LANG=C cat '/srv/re po/it'\\''s file.txt'"
-        );
-        // The template is the gate: traversal, absolute paths, and
-        // option-shaped names are refused before anything spawns.
+        let simple = read_command_string("/srv/repo", "src/file.rs").unwrap();
+        assert!(simple.starts_with("LC_ALL=C LANG=C sh -c "));
+        assert!(simple.contains("exec cat --"));
+        assert!(simple.ends_with(&format!(
+            " sh {} {}",
+            shell_quote("/srv/repo"),
+            shell_quote("src/file.rs")
+        )));
+
+        let quoted = read_command_string("/srv/re po", "it's file.txt").unwrap();
+        assert!(quoted.starts_with("LC_ALL=C LANG=C sh -c "));
+        assert!(quoted.ends_with(&format!(
+            " sh {} {}",
+            shell_quote("/srv/re po"),
+            shell_quote("it's file.txt")
+        )));
+
+        // The template is the gate: traversal, absolute paths, option-shaped
+        // names, .git paths, control characters, and invalid worktree paths
+        // are refused before anything spawns.
         assert_eq!(
             read_command_string("/srv/repo", "../outside").unwrap_err().code,
             "invalid_path"
@@ -1277,6 +1335,18 @@ pub(crate) fn batch_fake_spawner(
         assert_eq!(
             read_command_string("/srv/repo", "-flag").unwrap_err().code,
             "invalid_path"
+        );
+        assert_eq!(
+            read_command_string("/srv/repo", ".git/config").unwrap_err().code,
+            "invalid_path"
+        );
+        assert_eq!(
+            read_command_string("/srv/repo", "secret\n").unwrap_err().code,
+            "invalid_path"
+        );
+        assert_eq!(
+            read_command_string("", "src/file.rs").unwrap_err().code,
+            "invalid_remote_target"
         );
     }
 
@@ -1574,6 +1644,35 @@ pub(crate) fn batch_fake_spawner(
         })
     }
 
+    pub(crate) fn batch_fake_spawner_with_stderr(
+        frames: Vec<(i32, Vec<u8>)>,
+        stderr: Vec<u8>,
+    ) -> (Spawner, Arc<std::sync::Mutex<Vec<String>>>) {
+        let scripts: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = scripts.clone();
+        let spawner: Spawner = Arc::new(move |spawn: SshSpawn| {
+            let script = spawn.args.last().cloned().unwrap_or_default();
+            let nonce = script
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("echo WTV-")
+                        .and_then(|rest| rest.strip_suffix("-begin"))
+                })
+                .unwrap_or_default()
+                .to_string();
+            let mut output = String::new();
+            for (exit_code, body) in &frames {
+                output.push_str(&format!("WTV-{nonce}-begin\n"));
+                output.push_str(&String::from_utf8_lossy(body));
+                output.push_str(&format!("WTV-{nonce}-exit-{exit_code}\n"));
+            }
+            recorder.lock().unwrap().push(script);
+            let child = canned_child(0, output.as_bytes(), &stderr);
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        (spawner, scripts)
+    }
+
     // A fake runner for flows that mix framed batches with single-shot
     // commands (a batched probe followed by the raw read or fetch): scripts
     // containing a begin marker get the next canned batch's frames, every
@@ -1777,6 +1876,198 @@ pub(crate) fn batch_fake_spawner(
             .await
             .unwrap_err();
         assert_eq!(error.code, "git_output_too_large");
+    }
+
+    #[tokio::test]
+    async fn read_command_rejects_control_chars_and_classifies_containment_refusals() {
+        assert_eq!(
+            read_command_string("/srv/repo", "secret\n").unwrap_err().code,
+            "invalid_path"
+        );
+        assert_eq!(
+            read_command_string("/srv/repo", "a\rb").unwrap_err().code,
+            "invalid_path"
+        );
+        assert_eq!(
+            read_command_string("/srv/repo", ".git/config").unwrap_err().code,
+            "invalid_path"
+        );
+        assert_eq!(
+            read_command_string(r"\srv\repo", "src/file.rs").unwrap_err().code,
+            "invalid_remote_target"
+        );
+
+        let spawner: Spawner = Arc::new(move |_spawn: SshSpawn| {
+            let child = canned_child(1, b"", b"wtv-read: No such file or directory\n");
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        assert_eq!(
+            run_remote_read_with(&spawner, &target(), "gone.txt")
+                .await
+                .unwrap(),
+            RemoteRead::Missing
+        );
+
+        for refusal in [
+            b"wtv-read: Not a regular file\n".as_slice(),
+            b"wtv-read: Path outside worktree\n".as_slice(),
+        ] {
+            let spawner: Spawner = Arc::new(move |_spawn: SshSpawn| {
+                let child = canned_child(2, b"", refusal);
+                Box::pin(async move { Ok(child) }) as SpawnResult
+            });
+            let error = run_remote_read_with(&spawner, &target(), "escape")
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "invalid_path");
+        }
+
+        let spawner: Spawner = Arc::new(move |_spawn: SshSpawn| {
+            let child = canned_child(2, b"", b"sh: unexpected failure\n");
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        let error = run_remote_read_with(&spawner, &target(), "x")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "git_execution");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_command_enforces_posix_regular_file_containment_on_real_shell() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::testutil::test_path("remote-read-posix");
+        let worktree = base.join("wt");
+        let dash_wt = base.join("-wt");
+        let wt_link = base.join("wt-link");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        std::fs::create_dir_all(dash_wt.join("dir")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(worktree.join("src/normal.txt"), b"hello normal\n").unwrap();
+        std::fs::write(worktree.join("it's file.txt"), b"quoted ok\n").unwrap();
+        std::fs::write(worktree.join(".git/config"), b"[core]\n").unwrap();
+        std::fs::write(dash_wt.join("dir/-file.txt"), b"dash ok\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"OUTSIDE SECRET\n").unwrap();
+        std::fs::write(worktree.join("secret\n"), b"NEWLINE FILE\n").unwrap();
+
+        symlink(&worktree, &wt_link).unwrap();
+        symlink(outside.join("secret.txt"), worktree.join("escape-link.txt")).unwrap();
+        symlink(worktree.join("src/normal.txt"), worktree.join("inside-link.txt")).unwrap();
+        symlink(worktree.join("does-not-exist"), worktree.join("broken-link.txt")).unwrap();
+        symlink(&outside, worktree.join("sub-outside")).unwrap();
+        symlink(worktree.join(".git"), worktree.join("sub-git")).unwrap();
+        symlink(outside.join("secret.txt"), worktree.join("secret")).unwrap();
+
+        let fifo_path = worktree.join("pipe.fifo");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(mkfifo.success());
+
+        let sh_spawner: Spawner = Arc::new(|spawn: SshSpawn| {
+            let remote_cmd = spawn.args.last().cloned().unwrap_or_default();
+            Box::pin(async move {
+                let mut command = Command::new("/bin/sh");
+                command
+                    .args(["-c", &remote_cmd])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                let child = command.spawn().map_err(|_| {
+                    CommandError::new("remote_spawn", "The /bin/sh child could not start.")
+                })?;
+                Ok(Box::new(SshChild(child)) as BoxChild)
+            }) as SpawnResult
+        });
+
+        let wt_target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, worktree.to_str().unwrap())
+                .unwrap();
+        let dash_target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, dash_wt.to_str().unwrap())
+                .unwrap();
+        let link_target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, wt_link.to_str().unwrap())
+                .unwrap();
+
+        assert_eq!(
+            run_remote_read_with(&sh_spawner, &wt_target, "src/normal.txt")
+                .await
+                .unwrap(),
+            RemoteRead::File(b"hello normal\n".to_vec())
+        );
+        assert_eq!(
+            run_remote_read_with(&sh_spawner, &wt_target, "it's file.txt")
+                .await
+                .unwrap(),
+            RemoteRead::File(b"quoted ok\n".to_vec())
+        );
+        assert_eq!(
+            run_remote_read_with(&sh_spawner, &dash_target, "dir/-file.txt")
+                .await
+                .unwrap(),
+            RemoteRead::File(b"dash ok\n".to_vec())
+        );
+        assert_eq!(
+            run_remote_read_with(&sh_spawner, &link_target, "src/normal.txt")
+                .await
+                .unwrap(),
+            RemoteRead::File(b"hello normal\n".to_vec())
+        );
+
+        // Missing file and missing parent directory map to RemoteRead::Missing (exit 1).
+        assert_eq!(
+            run_remote_read_with(&sh_spawner, &wt_target, "gone.txt")
+                .await
+                .unwrap(),
+            RemoteRead::Missing
+        );
+        assert_eq!(
+            run_remote_read_with(&sh_spawner, &wt_target, "missing/dir/file.txt")
+                .await
+                .unwrap(),
+            RemoteRead::Missing
+        );
+
+        // Symlinks, escaping parent symlinks (existing and missing targets),
+        // .git parent symlinks, and FIFOs all exit 2 with wtv-read: -> invalid_path.
+        for disallowed in [
+            "escape-link.txt",
+            "inside-link.txt",
+            "broken-link.txt",
+            "sub-outside/secret.txt",
+            "sub-outside/nonexistent.txt",
+            "sub-git/config",
+            "pipe.fifo",
+        ] {
+            let error = run_remote_read_with(&sh_spawner, &wt_target, disallowed)
+                .await
+                .expect_err(&format!("expected refusal for {disallowed}"));
+            assert_eq!(error.code, "invalid_path", "{disallowed}");
+        }
+
+        // Direct REMOTE_READ_SCRIPT check for a filename with trailing newline beside
+        // a symlink missing that newline: reads "secret\n" verbatim, never outside secret.
+        let nl_output = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                REMOTE_READ_SCRIPT,
+                "sh",
+                worktree.to_str().unwrap(),
+                "secret\n",
+            ])
+            .output()
+            .unwrap();
+        assert!(nl_output.status.success());
+        assert_eq!(nl_output.stdout, b"NEWLINE FILE\n");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

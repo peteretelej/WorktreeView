@@ -100,23 +100,31 @@ for every caller on every face.
   content on the displayed diff's new side. Committed and reversed sides
   read through `ls-tree` plus `cat-file blob`, with the blob SHA taken from
   ls-tree's output so no renderer-assembled `rev:path` name reaches Git;
-  working-changes reads go through the same cap-std path as untracked
-  captures: relative paths only, the root pinned to a verified worktree,
-  regular files only.
+  working-changes reads reject `.git` segments, verify the file is tracked
+  in the Git index (`git ls-files -z -- :(literal)<file>`) before opening
+  disk (returning empty when absent so staged deletions render cleanly
+  while `.gitignore`d files are never opened), refuse final-component
+  symlinks and post-symlink `.git` targets, and then read through `cap-std`
+  (relative paths only, the root pinned to a verified worktree, regular
+  files only).
 - A desktop remote project reads the same content from its own host.
-  Working-changes and untracked content rides one fixed-argv read command,
-  `cat` with only the shell-quoted host file path substituted, gated
-  beside the git allowlist at the same choke point; the worktree root is
-  re-verified on the host before the read, and untracked captures verify
-  the file is untracked first. Untracked patches diff on the host with the
-  same neutralized `git diff --no-index`, executed outside any repository
+  Working-changes reads batch the host worktree probe and tracked-index
+  check (`git ls-files -z -- :(literal)<file>`) before reading, and both
+  working-changes and untracked content ride one fixed POSIX `sh`
+  regular-file and worktree-containment read template whose only variable
+  slots are the shell-quoted worktree root and relative file path, gated
+  beside the git allowlist at the same choke point. Untracked captures
+  verify the file is untracked first, and untracked patches verify
+  untracked status in a prior allowlisted batch before running the
+  host-side neutralized `git diff --no-index` outside any repository
   directory there.
 - Every content read shares the patch read's bounds: 16 MiB ceiling per
   stream, a 30 second deadline, kill-on-drop, and a binary check that
   refuses NUL-bearing content instead of rendering it. The command API's
-  `read_review_file` and `read_review_file_bytes` routes run the same
-  reads for authenticated humans on the server's own disks; raw bytes are
-  returned as bytes, never rendered server-side.
+  `read_review_file` and `read_review_file_bytes` routes verify the
+  requested worktree belongs to a registered repository before running the
+  same reads for authenticated humans on the server's own disks; raw bytes
+  are returned as bytes, never rendered server-side.
 
 ## Opening reviewed files
 
@@ -126,19 +134,22 @@ for every caller on every face.
   files on a viewer's machine, and a viewer's client cannot open files on
   the server's.
 - On the desktop, the action is user-initiated, never part of review
-  computation, and spawns no Git and makes no network requests. The
-  webview supplies only a diff-relative path; the command joins the
-  worktree root, canonicalizes the result, and refuses anything that
-  resolves outside that root, so renderer content cannot steer the OS
-  opener to arbitrary locations. The action is offered whenever the review
-  can name a plausible checkout root: the reviewed worktree, a branch
-  target's owning worktree, or the repository's main worktree folder. The
-  root is always an app-known worktree path, never renderer-supplied.
-  Whether the file still exists on disk is only decided at click time,
-  when the canonicalize step refuses a missing file with a visible error;
-  no render-time filesystem probing runs, and the opened file may differ
-  from the reviewed content when the checkout is not at the reviewed
-  commit.
+  computation, and makes no network requests. The webview supplies only a
+  diff-relative path; desktop `open_review_file` validates that relative
+  path, verifies `worktree_path` belongs to a registered local repository
+  (matching registered repo roots directly with zero Git spawns for main
+  worktrees, and falling back to read-only `git worktree list` for linked
+  worktrees), joins and canonicalizes the target inside that verified root,
+  and refuses anything outside the root or not a regular file, so renderer
+  content cannot steer the OS opener to arbitrary locations. The action is
+  offered whenever the review can name a plausible checkout root: the
+  reviewed worktree, a branch target's owning worktree, or the repository's
+  main worktree folder. The root is always an app-known worktree path,
+  never renderer-supplied. Whether the file still exists on disk is only
+  decided at click time, when the canonicalize step refuses a missing file
+  with a visible error; no render-time filesystem probing runs, and the
+  opened file may differ from the reviewed content when the checkout is not
+  at the reviewed commit.
 - A desktop remote project's reviewed file has no local path, so the open
   copies first: the file's content is fetched from the host under the
   reading-content bounds after the same worktree verification, written to
@@ -174,8 +185,9 @@ for every caller on every face.
   and its config, agent, and known hosts. The same read-only plumbing
   runs on the host: every remote git invocation passes one allowlist at a
   single choke point, the read-only plumbing set plus the neutralized
-  no-index diff and, outside git, the fixed-argv `cat` read template whose
-  only variable slot is the shell-quoted file path. The identity of that
+  no-index diff and, outside git, the fixed POSIX `sh` regular-file and
+  worktree-containment read template whose only variable slots are the
+  shell-quoted worktree root and relative file path. The identity of that
   allowlist check is the same choke point for validation and for batched
   review reads, and anything outside it is refused before a connection is
   used. The same neutralizations apply on the host (filters never

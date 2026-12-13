@@ -1,16 +1,17 @@
 use crate::cache;
 use crate::store::repo_default_base_in_pool;
 use crate::git::{
-    acceptable_diff_exit, batch_fragment, configured_filter_names, effective_head_ref,
-    ensure_work_tree, filter_override_args, fragment_sha, git_args, git_execution_error,
-    no_index_diff_fragment, parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
+    acceptable_diff_exit, batch_fragment, classify_work_tree_probe, configured_filter_names,
+    effective_head_ref, ensure_work_tree, filter_override_args, fragment_sha, git_args,
+    git_execution_error, has_git_dir_segment, no_index_diff_fragment,
+    parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
     parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_failure,
     primary_branch_preferring, read_target, read_worktree_target, reject_applicable_filters,
     resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch,
     run_remote_batch_with, run_remote_read_with, stdin_git_command, unsupported_filter_error,
     validate_file, validate_ref, validate_scope_combination, validate_untracked_combination,
-    validate_work_tree_with, BatchFragment, ChangedFile, CommitInfo, CommitPage, ReadTarget,
-    RemoteRead, RemoteTarget, MAX_OUTPUT,
+    BatchFragment, ChangedFile, CommitInfo, CommitPage, ReadTarget, RemoteRead, RemoteTarget,
+    MAX_OUTPUT,
 };
 use crate::retrospection;
 use crate::CommandError;
@@ -1627,30 +1628,33 @@ async fn review_patch_untracked_remote_with(
         "--".into(),
         format!(":(literal){file}"),
     ]);
-    let numstat = no_index_diff_fragment(&target.path, file, true);
-    let patch = no_index_diff_fragment(&target.path, file, false);
-    let batch = run_remote_batch_with(spawner, target, &[check, numstat, patch]).await?;
-    let listed = parse_untracked_paths(&batch.ok(0)?.stdout)?;
+    // Verify untracked status in a separate batch before invoking host-side
+    // `git diff --no-index`, so non-untracked paths never reach `--no-index`.
+    let check_batch = run_remote_batch_with(spawner, target, &[check]).await?;
+    let listed = parse_untracked_paths(&check_batch.ok(0)?.stdout)?;
     if !listed.iter().any(|untracked| untracked == file) {
         return Err(CommandError::new(
             "invalid_path",
             "The selected file is not an untracked review file.",
         ));
     }
-    if !acceptable_diff_exit(batch.code(1), true) {
-        return Err(git_execution_error(&batch.stderr));
+    let numstat = no_index_diff_fragment(&target.path, file, true);
+    let patch = no_index_diff_fragment(&target.path, file, false);
+    let diff_batch = run_remote_batch_with(spawner, target, &[numstat, patch]).await?;
+    if !acceptable_diff_exit(diff_batch.code(0), true) {
+        return Err(git_execution_error(&diff_batch.stderr));
     }
-    let (_, _, binary) = parse_numstat(&batch.fragments[1].stdout)?;
+    let (_, _, binary) = parse_numstat(&diff_batch.fragments[0].stdout)?;
     if binary {
         return Ok(FilePatch {
             binary: true,
             text: String::new(),
         });
     }
-    if !acceptable_diff_exit(batch.code(2), true) {
-        return Err(git_execution_error(&batch.stderr));
+    if !acceptable_diff_exit(diff_batch.code(1), true) {
+        return Err(git_execution_error(&diff_batch.stderr));
     }
-    let text = String::from_utf8(batch.fragments[2].stdout.clone()).map_err(|_| {
+    let text = String::from_utf8(diff_batch.fragments[1].stdout.clone()).map_err(|_| {
         CommandError::new("git_output_malformed", "Git returned invalid patch text.")
     })?;
     Ok(FilePatch { binary: false, text })
@@ -2213,6 +2217,12 @@ async fn resolve_review_file_bytes(
     }
 }
 
+fn ls_files_lists_path(stdout: &[u8], file: &str) -> bool {
+    stdout
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == file.as_bytes())
+}
+
 async fn resolve_review_file_bytes_local(
     path: std::path::PathBuf,
     base: String,
@@ -2239,9 +2249,68 @@ async fn resolve_review_file_bytes_local(
     }
     if !committed_only {
         // The only review read that touches the filesystem without Git doing
-        // the walking: pin the root to a real worktree first so a
-        // renderer-supplied directory cannot read arbitrary files.
+        // the walking: pin the root to a real worktree and confirm the path
+        // is tracked in the index before opening disk, so staged deletions
+        // render empty while gitignored files are never probed or read.
         ensure_work_tree(&path).await?;
+        let pathspec = format!(":(literal){file}");
+        let (exit_code, stdout, stderr) =
+            run_git(&path, &["ls-files", "-z", "--", &pathspec]).await?;
+        if exit_code != 0 {
+            return Err(git_execution_error(&stderr));
+        }
+        if !ls_files_lists_path(&stdout, &file) {
+            return Ok(Vec::new());
+        }
+        let dir = Dir::open_ambient_dir(&path, ambient_authority()).map_err(|_| {
+            CommandError::new("invalid_path", "The worktree folder could not be opened.")
+        })?;
+        match dir.symlink_metadata(&file) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CommandError::new(
+                        "invalid_path",
+                        "The selected file could not be opened.",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(_) => {
+                return Err(CommandError::new(
+                    "invalid_path",
+                    "The selected file could not be opened.",
+                ));
+            }
+        }
+        let canonical_root = crate::plain_path(&path.canonicalize().map_err(|_| {
+            CommandError::new("invalid_path", "The worktree folder could not be resolved.")
+        })?);
+        let resolved = match path.join(&file).canonicalize() {
+            Ok(resolved) => crate::plain_path(&resolved),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(_) => {
+                return Err(CommandError::new(
+                    "invalid_path",
+                    "The selected file could not be opened.",
+                ));
+            }
+        };
+        let Ok(relative) = resolved.strip_prefix(&canonical_root) else {
+            return Err(CommandError::new(
+                "invalid_path",
+                "The selected file could not be opened.",
+            ));
+        };
+        if has_git_dir_segment(relative) {
+            return Err(CommandError::new(
+                "invalid_path",
+                "The selected file could not be opened.",
+            ));
+        }
         return match open_bounded_file(&path, &file)? {
             BoundedRead::File(bytes) => Ok(bytes),
             BoundedRead::Missing => Ok(Vec::new()),
@@ -2320,9 +2389,30 @@ async fn resolve_review_file_bytes_remote_with(
         };
     }
     if !committed_only && !reversed {
-        // The working-changes read pins the root to a verified worktree
-        // first, exactly as the local cap-std read does.
-        validate_work_tree_with(spawner, target).await?;
+        // Batch the worktree probe and tracked-index check into one SSH
+        // invocation before reading from disk on the host.
+        let batch = run_remote_batch_with(
+            spawner,
+            target,
+            &[
+                batch_fragment(vec![
+                    "rev-parse".into(),
+                    "--is-inside-work-tree".into(),
+                ]),
+                batch_fragment(vec![
+                    "ls-files".into(),
+                    "-z".into(),
+                    "--".into(),
+                    format!(":(literal){file}"),
+                ]),
+            ],
+        )
+        .await?;
+        classify_work_tree_probe(batch.code(0), &batch.fragments[0].stdout, &batch.stderr)?;
+        let listed = batch.ok(1)?;
+        if !ls_files_lists_path(&listed.stdout, &file) {
+            return Ok(Vec::new());
+        }
         return match run_remote_read_with(spawner, target, &file).await? {
             // Absence is empty content ("no file on this side"), never an
             // error.
@@ -2352,6 +2442,7 @@ mod tests {
     use super::*;
     use crate::git::read_bounded;
     use crate::git::batch_fake_spawner;
+    use crate::git::batch_fake_spawner_with_stderr;
     use crate::git::hybrid_fake_spawner;
     use crate::git::spawn_counted;
     use crate::testutil::{seed_repo, test_git, test_path, test_pool, test_repo, test_rev_parse};
@@ -3752,6 +3843,7 @@ repo.to_str().unwrap().into(),
 
         // A file beyond the output bound is refused, not truncated.
         std::fs::write(repo.join("huge.txt"), vec![b'x'; MAX_OUTPUT + 1]).unwrap();
+        test_git(&repo, &["add", "huge.txt"]);
         let oversized = review_file_content(
             &pool,
 repo.to_str().unwrap().into(),
@@ -4295,83 +4387,246 @@ repo.to_str().unwrap().into(),
         RemoteTarget::from_parts(Some("dev"), "host.example", None, path).unwrap()
     }
 
-    // The remote untracked patch rides one invocation: the literal untracked
-    // check at the worktree plus the two no-index diffs, which run with
-    // their cwd outside the repository and the file operand as the only
-    // substituted slot.
+    // The remote untracked patch verifies untracked status in batch 1 and
+    // only runs the two host-side no-index diffs in batch 2 after the
+    // inventory confirms the file.
     #[tokio::test]
     async fn remote_untracked_patch_diffs_on_the_host() {
-        let (spawner, scripts) = batch_fake_spawner(vec![vec![
-            (0, b"new.txt\0".to_vec()),
-            (1, b"2\t0\t/srv/re po/new.txt\0".to_vec()),
-            (
-                1,
-                b"diff --git a/dev/null b/new.txt\nnew file mode 100644\n@@ -0,0 +1,2 @@\n"
-                    .to_vec(),
-            ),
-        ]]);
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![(0, b"new.txt\0".to_vec())],
+            vec![
+                (1, b"2\t0\t/srv/re po/new.txt\0".to_vec()),
+                (
+                    1,
+                    b"diff --git a/dev/null b/new.txt\nnew file mode 100644\n@@ -0,0 +1,2 @@\n"
+                        .to_vec(),
+                ),
+            ],
+        ]);
         let target = remote_target("/srv/re po");
         let patch = review_patch_untracked_remote_with(&spawner, &target, "new.txt")
             .await
             .unwrap();
-        assert_eq!(scripts.lock().unwrap().len(), 1);
-        let script = scripts.lock().unwrap()[0].clone();
-        assert_eq!(script.matches("-begin").count(), 3);
-        assert!(script.contains("':(literal)new.txt'"));
-        assert!(script.contains("-C '/tmp'"));
-        assert!(script.contains("'/dev/null'"));
-        assert!(script.contains("'/srv/re po/new.txt'"));
-        assert!(script.contains("--no-index"));
-        assert!(script.contains("--no-ext-diff"));
-        assert!(script.contains("--no-textconv"));
-        assert!(script.contains("GIT_ATTR_NOSYSTEM=1"));
-        assert!(script.contains("LC_ALL=C LANG=C"));
+        assert_eq!(scripts.lock().unwrap().len(), 2);
+        let first = scripts.lock().unwrap()[0].clone();
+        assert_eq!(first.matches("-begin").count(), 1);
+        assert!(first.contains("':(literal)new.txt'"));
+        assert!(!first.contains("--no-index"));
+        let second = scripts.lock().unwrap()[1].clone();
+        assert_eq!(second.matches("-begin").count(), 2);
+        assert!(second.contains("-C '/tmp'"));
+        assert!(second.contains("'/dev/null'"));
+        assert!(second.contains("'/srv/re po/new.txt'"));
+        assert!(second.contains("--no-index"));
+        assert!(second.contains("--no-ext-diff"));
+        assert!(second.contains("--no-textconv"));
+        assert!(second.contains("GIT_ATTR_NOSYSTEM=1"));
+        assert!(second.contains("LC_ALL=C LANG=C"));
         assert!(!patch.binary);
         assert!(patch.text.contains("new file mode"));
     }
 
     #[tokio::test]
     async fn remote_untracked_patch_reports_binary_without_patch_text() {
-        let (spawner, _scripts) = batch_fake_spawner(vec![vec![
-            (0, b"image.bin\0".to_vec()),
-            (1, b"-\t-\t/srv/repo/image.bin\0".to_vec()),
-            (1, Vec::new()),
-        ]]);
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![(0, b"image.bin\0".to_vec())],
+            vec![
+                (1, b"-\t-\t/srv/repo/image.bin\0".to_vec()),
+                (1, Vec::new()),
+            ],
+        ]);
         let target = remote_target("/srv/repo");
         let patch = review_patch_untracked_remote_with(&spawner, &target, "image.bin")
             .await
             .unwrap();
+        assert_eq!(scripts.lock().unwrap().len(), 2);
         assert!(patch.binary);
         assert!(patch.text.is_empty());
     }
 
     #[tokio::test]
     async fn remote_untracked_patch_requires_the_untracked_inventory() {
-        let (spawner, _scripts) = batch_fake_spawner(vec![vec![
-            (0, b"other.txt\0".to_vec()),
-            (1, Vec::new()),
-            (1, Vec::new()),
-        ]]);
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![(0, b"other.txt\0".to_vec())]]);
         let target = remote_target("/srv/repo");
         let error = review_patch_untracked_remote_with(&spawner, &target, "missing.txt")
             .await
             .unwrap_err();
         assert_eq!(error.code, "invalid_path");
+        assert_eq!(scripts.lock().unwrap().len(), 1);
     }
 
-    // The working-changes read pins the root to a verified worktree, then
-    // rides the fixed read command. NUL-bearing bytes return raw, so the
-    // byte path serves images while the text path's caller-side NUL check
-    // refuses the same content.
+    #[tokio::test]
+    async fn remote_untracked_patch_refuses_without_spawning_diff() {
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![(0, b"other.txt\0".to_vec())]]);
+        let target = remote_target("/srv/repo");
+        let error = review_patch_untracked_remote_with(&spawner, &target, "missing.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_path");
+        let recorded = scripts.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(!recorded[0].contains("--no-index"));
+    }
+
+    #[tokio::test]
+    async fn local_working_content_enforces_tracked_only_and_allows_staged_deletions() {
+        let pool = test_pool().await;
+        let repo = test_repo("working-tracked-gate");
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join("deleted.txt"), "will be deleted\n").unwrap();
+        test_git(&repo, &["add", ".gitignore", "deleted.txt"]);
+        test_git(&repo, &["commit", "-m", "add gitignore and deleted"]);
+        let base_sha = test_rev_parse(&repo, "HEAD");
+
+        std::fs::write(repo.join(".env"), "SECRET=topsecret\n").unwrap();
+        std::fs::write(repo.join("tracked.txt"), "modified tracked\n").unwrap();
+        test_git(&repo, &["rm", "deleted.txt"]);
+
+        let git_config = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha.clone(),
+            None,
+            false,
+            false,
+            ".git/config".into(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(git_config.code, "invalid_path");
+
+        let ignored = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha.clone(),
+            None,
+            false,
+            false,
+            ".env".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!ignored.binary);
+        assert!(ignored.text.is_empty());
+
+        let deleted = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha.clone(),
+            None,
+            false,
+            false,
+            "deleted.txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!deleted.binary);
+        assert!(deleted.text.is_empty());
+
+        let modified = review_file_content(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            base_sha,
+            None,
+            false,
+            false,
+            "tracked.txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!modified.binary);
+        assert_eq!(modified.text, "modified tracked\n");
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_working_content_skips_read_when_not_tracked_in_index() {
+        let (spawner, scripts) = hybrid_fake_spawner(
+            vec![vec![(0, b"true\n".to_vec()), (0, Vec::new())]],
+            vec![],
+        );
+        let target = remote_target("/srv/re po");
+        let read = resolve_review_file_bytes_remote_with(
+            &spawner,
+            &target,
+            "HEAD".into(),
+            "HEAD".into(),
+            false,
+            false,
+            ".env".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(read.is_empty());
+        assert_eq!(scripts.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_working_content_refuses_tracked_symlinks_and_git_parent_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let pool = test_pool().await;
+        let repo = test_repo("working-tracked-symlinks");
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=topsecret\n").unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/config"), "ordinary\n").unwrap();
+        symlink(".git/config", repo.join("leak-git.txt")).unwrap();
+        symlink(".env", repo.join("leak-env.txt")).unwrap();
+        test_git(
+            &repo,
+            &["add", ".gitignore", "sub/config", "leak-git.txt", "leak-env.txt"],
+        );
+        test_git(&repo, &["commit", "-m", "seed tracked symlinks and sub"]);
+        let base_sha = test_rev_parse(&repo, "HEAD");
+
+        std::fs::remove_dir_all(repo.join("sub")).unwrap();
+        symlink(".git", repo.join("sub")).unwrap();
+
+        for path in ["leak-git.txt", "leak-env.txt", "sub/config"] {
+            let error = review_file_content(
+                &pool,
+                repo.to_str().unwrap().into(),
+                None,
+                base_sha.clone(),
+                None,
+                false,
+                false,
+                path.into(),
+                false,
+            )
+            .await
+            .expect_err(&format!("expected symlink refusal for {path}"));
+            assert_eq!(error.code, "invalid_path", "{path}");
+        }
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    // The working-changes read pins the root to a verified worktree and
+    // confirms tracked status in one batch, then rides the fixed POSIX read
+    // command. NUL-bearing bytes return raw, so the byte path serves images
+    // while the text path's caller-side NUL check refuses the same content.
     #[tokio::test]
     async fn remote_working_content_reads_raw_bytes_after_the_worktree_probe() {
         let bytes = b"png\x00bytes\xff".to_vec();
         let (spawner, scripts) = hybrid_fake_spawner(
-            vec![],
-            vec![
-                (0, b"true\n".to_vec(), Vec::new()),
-                (0, bytes.clone(), Vec::new()),
-            ],
+            vec![vec![
+                (0, b"true\n".to_vec()),
+                (0, b"src/asset.bin\0".to_vec()),
+            ]],
+            vec![(0, bytes.clone(), Vec::new())],
         );
         let target = remote_target("/srv/re po");
         let read = resolve_review_file_bytes_remote_with(
@@ -4389,25 +4644,24 @@ repo.to_str().unwrap().into(),
         assert_eq!(read, bytes);
         assert_eq!(scripts.lock().unwrap().len(), 2);
         assert!(scripts.lock().unwrap()[0].contains("'rev-parse' '--is-inside-work-tree'"));
+        assert!(scripts.lock().unwrap()[0].contains("':(literal)src/asset.bin'"));
         let read_command = &scripts.lock().unwrap()[1];
-        assert!(read_command.starts_with("LC_ALL=C LANG=C cat "));
-        assert!(read_command.contains("'/srv/re po/src/asset.bin'"));
+        assert!(read_command.starts_with("LC_ALL=C LANG=C sh -c "));
+        assert!(read_command.contains("'/srv/re po'"));
+        assert!(read_command.contains("'src/asset.bin'"));
         // The text path's caller-side check refuses these bytes.
         assert!(content_is_binary(&bytes));
     }
 
     #[tokio::test]
     async fn remote_working_content_treats_absence_as_empty() {
-        let (spawner, _scripts) = hybrid_fake_spawner(
-            vec![],
-            vec![
-                (0, b"true\n".to_vec(), Vec::new()),
-                (
-                    1,
-                    Vec::new(),
-                    b"cat: /srv/re po/gone.txt: No such file or directory".to_vec(),
-                ),
-            ],
+        let (spawner, scripts) = hybrid_fake_spawner(
+            vec![vec![(0, b"true\n".to_vec()), (0, b"gone.txt\0".to_vec())]],
+            vec![(
+                1,
+                Vec::new(),
+                b"wtv-read: No such file or directory\n".to_vec(),
+            )],
         );
         let target = remote_target("/srv/re po");
         let read = resolve_review_file_bytes_remote_with(
@@ -4423,13 +4677,14 @@ repo.to_str().unwrap().into(),
         .await
         .unwrap();
         assert!(read.is_empty());
+        assert_eq!(scripts.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
     async fn remote_working_content_refuses_a_non_worktree_root() {
-        let (spawner, scripts) = hybrid_fake_spawner(
-            vec![],
-            vec![(128, Vec::new(), b"fatal: not a git repository".to_vec())],
+        let (spawner, scripts) = batch_fake_spawner_with_stderr(
+            vec![(128, Vec::new()), (128, Vec::new())],
+            b"fatal: not a git repository\n".to_vec(),
         );
         let target = remote_target("/etc");
         let error = resolve_review_file_bytes_remote_with(
@@ -4472,7 +4727,10 @@ repo.to_str().unwrap().into(),
         assert_eq!(read, bytes);
         assert_eq!(scripts.lock().unwrap().len(), 2);
         assert!(scripts.lock().unwrap()[0].contains("':(literal)new[1].txt'"));
-        assert!(scripts.lock().unwrap()[1].contains("cat '/srv/re po/new[1].txt'"));
+        let read_command = &scripts.lock().unwrap()[1];
+        assert!(read_command.starts_with("LC_ALL=C LANG=C sh -c "));
+        assert!(read_command.contains("'/srv/re po'"));
+        assert!(read_command.contains("'new[1].txt'"));
     }
 
     #[tokio::test]

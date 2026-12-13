@@ -2371,7 +2371,10 @@ mod tests {
         assert!(temp.starts_with(std::env::temp_dir()));
         assert_eq!(scripts.lock().unwrap().len(), 2);
         assert!(scripts.lock().unwrap()[0].contains("'rev-parse' '--is-inside-work-tree'"));
-        assert!(scripts.lock().unwrap()[1].contains("cat '/srv/repo/src/doc.txt'"));
+        let read_command = &scripts.lock().unwrap()[1];
+        assert!(read_command.starts_with("LC_ALL=C LANG=C sh -c "));
+        assert!(read_command.contains("'/srv/repo'"));
+        assert!(read_command.contains("'src/doc.txt'"));
         std::fs::remove_dir_all(temp.parent().unwrap()).unwrap();
 
         let (spawner, _scripts) = crate::git::hybrid_fake_spawner(
@@ -2381,7 +2384,7 @@ mod tests {
                 (
                     1,
                     Vec::new(),
-                    b"cat: /srv/repo/gone.txt: No such file or directory".to_vec(),
+                    b"wtv-read: No such file or directory\n".to_vec(),
                 ),
             ],
         );

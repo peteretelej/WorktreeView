@@ -2130,12 +2130,17 @@ mod tests {
     async fn command_api_serves_file_reads_beyond_the_small_response_cap() {
         let pool = test_pool().await;
         let repo = crate::testutil::test_repo("transport-large-read");
+        crate::store::open_repo_path(repo.to_str().unwrap(), &pool)
+            .await
+            .unwrap();
         let base_sha = crate::testutil::test_rev_parse(&repo, "HEAD");
-        // A working-changes read takes the worktree file, so the payload
-        // needs no commit; the size sits between the small cap and the 16
-        // MiB read ceiling the command answers follow.
+        // A working-changes read takes the tracked worktree file, so staging
+        // it satisfies the index gate without needing a commit; the size sits
+        // between the small cap and the 16 MiB read ceiling the command answers
+        // follow.
         let payload = vec![b'x'; 1024 * 1024 + 4096];
         std::fs::write(repo.join("big.txt"), &payload).unwrap();
+        crate::testutil::test_git(&repo, &["add", "big.txt"]);
         let dir = crate::testutil::test_path("transport-large-read-dir");
         std::fs::create_dir_all(&dir).unwrap();
         let handle = start(
