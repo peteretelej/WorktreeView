@@ -1,5 +1,5 @@
 use crate::events;
-use crate::git::{ensure_work_tree, validate_work_tree, RemoteTarget, Worktree};
+use crate::git::{ensure_work_tree, RemoteTarget, Worktree};
 use crate::{canonical_path, plain_path, CommandError};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -501,19 +501,38 @@ pub(crate) async fn open_repo_path(path: &str, pool: &SqlitePool) -> Result<Repo
     open_repo_path_as(path, pool, events::ACTOR_HUMAN, "you").await
 }
 
-// The remote open: identity normalization and host-side validation replace
-// the local canonicalize-and-probe. The canonical identity string is stored
-// as the path (POSIX, never canonicalized locally) with the remote marker
-// set; narration and pin handling mirror the local open exactly.
+// The remote open: identity normalization and host-side work-tree resolution
+// replace the local canonicalize-and-probe. The resolved canonical identity
+// string is stored as the path (POSIX, never canonicalized locally) with the
+// remote marker set; narration and pin handling mirror the local open exactly.
 pub(crate) async fn open_remote_repo_path(
     pool: &SqlitePool,
     target: &RemoteTarget,
     actor_kind: &'static str,
     actor_name: &str,
 ) -> Result<Repo, CommandError> {
-    validate_work_tree(target).await?;
-    let identity = target.identity();
-    let name = target.name();
+    open_remote_repo_path_with(
+        &crate::git::process_spawner(),
+        pool,
+        target,
+        actor_kind,
+        actor_name,
+    )
+    .await
+}
+
+pub(crate) async fn open_remote_repo_path_with(
+    spawner: &crate::git::Spawner,
+    pool: &SqlitePool,
+    target: &RemoteTarget,
+    actor_kind: &'static str,
+    actor_name: &str,
+) -> Result<Repo, CommandError> {
+    let resolved_path = crate::git::resolve_work_tree_with(spawner, target).await?;
+    let mut canonical = target.clone();
+    canonical.path = resolved_path;
+    let identity = canonical.identity();
+    let name = canonical.name();
     // Only a genuinely new registry row narrates: re-opening an existing
     // repository refreshes it in place, and no add happened.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2239,5 +2258,69 @@ mod tests {
         let update = save_server_connection_in_pool(&pool, Some(7), "http://host:9887", None, "tok").await.unwrap_err();
         assert_eq!(update.code, "persistence");
         assert!(list_server_connections_in_pool(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_remote_repo_path_canonicalizes_resolved_identity_in_sqlite() {
+        let pool = test_pool().await;
+
+        let tilde_target =
+            RemoteTarget::parse_identity("dev@host.example:~/repos/demo").unwrap();
+        let (spawner, scripts) = crate::git::batch_fake_spawner(vec![vec![(
+            0,
+            b"true\n/home/dev/repos/demo\n".to_vec(),
+        )]]);
+        let opened = open_remote_repo_path_with(
+            &spawner,
+            &pool,
+            &tilde_target,
+            events::ACTOR_HUMAN,
+            "you",
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.path, "dev@host.example:/home/dev/repos/demo");
+        assert_eq!(opened.name, "demo");
+        assert!(scripts.lock().unwrap()[0].contains("\"${HOME:?}\"/'repos/demo'"));
+
+        let stored: (String, String, i64) =
+            sqlx::query_as("SELECT path, name, remote FROM repos WHERE path = ?")
+                .bind("dev@host.example:/home/dev/repos/demo")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, ("dev@host.example:/home/dev/repos/demo".into(), "demo".into(), 1));
+
+        let event_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE repo_path = ? AND kind = ?",
+        )
+        .bind("dev@host.example:/home/dev/repos/demo")
+        .bind(events::REPO_ADDED)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(event_count, 1);
+
+        // Non-default port tilde target canonicalizes to ssh://...:<port>/abs/path.
+        let port_target =
+            RemoteTarget::parse_identity("ssh://dev@host.example:2200/~/repos/my repo ").unwrap();
+        let (port_spawner, _) = crate::git::batch_fake_spawner(vec![vec![(
+            0,
+            b"true\n/home/dev/repos/my repo \n".to_vec(),
+        )]]);
+        let opened_port = open_remote_repo_path_with(
+            &port_spawner,
+            &pool,
+            &port_target,
+            events::ACTOR_HUMAN,
+            "you",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            opened_port.path,
+            "ssh://dev@host.example:2200/home/dev/repos/my repo "
+        );
+        assert_eq!(opened_port.name, "my repo ");
     }
 }

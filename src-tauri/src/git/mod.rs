@@ -34,26 +34,21 @@ pub(crate) use parse::{
 };
 pub(crate) use remote::{
     classify_work_tree_probe, new_nonce, no_index_diff_fragment, process_spawner,
-    run_remote_batch, run_remote_batch_with, run_remote_fetch_with, run_remote_read_with,
-    validate_work_tree, validate_work_tree_with, BatchFragment, BatchOutput, RemoteRead,
-    RemoteTarget, Spawner,
+    resolve_work_tree_with, run_remote_batch, run_remote_batch_with, run_remote_fetch_with,
+    run_remote_git_with_stdin_with, run_remote_read_with, validate_work_tree_with, BatchFragment,
+    BatchOutput, RemoteRead, RemoteTarget, Spawner,
 };
 
 // Shared allowlisted fragment shapes the plumbing modules compose into
 // their read groups.
 pub(crate) fn batch_fragment(args: Vec<String>) -> BatchFragment {
-    BatchFragment {
-        cwd: None,
-        args,
-        stdin: None,
-    }
+    BatchFragment { cwd: None, args }
 }
 
 pub(crate) fn batch_fragment_at(cwd: &str, args: Vec<String>) -> BatchFragment {
     BatchFragment {
         cwd: Some(cwd.to_string()),
         args,
-        stdin: None,
     }
 }
 
