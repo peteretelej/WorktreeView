@@ -21,7 +21,7 @@ export function wrapSelection(state: TextState, prefix: string, suffix: string):
 }
 
 function lineBlockOf(value: string, selectionStart: number, selectionEnd: number) {
-  const start = value.lastIndexOf("\n", selectionStart - 1) + 1;
+  const start = selectionStart === 0 ? 0 : value.lastIndexOf("\n", selectionStart - 1) + 1;
   const newline = value.indexOf("\n", selectionEnd);
   const end = newline === -1 ? value.length : newline;
   return { start, end, lines: value.slice(start, end).split("\n") };
@@ -50,8 +50,9 @@ export function insertLink(state: TextState): Edit {
     const value2 = value.slice(0, selectionStart) + text + value.slice(selectionEnd);
     return { value: value2, start: selectionStart + 1, end: selectionStart + 5 };
   }
-  const text = `[${selected || "text"}](url)`;
+  const label = selected || "text";
+  const text = `[${label}](url)`;
   const value2 = value.slice(0, selectionStart) + text + value.slice(selectionEnd);
-  const urlStart = selectionStart + selected.length + 3;
+  const urlStart = selectionStart + label.length + 3;
   return { value: value2, start: urlStart, end: urlStart + 3 };
 }

@@ -1,13 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  HUNK_TOKENIZE_LINE_LIMIT,
   hunkSideSources,
   languageForPath,
   resetHighlightForTest,
   sideContent,
   splitWhitespace,
   tokenizeHunk,
+  tokenizeHunkSides,
   type HighlightHunk,
+  type TokenLine,
   type TokenizeRequest,
   type TokenizeResponse,
 } from "./highlight.ts";
@@ -85,6 +88,21 @@ test("splitWhitespace renders line-final spaces as glyphs", () => {
 
 test("splitWhitespace only glyphs spaces before the line end", () => {
   assert.deepEqual(splitWhitespace("x  ", false, 0), { parts: [{ text: "x  " }], endColumn: 3 });
+});
+
+test("splitWhitespace renders trailing spaces before CR on CRLF lines", () => {
+  assert.deepEqual(
+    splitWhitespace("const x = 1;  \r", true, 0),
+    { parts: [{ text: "const x = 1;" }, { glyph: "··" }, { text: "\r" }], endColumn: 15 },
+  );
+  assert.deepEqual(
+    splitWhitespace("x  \r", false, 0),
+    { parts: [{ text: "x  \r" }], endColumn: 4 },
+  );
+  assert.deepEqual(
+    splitWhitespace("\tx  \r", true, 0),
+    { parts: [{ glyph: "→   " }, { text: "x" }, { glyph: "··" }, { text: "\r" }], endColumn: 8 },
+  );
 });
 
 test("splitWhitespace pads tabs to the next 4-column stop", () => {
@@ -209,4 +227,49 @@ test("a synchronous postMessage throw resolves null, evicts the cache entry, and
       if (shouldThrow) throw new Error("postMessage failed");
     },
   );
+});
+
+test("tokenizeHunkSides deduplicates identical sides, skips empty sides, and enforces the line cap", async () => {
+  const fakeTokenize = (calls: string[]) => async (code: string): Promise<TokenLine[]> => {
+    calls.push(code);
+    return code.split("\n").map((content) => [{ content, italic: false, bold: false, underline: false }]);
+  };
+
+  const contextCalls: string[] = [];
+  const contextResult = await tokenizeHunkSides([line(" const a = 1;"), line(" const b = 2;")], fakeTokenize(contextCalls));
+  assert.deepEqual(contextCalls, ["const a = 1;\nconst b = 2;"]);
+  assert.ok(contextResult !== null);
+  assert.strictEqual(contextResult.old, contextResult.new);
+  assert.equal(contextResult.new.length, 2);
+
+  const addCalls: string[] = [];
+  const addResult = await tokenizeHunkSides([line("+added one"), line("+added two")], fakeTokenize(addCalls));
+  assert.deepEqual(addCalls, ["added one\nadded two"]);
+  assert.ok(addResult !== null);
+  assert.deepEqual(addResult.old, []);
+  assert.equal(addResult.new.length, 2);
+
+  const delCalls: string[] = [];
+  const delResult = await tokenizeHunkSides([line("-removed")], fakeTokenize(delCalls));
+  assert.deepEqual(delCalls, ["removed"]);
+  assert.ok(delResult !== null);
+  assert.equal(delResult.old.length, 1);
+  assert.deepEqual(delResult.new, []);
+
+  const diffCalls: string[] = [];
+  const diffResult = await tokenizeHunkSides([line(" keep"), line("-old"), line("+new")], fakeTokenize(diffCalls));
+  assert.deepEqual(diffCalls, ["keep\nold", "keep\nnew"]);
+  assert.ok(diffResult !== null);
+  assert.notStrictEqual(diffResult.old, diffResult.new);
+
+  const emptyCalls: string[] = [];
+  const emptyResult = await tokenizeHunkSides([], fakeTokenize(emptyCalls));
+  assert.deepEqual(emptyCalls, []);
+  assert.deepEqual(emptyResult, { old: [], new: [] });
+
+  const capCalls: string[] = [];
+  const oversized = Array.from({ length: HUNK_TOKENIZE_LINE_LIMIT + 1 }, (_, i) => line(`+line ${i}`));
+  const capResult = await tokenizeHunkSides(oversized, fakeTokenize(capCalls));
+  assert.deepEqual(capCalls, []);
+  assert.equal(capResult, null);
 });
