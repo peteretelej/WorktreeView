@@ -462,7 +462,7 @@ fn is_pinnable_branch_ref(identity_key: &str) -> bool {
         return matches!(
             rest.split_once('/'),
             Some((remote, branch))
-                if !remote.is_empty() && !branch.is_empty() && branch != "HEAD"
+                if !remote.is_empty() && !branch.is_empty() && !rest.ends_with("/HEAD")
         ) && crate::git::validate_branch_name(identity_key, "branch").is_ok();
     }
     false
@@ -1507,6 +1507,18 @@ mod tests {
                 "refs/remotes/origin/feature",
             ],
         );
+        test_git(
+            &repo,
+            &["update-ref", "refs/remotes/team/origin/feature", &head_sha],
+        );
+        test_git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/team/origin/HEAD",
+                "refs/remotes/team/origin/feature",
+            ],
+        );
 
         let pool = test_pool().await;
         let repo_path = repo.to_str().unwrap().to_string();
@@ -1517,6 +1529,7 @@ mod tests {
             "HEAD",
             "main",
             "refs/remotes/origin/HEAD",
+            "refs/remotes/team/origin/HEAD",
             "refs/remotes/origin",
             "refs/heads/main~1",
             "refs/heads/main^0",
@@ -1569,6 +1582,8 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.1 == "refs/remotes/origin/feature" && row.3 == head_sha));
+        assert!(is_pinnable_branch_ref("refs/remotes/team/origin/feature"));
+        assert!(!is_pinnable_branch_ref("refs/remotes/team/origin/HEAD"));
 
         let _ = std::fs::remove_dir_all(&origin);
         let _ = std::fs::remove_dir_all(&repo);
@@ -1595,6 +1610,7 @@ mod tests {
             "HEAD",
             "main",
             "refs/remotes/origin/HEAD",
+            "refs/remotes/team/origin/HEAD",
             "refs/remotes/origin",
             "refs/heads/main~1",
             "refs/heads/main^0",

@@ -440,7 +440,7 @@ pub(crate) fn parse_deep_link(raw: &str) -> Result<ParsedDeepLink, CommandError>
             require_empty_path(path_part, "review")?;
             let path = params
                 .get("path")
-                .map(|value| value.trim().to_string())
+                .map(|value| value.trim_start().to_string())
                 .ok_or_else(|| invalid_deep_link("A review link requires a 'path' parameter."))?;
             let base = params
                 .get("base")
@@ -527,7 +527,7 @@ pub(crate) fn parse_deep_link(raw: &str) -> Result<ParsedDeepLink, CommandError>
             require_empty_path(path_part, "repo")?;
             let path = params
                 .get("path")
-                .map(|value| value.trim().to_string())
+                .map(|value| value.trim_start().to_string())
                 .ok_or_else(|| invalid_deep_link("A repo link requires a 'path' parameter."))?;
             ParsedRoute::Repo { path }
         }
@@ -535,7 +535,7 @@ pub(crate) fn parse_deep_link(raw: &str) -> Result<ParsedDeepLink, CommandError>
             require_empty_path(path_part, "history")?;
             let path = params
                 .get("path")
-                .map(|value| value.trim().to_string())
+                .map(|value| value.trim_start().to_string())
                 .ok_or_else(|| invalid_deep_link("A history link requires a 'path' parameter."))?;
             let target_ref = params
                 .get("ref")
@@ -590,7 +590,9 @@ pub(crate) fn parse_deep_link(raw: &str) -> Result<ParsedDeepLink, CommandError>
                     ));
                 }
             };
-            let repo = params.get("repo").map(|value| value.trim().to_string());
+            let repo = params
+                .get("repo")
+                .map(|value| value.trim_start().to_string());
             let state = match (tab, params.get("state").map(String::as_str)) {
                 (_, None) | ("activity", Some(_)) => None,
                 ("inbox", Some(valid @ ("waiting_on_you" | "in_flight" | "recent"))) => {
@@ -2077,6 +2079,31 @@ mod tests {
             ParsedRoute::Review { path, .. } => assert_eq!(path, "dev@host.example:/srv/demo-wt"),
             other => panic!("unexpected route: {other:?}"),
         }
+
+        let trailing_space_wt = build_review_url(
+            "ssh://dev@host.example:2200/home/dev/repos/my repo ",
+            "main",
+            "/home/dev/repos/my repo ",
+            "worktree",
+        );
+        assert_eq!(
+            trailing_space_wt,
+            "worktreeview://review?path=ssh://dev%40host.example:2200/home/dev/repos/my%20repo%20&base=main"
+        );
+        match parse_deep_link(&trailing_space_wt).unwrap().route {
+            ParsedRoute::Review { path, .. } => {
+                assert_eq!(path, "ssh://dev@host.example:2200/home/dev/repos/my repo ");
+            }
+            other => panic!("unexpected route: {other:?}"),
+        }
+        assert!(remote_identities_match(
+            "ssh://dev@host.example:2200/home/dev/repos/my repo ",
+            "ssh://dev@host.example:2200/home/dev/repos/my repo "
+        ));
+        assert!(!remote_identities_match(
+            "ssh://dev@host.example:2200/home/dev/repos/my repo",
+            "ssh://dev@host.example:2200/home/dev/repos/my repo "
+        ));
 
         let head_url = build_review_url("/repos/demo", "main", "deadbeef", "head");
         assert_eq!(

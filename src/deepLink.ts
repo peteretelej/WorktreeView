@@ -140,8 +140,8 @@ function findScpColon(input: string): number {
 // qualify a bare host worktree path with that authority so reopening resolves
 // back to the linked worktree.
 export function qualifyRemoteWorktreePath(repoPath: string, worktreePath: string): string {
-  const trimmedRepo = repoPath.trim();
-  const trimmedWt = worktreePath.trim();
+  const trimmedRepo = repoPath.trimStart();
+  const trimmedWt = worktreePath.trim().length > 0 ? worktreePath.trimStart() : "";
   if (!trimmedWt || WINDOWS_DRIVE_PATH.test(trimmedRepo) || WINDOWS_DRIVE_PATH.test(trimmedWt)) {
     return trimmedWt;
   }
@@ -151,7 +151,8 @@ export function qualifyRemoteWorktreePath(repoPath: string, worktreePath: string
     const slash = afterScheme.indexOf("/");
     if (slash > 0) {
       const prefix = trimmedRepo.slice(0, "ssh://".length + slash);
-      return `${prefix}${trimmedWt.startsWith("/") ? trimmedWt : `/${trimmedWt}`}`;
+      const needsExtraSlash = !trimmedWt.startsWith("/") || trimmedWt.startsWith("/~");
+      return `${prefix}${needsExtraSlash ? "/" : ""}${trimmedWt}`;
     }
     return trimmedWt;
   }
@@ -228,8 +229,9 @@ export type ReviewDeepLinkParams = {
 };
 
 export function buildReviewDeepLink(params: ReviewDeepLinkParams): string {
-  const worktreePath = params.worktreePath?.trim() || null;
-  const path = normalizeDeepLinkPath(worktreePath ?? params.repoPath.trim());
+  const worktreePath = params.worktreePath && params.worktreePath.trim().length > 0 ? params.worktreePath.trimStart() : null;
+  const repoPath = params.repoPath.trim().length > 0 ? params.repoPath.trimStart() : "";
+  const path = normalizeDeepLinkPath(worktreePath ?? repoPath);
   const query: string[] = [`path=${encodeDeepLinkValue(path)}`];
 
   const baseRaw = params.base?.trim() || null;

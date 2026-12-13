@@ -30,6 +30,9 @@ test("encodeDeepLinkValue matches Rust shared canonical encoding vectors", () =>
 test("qualifyRemoteWorktreePath qualifies SSH remote worktrees while leaving local paths alone", () => {
   assert.equal(qualifyRemoteWorktreePath("user@host:/srv/app", "/srv/app-wt"), "user@host:/srv/app-wt");
   assert.equal(qualifyRemoteWorktreePath("ssh://user@host:2222/srv/app", "/srv/app-wt"), "ssh://user@host:2222/srv/app-wt");
+  assert.equal(qualifyRemoteWorktreePath("ssh://user@host:2222/srv/app", "/~demo"), "ssh://user@host:2222//~demo");
+  assert.equal(qualifyRemoteWorktreePath("ssh://user@host:2222/srv/app", "/~/demo"), "ssh://user@host:2222//~/demo");
+  assert.equal(qualifyRemoteWorktreePath("ssh://user@host:2222/srv/app", "/home/dev/my repo "), "ssh://user@host:2222/home/dev/my repo ");
   assert.equal(qualifyRemoteWorktreePath("user@[::1]:/srv/app", "/srv/app-wt"), "user@[::1]:/srv/app-wt");
   assert.equal(qualifyRemoteWorktreePath("user@host:/srv/app", "user@host:/srv/app-wt"), "user@host:/srv/app-wt");
   assert.equal(qualifyRemoteWorktreePath("/local/app", "/local/app-wt"), "/local/app-wt");
@@ -124,6 +127,14 @@ test("buildReviewDeepLink formats worktree, empty-tree, ref, commit, file, and s
       file: " notes.md ",
     }),
     "worktreeview://review?path=/repos/team%5Cdemo&base=main&file=%20notes.md%20",
+  );
+  assert.equal(
+    buildReviewDeepLink({
+      repoPath: "ssh://dev@host.example:2200/home/dev/repos/my repo ",
+      worktreePath: "ssh://dev@host.example:2200/home/dev/repos/my repo ",
+      base: "main",
+    }),
+    "worktreeview://review?path=ssh://dev%40host.example:2200/home/dev/repos/my%20repo%20&base=main",
   );
   assert.equal(
     buildReviewDeepLink({
