@@ -203,7 +203,7 @@ pub(crate) async fn resolve_ref(path: &Path, name: &str) -> Result<String, Comma
 // follows the repository's object format, and without `-w` nothing is written.
 pub(crate) async fn resolve_empty_tree(path: &Path) -> Result<String, CommandError> {
     let (exit_code, stdout, stderr) = run_git_with_stdin(
-        repo_stdin_git_command(path, &["hash-object", "-t", "tree", "--stdin"]),
+        repo_stdin_git_command(path, &["hash-object", "-t", "tree", "--stdin"])?,
         Vec::new(),
     )
     .await?;

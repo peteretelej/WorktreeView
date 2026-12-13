@@ -1256,7 +1256,8 @@ async fn review_changes_local(
     } else {
         base.clone()
     };
-    let mut name_owned = filter_override_args(&filters);
+    let filter_overrides = filter_override_args(&filters)?;
+    let mut name_owned = filter_overrides.clone();
     name_owned.extend(review_index_args("--name-status", &range, reversed));
     let name_args = git_args(&name_owned);
     let (exit_code, stdout, stderr) = run_git(&path, &name_args).await?;
@@ -1278,7 +1279,7 @@ async fn review_changes_local(
     let (additions, deletions) = if empty_tree_base {
         (0, 0)
     } else {
-        let mut num_owned = filter_override_args(&filters);
+        let mut num_owned = filter_overrides;
         num_owned.extend(review_index_args("--numstat", &range, reversed));
         let num_args = git_args(&num_owned);
         let (exit_code, stdout, stderr) = run_git(&path, &num_args).await?;
@@ -1387,6 +1388,7 @@ async fn review_changes_remote_with(
         let slot = first.len();
         first.push(batch_fragment(vec![
             "config".into(),
+            "--null".into(),
             "--get-regexp".into(),
             r"^filter\..*\.(clean|process)$".into(),
         ]));
@@ -1457,7 +1459,7 @@ async fn review_changes_remote_with(
     let filters: Vec<String> = match filters_slot {
         Some(slot) => match first_batch.code(slot) {
             1 => Vec::new(),
-            0 => parse_configured_filter_names(&first_batch.fragments[slot].stdout),
+            0 => parse_configured_filter_names(&first_batch.fragments[slot].stdout)?,
             _ => return Err(git_execution_error(&first_batch.stderr)),
         },
         None => Vec::new(),
@@ -1472,12 +1474,13 @@ async fn review_changes_remote_with(
     } else {
         base.clone()
     };
-      diff_name_owned = filter_override_args(&filters);
-      diff_name_owned.extend(review_index_args("--name-status", &range, reversed));
-      if !empty_tree_base {
-        diff_num_owned = filter_override_args(&filters);
+    let filter_overrides = filter_override_args(&filters)?;
+    diff_name_owned = filter_overrides.clone();
+    diff_name_owned.extend(review_index_args("--name-status", &range, reversed));
+    if !empty_tree_base {
+        diff_num_owned = filter_overrides;
         diff_num_owned.extend(review_index_args("--numstat", &range, reversed));
-      }
+    }
       let (second_batch, name_slot, num_slot) = if committed_one_shot {
         (first_batch, one_shot_name_slot, Some(one_shot_num_slot))
       } else if empty_tree_base {
@@ -1678,10 +1681,14 @@ async fn review_patch_local(
     if !literal_sha(&head_ref) {
         resolve_ref(&path, &head_ref).await?;
     }
-    if !committed_only && !untracked {
+    let filter_overrides = if !committed_only && !untracked {
         let filters = configured_filter_names(&path).await?;
+        let overrides = filter_override_args(&filters)?;
         reject_applicable_filters(&path, std::slice::from_ref(&file), &filters).await?;
-    }
+        overrides
+    } else {
+        Vec::new()
+    };
     let range = if committed_only {
         if empty_tree_base {
             format!("{base_sha}..{head_ref}")
@@ -1696,13 +1703,14 @@ async fn review_patch_local(
     } else {
         None
     };
-    let mut num_args = vec![
+    let mut num_args = filter_overrides.clone();
+    num_args.extend([
         "diff".into(),
         "--no-ext-diff".into(),
         "--no-textconv".into(),
         "--numstat".into(),
         "-z".into(),
-    ];
+    ]);
     if reversed {
         num_args.push("-R".into());
     }
@@ -1721,7 +1729,7 @@ async fn review_patch_local(
         let args = git_args(&args);
         run_git_with_stdin(stdin_git_command(&args), input.clone()).await?
     } else {
-        num_args.extend([range.clone(), "--".into(), file.clone()]);
+        num_args.extend([range.clone(), "--".into(), format!(":(literal){file}")]);
         let args = git_args(&num_args);
         run_git(&path, &args).await?
     };
@@ -1735,13 +1743,14 @@ async fn review_patch_local(
             text: String::new(),
         });
     }
-    let mut patch_args = vec![
+    let mut patch_args = filter_overrides;
+    patch_args.extend([
         "diff".into(),
         "--no-ext-diff".into(),
         "--no-textconv".into(),
         "--no-color".into(),
         "-U3".into(),
-    ];
+    ]);
     if reversed {
         patch_args.push("-R".into());
     }
@@ -1760,7 +1769,7 @@ async fn review_patch_local(
         let args = git_args(&args);
         run_git_with_stdin(stdin_git_command(&args), input.clone()).await?
     } else {
-        patch_args.extend([range, "--".into(), file]);
+        patch_args.extend([range, "--".into(), format!(":(literal){file}")]);
         let args = git_args(&patch_args);
         run_git(&path, &args).await?
     };
@@ -1780,6 +1789,29 @@ async fn review_patch_local(
 // two diffs. Committed reviews with literal SHA endpoints and no filter
 // check ride one invocation; empty-tree bases need their tree hash first.
 async fn review_patch_remote(
+    target: &RemoteTarget,
+    base: String,
+    head_ref: String,
+    committed_only: bool,
+    reversed: bool,
+    file: String,
+    empty_tree_base: bool,
+) -> Result<FilePatch, CommandError> {
+    review_patch_remote_with(
+        &crate::git::process_spawner(),
+        target,
+        base,
+        head_ref,
+        committed_only,
+        reversed,
+        file,
+        empty_tree_base,
+    )
+    .await
+}
+
+async fn review_patch_remote_with(
+    spawner: &crate::git::Spawner,
     target: &RemoteTarget,
     base: String,
     head_ref: String,
@@ -1828,12 +1860,13 @@ async fn review_patch_remote(
         let slot = first.len();
         first.push(batch_fragment(vec![
             "config".into(),
+            "--null".into(),
             "--get-regexp".into(),
             r"^filter\..*\.(clean|process)$".into(),
         ]));
         Some(slot)
     };
-    let first_batch = run_remote_batch(target, &first).await?;
+    let first_batch = run_remote_batch_with(spawner, target, &first).await?;
     // A missing endpoint must still fail as unresolvable_ref, base first
     // exactly like the local resolution order.
     if let (Some(slot), false) = (base_slot, empty_tree_base) {
@@ -1842,18 +1875,20 @@ async fn review_patch_remote(
     if let Some(slot) = head_slot {
         fragment_sha(&first_batch, slot, &head_ref)?;
     }
-    if !committed_only {
+    let filter_overrides = if !committed_only {
         // Exit 1 means no configured filters, mirroring the local read.
         let filters: Vec<String> = match filters_slot {
             Some(slot) => match first_batch.code(slot) {
                 1 => Vec::new(),
-                0 => parse_configured_filter_names(&first_batch.fragments[slot].stdout),
+                0 => parse_configured_filter_names(&first_batch.fragments[slot].stdout)?,
                 _ => return Err(git_execution_error(&first_batch.stderr)),
             },
             None => Vec::new(),
         };
+        let overrides = filter_override_args(&filters)?;
         if !filters.is_empty() {
-            let check = run_remote_batch(
+            let check = run_remote_batch_with(
+                spawner,
                 target,
                 &[BatchFragment {
                     cwd: None,
@@ -1872,7 +1907,10 @@ async fn review_patch_remote(
                 return Err(unsupported_filter_error());
             }
         }
-    }
+        overrides
+    } else {
+        Vec::new()
+    };
     let base_sha = if empty_tree_base {
         let fragment = first_batch.ok(base_slot.unwrap())?;
         let sha = String::from_utf8_lossy(&fragment.stdout).trim().to_string();
@@ -1895,29 +1933,32 @@ async fn review_patch_remote(
     } else {
         base
     };
-    let mut num_args = vec![
+    let mut num_args = filter_overrides.clone();
+    num_args.extend([
         "diff".into(),
         "--no-ext-diff".into(),
         "--no-textconv".into(),
         "--numstat".into(),
         "-z".into(),
-    ];
+    ]);
     if reversed {
         num_args.push("-R".into());
     }
-    num_args.extend([range.clone(), "--".into(), file.clone()]);
-    let mut patch_args = vec![
+    num_args.extend([range.clone(), "--".into(), format!(":(literal){file}")]);
+    let mut patch_args = filter_overrides;
+    patch_args.extend([
         "diff".into(),
         "--no-ext-diff".into(),
         "--no-textconv".into(),
         "--no-color".into(),
         "-U3".into(),
-    ];
+    ]);
     if reversed {
         patch_args.push("-R".into());
     }
-    patch_args.extend([range, "--".into(), file]);
-    let second = run_remote_batch(
+    patch_args.extend([range, "--".into(), format!(":(literal){file}")]);
+    let second = run_remote_batch_with(
+        spawner,
         target,
         &[batch_fragment(num_args), batch_fragment(patch_args)],
     )
@@ -4500,5 +4541,126 @@ repo.to_str().unwrap().into(),
         assert_eq!(inventory.remote_names, vec!["origin", "team/origin"]);
         assert_eq!(inventory.default_base, None);
         assert_eq!(scripts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn local_review_patch_uses_literal_pathspec_and_neutralizes_filters() {
+        let repo = test_repo("patch-literal-pathspec");
+        std::fs::write(repo.join("secret.mark"), "base\n").unwrap();
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        std::fs::write(repo.join("app/[id].txt"), "base\n").unwrap();
+        std::fs::write(repo.join(".gitattributes"), "secret.mark filter=marker\n").unwrap();
+        test_git(&repo, &["add", "secret.mark", "app/[id].txt", ".gitattributes"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "seed files"]);
+
+        test_git(&repo, &["config", "filter.marker.required", "true"]);
+        test_git(
+            &repo,
+            &["config", "filter.marker.clean", "wtv-missing-filter-command"],
+        );
+        std::fs::write(repo.join("secret.mark"), "secret-changed\n").unwrap();
+        std::fs::write(repo.join("app/[id].txt"), "bracket-changed\n").unwrap();
+
+        let pool = test_pool().await;
+        // `*.mark` does not match `secret.mark` in `.gitattributes`, so without
+        // `:(literal)` and filter overrides `git diff -- *.mark` would expand to
+        // `secret.mark` and execute `filter.marker.clean`.
+        let glob_patch = review_patch(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            "HEAD".into(),
+            None,
+            false,
+            false,
+            "*.mark".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            glob_patch.text.is_empty(),
+            "glob-like filename must not expand to secret.mark: {}",
+            glob_patch.text
+        );
+
+        let bracket_patch = review_patch(
+            &pool,
+            repo.to_str().unwrap().into(),
+            None,
+            "HEAD".into(),
+            None,
+            false,
+            false,
+            "app/[id].txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(bracket_patch.text.contains("+bracket-changed"));
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_review_patch_passes_literal_pathspec_and_filter_overrides_and_fails_closed() {
+        let target = remote_target("/srv/repo");
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+                (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+                (0, b"filter.lfs.clean\ngit-lfs clean -- %f\0".to_vec()),
+            ],
+            vec![(0, b"app/[id].txt\0filter\0unspecified\0".to_vec())],
+            vec![
+                (0, b"1\t0\tapp/[id].txt\0".to_vec()),
+                (0, b"+line\n".to_vec()),
+            ],
+        ]);
+        let patch = review_patch_remote_with(
+            &spawner,
+            &target,
+            "HEAD".into(),
+            "HEAD".into(),
+            false,
+            false,
+            "app/[id].txt".into(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!patch.binary);
+        assert_eq!(patch.text, "+line\n");
+        let recorded = scripts.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].contains("'config' '--null' '--get-regexp'"));
+        assert!(recorded[2].contains("'-c' 'filter.lfs.clean=cat'"));
+        assert!(recorded[2].contains("'-c' 'filter.lfs.process=cat'"));
+        assert!(recorded[2].contains("'-c' 'filter.lfs.required=false'"));
+        assert_eq!(recorded[2].matches("':(literal)app/[id].txt'").count(), 2);
+
+        let (spawner, scripts) = batch_fake_spawner(vec![vec![
+            (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+            (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+            (0, b"filter.a=b.clean\ncmd\0".to_vec()),
+        ]]);
+        let error = review_patch_remote_with(
+            &spawner,
+            &target,
+            "HEAD".into(),
+            "HEAD".into(),
+            false,
+            false,
+            "app/[id].txt".into(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "git_filter_unsupported");
+        assert_eq!(
+            scripts.lock().unwrap().len(),
+            1,
+            "unsupported filter name must fail closed before spawning check-attr"
+        );
     }
 }
