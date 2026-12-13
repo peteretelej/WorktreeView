@@ -131,90 +131,93 @@ describe("desktop agent submissions", () => {
 
     console.log("submissions-e2e: starting probe server for the html block");
     const probe = await startProbeServer();
-    console.log(`submissions-e2e: probe listening on 127.0.0.1:${probe.port}`);
-    const dataImage = Buffer.from(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="teal"/></svg>',
-    ).toString("base64");
-    const htmlBody = [
-      "<p>static canvas</p>",
-      '<img src="https://e2e.example.invalid/track.png" alt="external">',
-      `<img src="http://127.0.0.1:${probe.port}/probe.png" alt="probe">`,
-      `<img src="data:image/svg+xml;base64,${dataImage}" alt="inline">`,
-    ].join("");
-    const payload = {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "post_review",
-      params: {
-        repo_path: repository,
-        base_sha: baseSha,
-        target_key: repository,
-        target_kind: "worktree",
-        agent_name: "e2e-agent",
-        agent_model: "e2e-model",
-        command_context: "submissions e2e",
-        sections: [
-          { kind: "brief", title: "Summary", body: "Loopback delivery landed." },
-          { kind: "html", title: "Canvas", body: htmlBody },
-        ],
-        findings: [
-          { title: "Review note", body: "Review-level finding.", file: null, start: null, end: null, priority: "P1" },
-          { title: "Line note", body: "Line finding on the changed line.", file: "reviewed.txt", start: 2, end: 2, priority: "P0" },
-        ],
-      },
-    };
+    try {
+      console.log(`submissions-e2e: probe listening on 127.0.0.1:${probe.port}`);
+      const dataImage = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="teal"/></svg>',
+      ).toString("base64");
+      const htmlBody = [
+        "<p>static canvas</p>",
+        '<img src="https://e2e.example.invalid/track.png" alt="external">',
+        `<img src="http://127.0.0.1:${probe.port}/probe.png" alt="probe">`,
+        `<img src="data:image/svg+xml;base64,${dataImage}" alt="inline">`,
+      ].join("");
+      const payload = {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "post_review",
+        params: {
+          repo_path: repository,
+          base_sha: baseSha,
+          target_key: repository,
+          target_kind: "worktree",
+          agent_name: "e2e-agent",
+          agent_model: "e2e-model",
+          command_context: "submissions e2e",
+          sections: [
+            { kind: "brief", title: "Summary", body: "Loopback delivery landed." },
+            { kind: "html", title: "Canvas", body: htmlBody },
+          ],
+          findings: [
+            { title: "Review note", body: "Review-level finding.", file: null, start: null, end: null, priority: "P1" },
+            { title: "Line note", body: "Line finding on the changed line.", file: "reviewed.txt", start: 2, end: 2, priority: "P0" },
+          ],
+        },
+      };
 
-    // A stale or wrong token is refused before anything is stored.
-    const denied = await fetch(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10_000),
-    });
-    assert.equal(denied.status, 401);
-    assert.equal((await denied.json()).error.code, -32001);
-    console.log("submissions-e2e: unauthorized probe returned 401");
+      // A stale or wrong token is refused before anything is stored.
+      const denied = await fetch(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10_000),
+      });
+      assert.equal(denied.status, 401);
+      assert.equal((await denied.json()).error.code, -32001);
+      console.log("submissions-e2e: unauthorized probe returned 401");
 
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { authorization: `Bearer ${discovery.token}`, "content-type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10_000),
-    });
-    console.log(`submissions-e2e: authorized POST returned ${response.status}`);
-    assert.equal(response.status, 200);
-    const accepted = await response.json();
-    assert.equal(accepted.id, 1);
-    assert.ok(Number.isInteger(accepted.result?.submission_id), "the response acknowledges the submission id");
-    console.log(`submissions-e2e: accepted submission id ${accepted.result.submission_id}`);
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { authorization: `Bearer ${discovery.token}`, "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10_000),
+      });
+      console.log(`submissions-e2e: authorized POST returned ${response.status}`);
+      assert.equal(response.status, 200);
+      const accepted = await response.json();
+      assert.equal(accepted.id, 1);
+      assert.ok(Number.isInteger(accepted.result?.submission_id), "the response acknowledges the submission id");
+      console.log(`submissions-e2e: accepted submission id ${accepted.result.submission_id}`);
 
-    // The arrival cue names the agent.
-    const cue = await $('[aria-label="Review arrivals"]');
-    await cue.waitForDisplayed();
-    await expect(cue).toHaveText(expect.stringContaining("e2e-agent"));
+      // The arrival cue names the agent.
+      const cue = await $('[aria-label="Review arrivals"]');
+      await cue.waitForDisplayed();
+      await expect(cue).toHaveText(expect.stringContaining("e2e-agent"));
 
-    // Activating the cue opens the targeted review; the reviews strip shows
-    // the agent card with its section cards.
-    await $(".arrival-open").click();
-    await $('aside[aria-label="Review panel"] section[aria-label="Agent reviews"]').waitForDisplayed();
-    await expect($('section[aria-label="Code review"]')).toBeDisplayed();
-    await waitText(".submission-agent", "e2e-agent", "agent name");
-    await $(".submission-toggle").click();
-    await $(".submission-sections").waitForDisplayed();
-    await waitText(".submission-agent", "e2e-agent", "agent name after expand");
-    const sectionsText = await textOf(".submission-sections");
-    assert.ok(sectionsText?.includes("Summary"), `brief title missing: ${sectionsText}`);
-    assert.ok(sectionsText?.includes("Loopback delivery landed."), `brief body missing: ${sectionsText}`);
+      // Activating the cue opens the targeted review; the reviews strip shows
+      // the agent card with its section cards.
+      await $(".arrival-open").click();
+      await $('aside[aria-label="Review panel"] section[aria-label="Agent reviews"]').waitForDisplayed();
+      await expect($('section[aria-label="Code review"]')).toBeDisplayed();
+      await waitText(".submission-agent", "e2e-agent", "agent name");
+      await $(".submission-toggle").click();
+      await $(".submission-sections").waitForDisplayed();
+      await waitText(".submission-agent", "e2e-agent", "agent name after expand");
+      const sectionsText = await textOf(".submission-sections");
+      assert.ok(sectionsText?.includes("Summary"), `brief title missing: ${sectionsText}`);
+      assert.ok(sectionsText?.includes("Loopback delivery landed."), `brief body missing: ${sectionsText}`);
 
-    // The html block renders badged, and its iframe carries the structural
-    // empty sandbox; the inherited CSP denies the outside images.
-    const htmlBlock = await $(".html-block");
-    await htmlBlock.waitForDisplayed();
-    await waitText(".html-block-badge", "client content", "html badge");
-    assert.equal(await $(".html-block iframe").getAttribute("sandbox"), "");
-    await browser.pause(2000);
-    assert.deepEqual(probe.hits, [], "the sandboxed frame must not fetch the probe image");
-    probe.server.close();
+      // The html block renders badged, and its iframe carries the structural
+      // empty sandbox; the inherited CSP denies the outside images.
+      const htmlBlock = await $(".html-block");
+      await htmlBlock.waitForDisplayed();
+      await waitText(".html-block-badge", "client content", "html badge");
+      assert.equal(await $(".html-block iframe").getAttribute("sandbox"), "");
+      await browser.pause(2000);
+      assert.deepEqual(probe.hits, [], "the sandboxed frame must not fetch the probe image");
+    } finally {
+      probe.server.close();
+    }
 
     // Activating the cue cleared it, and the targeted review stays open with
     // the delivered submission and its finding comments.

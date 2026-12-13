@@ -209,10 +209,13 @@ export const config = {
   },
   async beforeSession() {
     await acquireSessionLock();
-    // Every spec file starts from an empty app store: a preceding worker's
-    // saved repositories would otherwise leak into fresh-start assertions.
+    // Every spec file starts from an empty app store and clean home: a
+    // preceding worker's saved repositories, SSH config, or installed skills
+    // would otherwise leak into fresh-start assertions.
     rmSync("/tmp/worktreeview-e2e-data", { recursive: true, force: true });
     mkdirSync("/tmp/worktreeview-e2e-data", { recursive: true });
+    rmSync("/tmp/worktreeview-e2e-home", { recursive: true, force: true });
+    mkdirSync("/tmp/worktreeview-e2e-home", { recursive: true, mode: 0o700 });
     try {
       backendOverflow = false;
       backendFd = openSync(backendLog, "a", 0o600);
