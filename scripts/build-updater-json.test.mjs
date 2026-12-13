@@ -1,6 +1,11 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildUpdaterManifest, matchUpdaterAssets } from "./build-updater-json.mjs";
+import { buildUpdaterManifest, isDirectRun, matchUpdaterAssets } from "./build-updater-json.mjs";
 
 // Matches the 25-asset inventory from v0.8.4 (bundles, signatures, DMGs,
 // server tarballs, and checksums).
@@ -143,4 +148,28 @@ test("fails when duplicate assets match the same updater target", () => {
     { id: 999999999, name: "WorktreeView_0.8.4_x64_fr-FR.msi" },
   ];
   assert.throws(() => matchUpdaterAssets(duplicated), /Expected exactly 1 asset ending with "\.msi", found 2/);
+});
+
+test("runs CLI entrypoint when invoked through a symlink or junction", () => {
+  const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptPath = path.join(scriptsDir, "build-updater-json.mjs");
+  const scriptUrl = pathToFileURL(scriptPath).href;
+
+  assert.equal(isDirectRun(scriptPath, scriptUrl), true);
+  assert.equal(isDirectRun("", scriptUrl), false);
+  assert.equal(isDirectRun(path.join(scriptsDir, "does-not-exist.mjs"), scriptUrl), false);
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "worktreeview-updater-link-"));
+  try {
+    const linkDir = path.join(tmpDir, "linked-scripts");
+    symlinkSync(scriptsDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+    const linkedScript = path.join(linkDir, "build-updater-json.mjs");
+    assert.equal(isDirectRun(linkedScript, scriptUrl), true);
+
+    const run = spawnSync(process.execPath, [linkedScript], { encoding: "utf8" });
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /Usage: node scripts\/build-updater-json\.mjs/);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

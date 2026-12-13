@@ -1,7 +1,7 @@
 // Assembles Tauri's `latest.json` updater manifest once from a draft release's
 // uploaded platform bundles and `.sig` files, avoiding the parallel write races
 // in tauri-action's per-matrix `uploadUpdaterJson` step.
-import { writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -188,6 +188,19 @@ async function main() {
   console.log(`Wrote updater manifest for ${version} (${Object.keys(manifest.platforms).length} platform keys) to ${outPath}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function canonicalPath(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+export function isDirectRun(entryArg = process.argv[1], moduleUrl = import.meta.url) {
+  if (!entryArg) return false;
+  return canonicalPath(entryArg) === canonicalPath(fileURLToPath(moduleUrl));
+}
+
+if (isDirectRun()) {
   await main();
 }

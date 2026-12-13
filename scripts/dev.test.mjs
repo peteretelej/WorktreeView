@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isCheckoutDevBinary, parseLsofTextPaths, parsePidList, targetDirPrefix } from "./dev.mjs";
+import { isCheckoutDevBinary, isDirectRun, lsofSpawnOptions, parseLsofTextPaths, parsePidList, targetDirPrefix } from "./dev.mjs";
 
 test("matches Windows dev binaries literally even with quotes, brackets, and wildcards in the path", () => {
   const checkout = "D:\\code\\peter's [work] $1 *?\\WorktreeView";
@@ -68,15 +72,51 @@ test("extracts executable paths from lsof -Fn output", () => {
   const sample = [
     "p4242",
     "ftxt",
-    "n/Users/dev/WorktreeView/src-tauri/target/debug/worktreeview",
+    "n/Users/dev/café/WorktreeView/src-tauri/target/debug/worktreeview",
     "ftxt",
     "n/usr/lib/dyld",
     "f0",
     "n/dev/null",
   ].join("\n");
   assert.deepEqual(parseLsofTextPaths(sample), [
-    "/Users/dev/WorktreeView/src-tauri/target/debug/worktreeview",
+    "/Users/dev/café/WorktreeView/src-tauri/target/debug/worktreeview",
     "/usr/lib/dyld",
     "/dev/null",
   ]);
+  assert.equal(
+    isCheckoutDevBinary(
+      "/Users/dev/café/WorktreeView/src-tauri/target/debug/worktreeview",
+      "/Users/dev/café/WorktreeView",
+      "darwin",
+    ),
+    true,
+  );
+});
+
+test("forces a UTF-8 locale when spawning lsof on macOS", () => {
+  const options = lsofSpawnOptions({ LC_ALL: "C", LC_CTYPE: "POSIX", PATH: "/usr/bin" });
+  assert.equal(options.encoding, "utf8");
+  assert.equal(options.env.LC_ALL, "en_US.UTF-8");
+  assert.equal(options.env.PATH, "/usr/bin");
+});
+
+test("detects direct execution through symlinks and junctions", () => {
+  const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+  const scriptPath = path.join(scriptsDir, "dev.mjs");
+  const scriptUrl = pathToFileURL(scriptPath).href;
+
+  assert.equal(isDirectRun(scriptPath, scriptUrl), true);
+  assert.equal(isDirectRun(path.join(scriptsDir, "dev.test.mjs"), scriptUrl), false);
+  assert.equal(isDirectRun("", scriptUrl), false);
+  assert.equal(isDirectRun(undefined, scriptUrl), false);
+  assert.equal(isDirectRun(path.join(scriptsDir, "does-not-exist.mjs"), scriptUrl), false);
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "worktreeview-dev-link-"));
+  try {
+    const linkDir = path.join(tmpDir, "linked-scripts");
+    symlinkSync(scriptsDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+    assert.equal(isDirectRun(path.join(linkDir, "dev.mjs"), scriptUrl), true);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
