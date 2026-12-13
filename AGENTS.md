@@ -111,10 +111,10 @@ Never:
 - Never add libgit2 or any in-process Git engine.
 - Never run repository-defined code (hooks, external diff drivers, text
   converters, clean or process filters) while inspecting repositories.
-- Never add network access to review paths: the agent endpoint is the
-  one inbound surface and the project fetch the one outbound operation.
-  No remote/SSH behavior until its model is settled; see
-  [docs/safety-model.md](docs/safety-model.md).
+- Never add unapproved or background network access; local review paths
+  stay offline. The only permitted surfaces are the authenticated endpoint,
+  explicit fetches, allowlisted `git/remote.rs` SSH reads, user-configured
+  server connections, and user-driven updates; see [docs/safety-model.md](docs/safety-model.md).
 
 ## Docs
 
