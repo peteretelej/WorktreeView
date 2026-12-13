@@ -649,6 +649,40 @@ pub(crate) struct SshSpawn {
     pub(crate) stdin: Option<Vec<u8>>,
 }
 
+// OpenSSH added StdinNull and ForkAfterAuthentication in 8.7; older clients
+// (such as OpenSSH 8.6) reject them with exit 255 before connecting. Probe
+// the resolved ssh binary offline via `-G -F none` once per process so 8.7+
+// overrides `~/.ssh/config` while older clients omit only those two options
+// and still rely on check-attr's fail-closed record-count validation.
+fn probe_ssh_stdin_overrides(program: &str) -> bool {
+    let mut command = std::process::Command::new(program);
+    command
+        .args([
+            "-G",
+            "-F",
+            "none",
+            "-o",
+            "StdinNull=no",
+            "-o",
+            "ForkAfterAuthentication=no",
+            "localhost",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.status().is_ok_and(|status| status.success())
+}
+
+fn ssh_stdin_overrides_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| probe_ssh_stdin_overrides(&ssh_program()))
+}
+
 fn ssh_invocation(
     target: &RemoteTarget,
     program: &str,
@@ -656,8 +690,27 @@ fn ssh_invocation(
     multiplex_socket: Option<&str>,
     stdin: Option<Vec<u8>>,
 ) -> SshSpawn {
+    let include_stdin_overrides = stdin.is_some() && ssh_stdin_overrides_supported();
+    ssh_invocation_with_stdin_overrides(
+        target,
+        program,
+        remote_command,
+        multiplex_socket,
+        stdin,
+        include_stdin_overrides,
+    )
+}
+
+fn ssh_invocation_with_stdin_overrides(
+    target: &RemoteTarget,
+    program: &str,
+    remote_command: &str,
+    multiplex_socket: Option<&str>,
+    stdin: Option<Vec<u8>>,
+    include_stdin_overrides: bool,
+) -> SshSpawn {
     let mut args: Vec<String> = vec!["-T".into(), "-o".into(), "BatchMode=yes".into()];
-    if stdin.is_some() {
+    if stdin.is_some() && include_stdin_overrides {
         args.push("-o".into());
         args.push("StdinNull=no".into());
         args.push("-o".into());
@@ -3383,21 +3436,71 @@ pub(crate) fn batch_fake_spawner(
         assert!(!spawn.args.last().unwrap().contains("printf"));
         let sep = spawn.args.iter().position(|arg| arg == "--").unwrap();
         let before_sep = &spawn.args[..sep];
-        assert!(
+        let expected_overrides = ssh_stdin_overrides_supported();
+        assert_eq!(
             before_sep
                 .windows(2)
                 .any(|pair| pair == ["-o", "StdinNull=no"]),
-            "missing StdinNull=no before --: {:?}",
+            expected_overrides,
+            "StdinNull=no mismatch for supported={expected_overrides}: {:?}",
             spawn.args
         );
-        assert!(
+        assert_eq!(
             before_sep
                 .windows(2)
                 .any(|pair| pair == ["-o", "ForkAfterAuthentication=no"]),
-            "missing ForkAfterAuthentication=no before --: {:?}",
+            expected_overrides,
+            "ForkAfterAuthentication=no mismatch for supported={expected_overrides}: {:?}",
             spawn.args
         );
-        let no_stdin = ssh_invocation(&target(), "ssh", "true", None, None);
+
+        // Explicitly exercise both OpenSSH 8.7+ (supported) and OpenSSH <= 8.6
+        // (unsupported) client argument paths.
+        let modern = ssh_invocation_with_stdin_overrides(
+            &target(),
+            "ssh",
+            "true",
+            None,
+            Some(payload.clone()),
+            true,
+        );
+        let modern_sep = modern.args.iter().position(|arg| arg == "--").unwrap();
+        assert!(modern.args[..modern_sep]
+            .windows(2)
+            .any(|pair| pair == ["-o", "StdinNull=no"]));
+        assert!(modern.args[..modern_sep]
+            .windows(2)
+            .any(|pair| pair == ["-o", "ForkAfterAuthentication=no"]));
+
+        let legacy = ssh_invocation_with_stdin_overrides(
+            &target(),
+            "ssh",
+            "true",
+            None,
+            Some(payload.clone()),
+            false,
+        );
+        assert_eq!(legacy.stdin.as_deref(), Some(payload.as_slice()));
+        assert!(!legacy.args.iter().any(|arg| arg == "StdinNull=no"));
+        assert!(!legacy
+            .args
+            .iter()
+            .any(|arg| arg == "ForkAfterAuthentication=no"));
+        assert!(legacy.args.iter().any(|arg| arg == "-T"));
+        assert!(legacy
+            .args
+            .windows(2)
+            .any(|pair| pair == ["-o", "BatchMode=yes"]));
+        assert!(!probe_ssh_stdin_overrides("nonexistent-wtv-ssh-binary-12345"));
+
+        let no_stdin = ssh_invocation_with_stdin_overrides(
+            &target(),
+            "ssh",
+            "true",
+            None,
+            None,
+            true,
+        );
         assert!(!no_stdin.args.iter().any(|arg| arg == "StdinNull=no"));
         assert!(!no_stdin
             .args

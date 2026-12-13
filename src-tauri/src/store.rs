@@ -292,6 +292,50 @@ pub(crate) async fn list_repo_rows_in_pool(pool: &SqlitePool) -> Result<Vec<Repo
 // colliding review comments/submissions before removing `old_path`.
 // `normalize_local_worktrees` strips Windows verbatim `\\?\` prefixes on
 // local worktree keys; remote rows pass `false` so POSIX strings stay exact.
+async fn rekey_review_row(
+    conn: &mut sqlx::SqliteConnection,
+    review_id: i64,
+    new_repo_path: &str,
+    base_sha: &str,
+    new_target_key: &str,
+    target_kind: &str,
+) -> Result<(), sqlx::Error> {
+    let existing_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM reviews \
+         WHERE repo_path = ?1 AND base_sha = ?2 AND target_key = ?3 AND target_kind = ?4",
+    )
+    .bind(new_repo_path)
+    .bind(base_sha)
+    .bind(new_target_key)
+    .bind(target_kind)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(existing_id) = existing_id.filter(|id| *id != review_id) {
+        sqlx::query("UPDATE submissions SET review_id = ?1 WHERE review_id = ?2")
+            .bind(existing_id)
+            .bind(review_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE comments SET review_id = ?1 WHERE review_id = ?2")
+            .bind(existing_id)
+            .bind(review_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM reviews WHERE id = ?")
+            .bind(review_id)
+            .execute(&mut *conn)
+            .await?;
+    } else {
+        sqlx::query("UPDATE reviews SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
+            .bind(new_repo_path)
+            .bind(new_target_key)
+            .bind(review_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn carry_repo_row(
     conn: &mut sqlx::SqliteConnection,
     old_path: &str,
@@ -338,39 +382,15 @@ async fn carry_repo_row(
         } else {
             target_key
         };
-        let existing_id: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM reviews \
-             WHERE repo_path = ?1 AND base_sha = ?2 AND target_key = ?3 AND target_kind = ?4",
+        rekey_review_row(
+            &mut *conn,
+            review_id,
+            new_path,
+            &base_sha,
+            &new_target_key,
+            &target_kind,
         )
-        .bind(new_path)
-        .bind(&base_sha)
-        .bind(&new_target_key)
-        .bind(&target_kind)
-        .fetch_optional(&mut *conn)
         .await?;
-        if let Some(existing_id) = existing_id {
-            sqlx::query("UPDATE submissions SET review_id = ?1 WHERE review_id = ?2")
-                .bind(existing_id)
-                .bind(review_id)
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("UPDATE comments SET review_id = ?1 WHERE review_id = ?2")
-                .bind(existing_id)
-                .bind(review_id)
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("DELETE FROM reviews WHERE id = ?")
-                .bind(review_id)
-                .execute(&mut *conn)
-                .await?;
-        } else {
-            sqlx::query("UPDATE reviews SET repo_path = ?1, target_key = ?2 WHERE id = ?3")
-                .bind(new_path)
-                .bind(&new_target_key)
-                .bind(review_id)
-                .execute(&mut *conn)
-                .await?;
-        }
     }
 
     let requests: Vec<(i64, String, String)> = sqlx::query_as(
@@ -478,6 +498,43 @@ pub(crate) async fn normalize_stored_paths(pool: &SqlitePool) -> Result<(), sqlx
             sqlx::query("UPDATE review_requests SET target_key = ?1 WHERE id = ?2")
                 .bind(&normalized)
                 .bind(request_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    let verbatim_reviews: Vec<(i64, String, String, String)> = sqlx::query_as(
+        r"SELECT id, repo_path, base_sha, target_key FROM reviews
+          WHERE target_kind = 'worktree'
+            AND repo_path IN (SELECT path FROM repos WHERE remote = 0)
+            AND target_key LIKE '\\?\%'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (review_id, repo_path, base_sha, target_key) in verbatim_reviews {
+        let normalized = plain_path(Path::new(&target_key))
+            .to_string_lossy()
+            .into_owned();
+        if normalized != target_key {
+            rekey_review_row(&mut tx, review_id, &repo_path, &base_sha, &normalized, "worktree")
+                .await?;
+        }
+    }
+    let verbatim_events: Vec<(i64, String)> = sqlx::query_as(
+        r"SELECT id, target_key FROM events
+          WHERE target_kind = 'worktree'
+            AND repo_path IN (SELECT path FROM repos WHERE remote = 0)
+            AND target_key LIKE '\\?\%'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (event_id, target_key) in verbatim_events {
+        let normalized = plain_path(Path::new(&target_key))
+            .to_string_lossy()
+            .into_owned();
+        if normalized != target_key {
+            sqlx::query("UPDATE events SET target_key = ?1 WHERE id = ?2")
+                .bind(&normalized)
+                .bind(event_id)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -2804,6 +2861,83 @@ mod tests {
         .await
         .unwrap();
 
+        let local_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, ?, 'worktree', 10) RETURNING id",
+        )
+        .bind(plain_repo)
+        .bind(&base_sha)
+        .bind(gone_verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let colliding_plain_base = "9".repeat(40);
+        let colliding_plain_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, ?, 'worktree', 10) RETURNING id",
+        )
+        .bind(plain_repo)
+        .bind(&colliding_plain_base)
+        .bind(gone_plain)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let colliding_verbatim_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, ?, 'worktree', 11) RETURNING id",
+        )
+        .bind(plain_repo)
+        .bind(&colliding_plain_base)
+        .bind(gone_verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO submissions (review_id, agent_name, agent_model, sections_json, created_at) \
+             VALUES (?, 'bot', 'm1', '{}', 12)",
+        )
+        .bind(colliding_verbatim_review_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO comments (review_id, author_kind, author_name, body, created_at) \
+             VALUES (?, 'agent', 'bot', 'finding', 12)",
+        )
+        .bind(colliding_verbatim_review_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let local_event_id: i64 = sqlx::query_scalar(
+            "INSERT INTO events (repo_path, kind, target_key, target_kind, actor_kind, actor_name, summary, created_at) \
+             VALUES (?, 'request_created', ?, 'worktree', 'human', 'you', 'requested', 13) RETURNING id",
+        )
+        .bind(plain_repo)
+        .bind(gone_verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let remote_review_id: i64 = sqlx::query_scalar(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES (?, ?, ?, 'worktree', 10) RETURNING id",
+        )
+        .bind(remote_repo)
+        .bind(&base_sha)
+        .bind(remote_verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let remote_event_id: i64 = sqlx::query_scalar(
+            "INSERT INTO events (repo_path, kind, target_key, target_kind, actor_kind, actor_name, summary, created_at) \
+             VALUES (?, 'request_created', ?, 'worktree', 'human', 'you', 'requested', 13) RETURNING id",
+        )
+        .bind(remote_repo)
+        .bind(remote_verbatim)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
         normalize_stored_paths(&pool).await.unwrap();
         normalize_stored_paths(&pool).await.unwrap();
 
@@ -2815,6 +2949,40 @@ mod tests {
                 .unwrap();
         assert_eq!(local_target, gone_plain);
 
+        let local_review_target: String =
+            sqlx::query_scalar("SELECT target_key FROM reviews WHERE id = ?")
+                .bind(local_review_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(local_review_target, gone_plain);
+        let merged_subs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM submissions WHERE review_id = ?")
+                .bind(colliding_plain_review_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let merged_comments: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM comments WHERE review_id = ?")
+                .bind(colliding_plain_review_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let leftover_verbatim_review: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM reviews WHERE id = ?")
+                .bind(colliding_verbatim_review_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((merged_subs, merged_comments, leftover_verbatim_review), (1, 1, 0));
+        let local_event_target: String =
+            sqlx::query_scalar("SELECT target_key FROM events WHERE id = ?")
+                .bind(local_event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(local_event_target, gone_plain);
+
         let remote_target: String =
             sqlx::query_scalar("SELECT target_key FROM review_requests WHERE id = ?")
                 .bind(remote_req_id)
@@ -2822,6 +2990,20 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remote_target, remote_verbatim);
+        let remote_review_target: String =
+            sqlx::query_scalar("SELECT target_key FROM reviews WHERE id = ?")
+                .bind(remote_review_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remote_review_target, remote_verbatim);
+        let remote_event_target: String =
+            sqlx::query_scalar("SELECT target_key FROM events WHERE id = ?")
+                .bind(remote_event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remote_event_target, remote_verbatim);
 
         let heads = crate::retrospection::recorded_surface_heads_in_pool(&pool)
             .await
