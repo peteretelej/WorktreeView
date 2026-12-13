@@ -4,7 +4,7 @@ use crate::agents::{
 };
 use crate::git::{
     batch_fragment, configured_filter_names, fetch_remote_branch, fetch_remotes,
-    filter_override_args, git_args, git_execution_error, new_nonce,
+    filter_override_args, git_args, git_execution_error, has_git_dir_segment, new_nonce,
     parse_configured_filter_names, parse_status_count, parse_worktrees, raw_git_execution_error,
     read_target, read_worktree_target, repo_is_remote, remote_branch_of_tracking_ref, run_git,
     run_git_with_env, run_remote_batch_with, run_remote_fetch_with, run_remote_read_with,
@@ -1299,6 +1299,115 @@ pub(crate) async fn describe_commit(
 // refused before the opener runs. Remote projects resolve on the app side:
 // the file's content is fetched under the same bounds, copied to a local
 // temp file, and that copy is what the OS opens.
+pub(crate) async fn verify_registered_local_worktree(
+    pool: &SqlitePool,
+    repo_path: Option<&str>,
+    worktree_path: &str,
+) -> Result<PathBuf, CommandError> {
+    if worktree_path.trim().is_empty() || !Path::new(worktree_path).is_dir() {
+        return Err(CommandError::new(
+            "invalid_path",
+            "The worktree folder does not exist.",
+        ));
+    }
+    let target = plain_path(&Path::new(worktree_path).canonicalize().map_err(|_| {
+        CommandError::new("invalid_path", "The worktree folder could not be resolved.")
+    })?);
+    let stored: Vec<String> = sqlx::query_scalar("SELECT path FROM repos WHERE remote = 0")
+        .fetch_all(pool)
+        .await?;
+    let candidates: Vec<(String, PathBuf)> = stored
+        .into_iter()
+        .filter_map(|raw| {
+            let canonical = Path::new(&raw)
+                .canonicalize()
+                .ok()
+                .map(|path| plain_path(&path))?;
+            Some((raw, canonical))
+        })
+        .collect();
+    let candidates = match repo_path {
+        Some(rp) => {
+            if rp.trim().is_empty() {
+                return Err(CommandError::new(
+                    "invalid_path",
+                    "The repository is not registered.",
+                ));
+            }
+            let rp_canonical = Path::new(rp)
+                .canonicalize()
+                .ok()
+                .map(|path| plain_path(&path));
+            let matched: Vec<(String, PathBuf)> = candidates
+                .into_iter()
+                .filter(|(raw, canonical)| raw == rp || rp_canonical.as_ref() == Some(canonical))
+                .collect();
+            if matched.is_empty() {
+                return Err(CommandError::new(
+                    "invalid_path",
+                    "The repository is not registered.",
+                ));
+            }
+            matched
+        }
+        None => candidates,
+    };
+    if candidates.iter().any(|(_, canonical)| canonical == &target) {
+        return Ok(target);
+    }
+    for (_, canonical) in &candidates {
+        let Ok(worktrees) = list_worktrees_local(canonical).await else {
+            continue;
+        };
+        if worktrees.iter().any(|worktree| {
+            Path::new(&worktree.path)
+                .canonicalize()
+                .ok()
+                .map(|path| plain_path(&path))
+                .as_ref()
+                == Some(&target)
+        }) {
+            return Ok(target);
+        }
+    }
+    Err(CommandError::new(
+        "invalid_path",
+        "The worktree is not part of a registered repository.",
+    ))
+}
+
+async fn resolve_local_review_file(
+    pool: &SqlitePool,
+    repo_path: Option<&str>,
+    worktree_path: &str,
+    path: &str,
+) -> Result<PathBuf, CommandError> {
+    validate_file(path)?;
+    let root = verify_registered_local_worktree(pool, repo_path, worktree_path).await?;
+    let resolved = plain_path(&root.join(path).canonicalize().map_err(|_| {
+        CommandError::new("invalid_path", "The file is no longer in the worktree.")
+    })?);
+    let Ok(rel) = resolved.strip_prefix(&root) else {
+        return Err(CommandError::new(
+            "invalid_path",
+            "The file is outside the worktree.",
+        ));
+    };
+    if has_git_dir_segment(rel) {
+        return Err(CommandError::new(
+            "invalid_path",
+            "The file is inside .git metadata.",
+        ));
+    }
+    if !resolved.is_file() {
+        return Err(CommandError::new(
+            "invalid_path",
+            "The path is not a regular file.",
+        ));
+    }
+    Ok(resolved)
+}
+
 #[tauri::command]
 pub(crate) async fn open_review_file(
     worktree_path: String,
@@ -1310,6 +1419,7 @@ pub(crate) async fn open_review_file(
     if path.trim().is_empty() {
         return Err(CommandError::new("invalid_path", "Select a non-empty file."));
     }
+    validate_file(&path)?;
     let target = match repo_path.as_deref() {
         Some(repo) => Some(read_worktree_target(&state.pool, repo, &worktree_path).await?),
         None => None,
@@ -1319,35 +1429,17 @@ pub(crate) async fn open_review_file(
             let temp = copy_review_file_to_temp(&target, &path).await?;
             open_with_os(&temp, reveal)
         }
-        _ => open_local_review_file(&worktree_path, &path, reveal),
+        _ => {
+            let resolved = resolve_local_review_file(
+                &state.pool,
+                repo_path.as_deref(),
+                &worktree_path,
+                &path,
+            )
+            .await?;
+            open_with_os(&resolved, reveal)
+        }
     }
-}
-
-fn open_local_review_file(
-    worktree_path: &str,
-    path: &str,
-    reveal: bool,
-) -> Result<(), CommandError> {
-    let root = Path::new(worktree_path);
-    if !root.is_dir() {
-        return Err(CommandError::new(
-            "invalid_path",
-            "The worktree folder does not exist.",
-        ));
-    }
-    let root = plain_path(&root.canonicalize().map_err(|_| {
-        CommandError::new("invalid_path", "The worktree folder could not be resolved.")
-    })?);
-    let resolved = plain_path(&root.join(path).canonicalize().map_err(|_| {
-        CommandError::new("invalid_path", "The file is no longer in the worktree.")
-    })?);
-    if !resolved.starts_with(&root) {
-        return Err(CommandError::new(
-            "invalid_path",
-            "The file is outside the worktree.",
-        ));
-    }
-    open_with_os(&resolved, reveal)
 }
 
 fn open_with_os(path: &Path, reveal: bool) -> Result<(), CommandError> {
@@ -1403,12 +1495,32 @@ async fn copy_review_file_to_temp(
     copy_review_file_to_temp_with(&crate::git::process_spawner(), target, file).await
 }
 
+fn safe_temp_filename(file: &str) -> Result<&str, CommandError> {
+    let raw_name = file.rsplit('/').next().unwrap_or(file);
+    let mut components = Path::new(raw_name).components();
+    let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if raw_name.is_empty()
+        || matches!(raw_name, "." | "..")
+        || raw_name.contains(['\\', '/', ':', '\0'])
+        || raw_name.chars().any(|character| character.is_control())
+        || !single_normal
+    {
+        return Err(CommandError::new(
+            "invalid_path",
+            "The file name cannot be written safely to a temporary copy.",
+        ));
+    }
+    Ok(raw_name)
+}
+
 async fn copy_review_file_to_temp_with(
     spawner: &crate::git::Spawner,
     target: &RemoteTarget,
     file: &str,
 ) -> Result<PathBuf, CommandError> {
     validate_file(file)?;
+    let name = safe_temp_filename(file)?;
     validate_work_tree_with(spawner, target).await?;
     let bytes = match run_remote_read_with(spawner, target, file).await? {
         crate::git::RemoteRead::File(bytes) => bytes,
@@ -1419,16 +1531,31 @@ async fn copy_review_file_to_temp_with(
             ))
         }
     };
-    let name = file.rsplit('/').next().unwrap_or(file);
     let dir = std::env::temp_dir()
         .join(format!("worktreeview-open-{}", new_nonce()?));
     std::fs::create_dir_all(&dir).map_err(|_| {
         CommandError::new("open_failed", "The temporary folder could not be created.")
     })?;
     let temp = dir.join(name);
-    std::fs::write(&temp, bytes).map_err(|_| {
-        CommandError::new("open_failed", "The temporary copy could not be written.")
-    })?;
+    if temp.parent() != Some(dir.as_path()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(CommandError::new(
+            "invalid_path",
+            "The file name cannot be written safely to a temporary copy.",
+        ));
+    }
+    let write_result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut out| std::io::Write::write_all(&mut out, &bytes));
+    if write_result.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(CommandError::new(
+            "open_failed",
+            "The temporary copy could not be written.",
+        ));
+    }
     Ok(temp)
 }
 
@@ -1568,11 +1695,12 @@ mod tests {
         copy_review_file_to_temp_with, create_request_as_human, fetch_remote_branch,
         is_offline_failure, list_worktrees_in_pool, list_worktrees_remote_with,
         list_worktree_status_remote_with, local_outcome, note_remote_read_success, read_target,
-        refresh_repo, refresh_repo_with, remote_outcome, update_request_in_pool,
-        worktree_change_count, CommandError, ReadOutcome, ReadState, ReadTarget, RemoteRead,
-        RemoteTarget, RequestAction, RefreshSink, Worktree, WorktreeStatus, STALE_AFTER_MS,
+        refresh_repo, refresh_repo_with, remote_outcome, resolve_local_review_file,
+        update_request_in_pool, verify_registered_local_worktree, worktree_change_count,
+        CommandError, ReadOutcome, ReadState, ReadTarget, RemoteRead, RemoteTarget, RequestAction,
+        RefreshSink, Worktree, WorktreeStatus, STALE_AFTER_MS,
     };
-    use crate::git::batch_fake_spawner;
+    use crate::git::{batch_fake_spawner, spawn_counted};
     use crate::store::now_millis;
     use crate::agents::create_agent_token_in_pool;
     use crate::overview::branch_inventory;
@@ -2204,5 +2332,176 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "invalid_path");
+    }
+
+    #[tokio::test]
+    async fn remote_open_rejects_hostile_temp_basenames_before_ssh() {
+        let target = RemoteTarget::from_parts(Some("dev"), "host.example", None, "/srv/repo")
+            .unwrap();
+        for hostile in [
+            r"dir/\Users\Public\evil.bat",
+            "dir/C:evil.bat",
+            "dir/file.txt:stream",
+            "dir/sub/",
+        ] {
+            let (spawner, scripts) = crate::git::hybrid_fake_spawner(vec![], vec![]);
+            let error = copy_review_file_to_temp_with(&spawner, &target, hostile)
+                .await
+                .expect_err(&format!("expected hostile basename to fail: {hostile:?}"));
+            assert_eq!(error.code, "invalid_path", "{hostile:?}");
+            assert!(
+                scripts.lock().unwrap().is_empty(),
+                "hostile basename {hostile:?} must fail before spawning SSH"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_opener_requires_registered_worktree_and_regular_file_containment() {
+        let pool = test_pool().await;
+        let repo = test_repo("opener-registered");
+        let unregistered = test_repo("opener-unregistered");
+        let linked = test_path("opener-linked");
+        std::fs::create_dir(&linked).unwrap();
+        test_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feature",
+                linked.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir(repo.join("subdir")).unwrap();
+
+        // Unregistered folder fails with zero git spawns when no repos are registered.
+        let (spawns, result) = spawn_counted(verify_registered_local_worktree(
+            &pool,
+            None,
+            unregistered.to_str().unwrap(),
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(result.unwrap_err().code, "invalid_path");
+
+        // Register the primary repo.
+        seed_repo(&pool, repo.to_str().unwrap()).await;
+
+        // Empty Some("") repo_path must never silently widen to all registered repos.
+        let (spawns, result) = spawn_counted(verify_registered_local_worktree(
+            &pool,
+            Some(""),
+            repo.to_str().unwrap(),
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(result.unwrap_err().code, "invalid_path");
+
+        // Unregistered explicit repo_path fails with zero git spawns even when another repo exists.
+        let (spawns, result) = spawn_counted(verify_registered_local_worktree(
+            &pool,
+            Some(unregistered.to_str().unwrap()),
+            unregistered.to_str().unwrap(),
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(result.unwrap_err().code, "invalid_path");
+
+        // Registered main worktree with repo_path: None takes the 0-spawn fast path.
+        let expected_repo = crate::plain_path(&repo.canonicalize().unwrap());
+        let (spawns, resolved_root) = spawn_counted(verify_registered_local_worktree(
+            &pool,
+            None,
+            repo.to_str().unwrap(),
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(resolved_root.unwrap(), expected_repo);
+
+        // Linked worktree resolves with repo_path: None and with non-canonical repo_path: Some(...).
+        let expected_linked = crate::plain_path(&linked.canonicalize().unwrap());
+        let linked_none =
+            verify_registered_local_worktree(&pool, None, linked.to_str().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(linked_none, expected_linked);
+
+        let non_canonical_repo = format!("{}/.", repo.display());
+        let linked_some = verify_registered_local_worktree(
+            &pool,
+            Some(&non_canonical_repo),
+            linked.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(linked_some, expected_linked);
+
+        // Regular file resolves; directory and .git/config are rejected.
+        let opened = resolve_local_review_file(
+            &pool,
+            None,
+            repo.to_str().unwrap(),
+            "tracked.txt",
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened, expected_repo.join("tracked.txt"));
+
+        let dir_err = resolve_local_review_file(
+            &pool,
+            None,
+            repo.to_str().unwrap(),
+            "subdir",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dir_err.code, "invalid_path");
+
+        let git_err = resolve_local_review_file(
+            &pool,
+            None,
+            repo.to_str().unwrap(),
+            ".git/config",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(git_err.code, "invalid_path");
+
+        let _ = StdCommand::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "remove", "--force", linked.to_str().unwrap()])
+            .output();
+        let _ = std::fs::remove_dir_all(&linked);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&unregistered);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_opener_rejects_symlinks_escaping_worktree_or_targeting_git_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let pool = test_pool().await;
+        let repo = test_repo("opener-symlink-repo");
+        let outside = test_path("opener-symlink-outside");
+        std::fs::write(&outside, "secret\n").unwrap();
+        seed_repo(&pool, repo.to_str().unwrap()).await;
+
+        symlink(&outside, repo.join("escape.txt")).unwrap();
+        symlink(repo.join(".git/config"), repo.join("git-config-link")).unwrap();
+        symlink(repo.join(".git"), repo.join("git-dir-link")).unwrap();
+
+        for path in ["escape.txt", "git-config-link", "git-dir-link/config"] {
+            let error = resolve_local_review_file(&pool, None, repo.to_str().unwrap(), path)
+                .await
+                .expect_err(&format!("expected symlink path {path:?} to be rejected"));
+            assert_eq!(error.code, "invalid_path", "{path:?}");
+        }
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

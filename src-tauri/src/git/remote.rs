@@ -166,7 +166,7 @@ fn validate_host(host: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
-fn validate_path(path: &str) -> Result<(), CommandError> {
+pub(crate) fn validate_path(path: &str) -> Result<(), CommandError> {
     // Remote hosts are POSIX: a backslash means a local Windows path was
     // pasted by mistake, and refusing it beats storing a target that can
     // never validate.
