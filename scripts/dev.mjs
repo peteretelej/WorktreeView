@@ -9,7 +9,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const cliPath = path.join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
@@ -80,6 +80,28 @@ export function parseLsofTextPaths(stdout) {
   return paths;
 }
 
+export function lsofSpawnOptions(env = process.env) {
+  return {
+    encoding: "utf8",
+    // Force a UTF-8 locale so macOS lsof prints non-ASCII path bytes verbatim
+    // instead of escaping them as \xNN under C/POSIX or unset locales.
+    env: { ...env, LC_ALL: "en_US.UTF-8" },
+  };
+}
+
+function canonicalPath(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+export function isDirectRun(entryArg = process.argv[1], moduleUrl = import.meta.url) {
+  if (!entryArg) return false;
+  return canonicalPath(entryArg) === canonicalPath(fileURLToPath(moduleUrl));
+}
+
 // Tray residency keeps a dev app alive after its window closes, so a bare
 // restart would hand the launch to the stale binary instead of the new
 // build. Stop only this checkout's app, matched by its literal target-directory
@@ -136,7 +158,7 @@ function stopStaleApp(checkoutRoot = root) {
     if (listed.error) return;
     const stopped = [];
     for (const pid of parsePidList(listed.stdout)) {
-      const lsof = spawnSync("lsof", ["-p", String(pid), "-a", "-d", "txt", "-Fn"], { encoding: "utf8" });
+      const lsof = spawnSync("lsof", ["-p", String(pid), "-a", "-d", "txt", "-Fn"], lsofSpawnOptions());
       if (lsof.error || lsof.status !== 0) continue;
       const paths = parseLsofTextPaths(lsof.stdout);
       if (!paths.some((exe) => isCheckoutDevBinary(exe, checkoutRoot, "darwin"))) continue;
@@ -208,6 +230,6 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectRun()) {
   await main();
 }
