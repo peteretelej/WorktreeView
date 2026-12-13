@@ -860,7 +860,7 @@ async fn commit_page_local(
     let start_sha: String;
     let against_sha: Option<String>;
     let worktree_branch: Option<String>;
-    let cached: Option<(Vec<CommitInfo>, bool)>;
+    let cached: Option<cache::CachedLogPage>;
     if literal_sha(&start_ref) {
         let start_key = start_ref.to_ascii_lowercase();
         against_sha = match &against {
@@ -869,7 +869,7 @@ async fn commit_page_local(
             None => None,
         };
         worktree_branch = None;
-        cached = cache::lookup_log_page(
+        match cache::lookup_log_page(
             pool,
             repo_path,
             &start_key,
@@ -877,24 +877,37 @@ async fn commit_page_local(
             skip,
             limit,
         )
-        .await;
-        if cached.is_some() {
-            start_sha = start_key;
-        } else {
-            start_sha = resolve_ref(&path, &start_key).await.map_err(|error| {
-                if error.code == "unresolvable_ref" {
-                    // The literal SHA is the recorded head of an opened
-                    // surface: when Git can no longer resolve it (reflog
-                    // expiry then gc), the content is gone rather than the
-                    // ref being wrong.
-                    CommandError::new(
-                        "content_unavailable",
-                        "This surface's content is no longer available in the repository.",
-                    )
-                } else {
-                    error
+        .await
+        {
+            Some(page) if page.has_refs => {
+                start_sha = start_key;
+                cached = Some(page);
+            }
+            // Pre-0012 rows lack repo-scoped `commit_refs`: refresh via Git
+            // when the commit is still live, or fall back to the legacy page
+            // if GC already pruned it.
+            legacy => match resolve_ref(&path, &start_key).await {
+                Ok(sha) => {
+                    start_sha = sha;
+                    cached = None;
                 }
-            })?;
+                Err(error) if error.code == "unresolvable_ref" => {
+                    if let Some(legacy_page) = legacy {
+                        start_sha = start_key;
+                        cached = Some(legacy_page);
+                    } else {
+                        // The literal SHA is the recorded head of an opened
+                        // surface: when Git can no longer resolve it (reflog
+                        // expiry then gc), the content is gone rather than the
+                        // ref being wrong.
+                        return Err(CommandError::new(
+                            "content_unavailable",
+                            "This surface's content is no longer available in the repository.",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            },
         }
     } else {
         if !explicit_start {
@@ -918,10 +931,16 @@ async fn commit_page_local(
             skip,
             limit,
         )
-        .await;
+        .await
+        .filter(|page| page.has_refs);
     }
 
-    let page = if let Some((mut commits, has_more)) = cached {
+    let page = if let Some(cache::CachedLogPage {
+        mut commits,
+        has_more,
+        ..
+    }) = cached
+    {
         if let Some(against_sha) = &against_sha {
             let shas: Vec<String> = commits.iter().map(|commit| commit.sha.clone()).collect();
             let non_ancestors = match cache::lookup_marks(pool, &shas, against_sha).await {
@@ -1077,7 +1096,7 @@ async fn commit_page_remote_with(
             }
             None => None,
         };
-        let cached = cache::lookup_log_page(
+        match cache::lookup_log_page(
             pool,
             repo_path,
             &start_key,
@@ -1085,38 +1104,45 @@ async fn commit_page_remote_with(
             skip,
             limit,
         )
-        .await;
-        if cached.is_some() {
-            (start_key, against_sha, None, cached, None)
-        } else {
-            let batch = run_remote_batch_with(
-                spawner,
-                target,
-                &[
-                    batch_fragment(vec![
-                        "rev-parse".into(),
-                        "--verify".into(),
-                        "--quiet".into(),
-                        format!("{start_key}^{{commit}}"),
-                    ]),
-                    batch_fragment(log_args(&start_key)),
-                ],
-            )
-            .await?;
-            // Evaluate `rev-parse` first so a GC-pruned literal SHA reports
-            // `content_unavailable` instead of the `log` fragment's generic error.
-            let start_sha = fragment_sha(&batch, 0, &start_key).map_err(|error| {
-                if error.code == "unresolvable_ref" {
-                    CommandError::new(
-                        "content_unavailable",
-                        "This surface's content is no longer available in the repository.",
-                    )
-                } else {
-                    error
+        .await
+        {
+            Some(page) if page.has_refs => (start_key, against_sha, None, Some(page), None),
+            legacy => {
+                let batch = run_remote_batch_with(
+                    spawner,
+                    target,
+                    &[
+                        batch_fragment(vec![
+                            "rev-parse".into(),
+                            "--verify".into(),
+                            "--quiet".into(),
+                            format!("{start_key}^{{commit}}"),
+                        ]),
+                        batch_fragment(log_args(&start_key)),
+                    ],
+                )
+                .await?;
+                // Evaluate `rev-parse` first so a GC-pruned literal SHA either
+                // falls back to a pre-0012 cached page or reports
+                // `content_unavailable` instead of the `log` fragment's error.
+                match fragment_sha(&batch, 0, &start_key) {
+                    Ok(start_sha) => {
+                        let log_stdout = batch.ok(1)?.stdout.clone();
+                        (start_sha, against_sha, None, None, Some(log_stdout))
+                    }
+                    Err(error) if error.code == "unresolvable_ref" => {
+                        if let Some(legacy_page) = legacy {
+                            (start_key, against_sha, None, Some(legacy_page), None)
+                        } else {
+                            return Err(CommandError::new(
+                                "content_unavailable",
+                                "This surface's content is no longer available in the repository.",
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
-            })?;
-            let log_stdout = batch.ok(1)?.stdout.clone();
-            (start_sha, against_sha, None, None, Some(log_stdout))
+            }
         }
     } else {
         let mut fragments: Vec<BatchFragment> = Vec::new();
@@ -1181,11 +1207,17 @@ async fn commit_page_remote_with(
             skip,
             limit,
         )
-        .await;
+        .await
+        .filter(|page| page.has_refs);
         (start_sha, against_sha, worktree_branch, cached, None)
     };
 
-    let page = if let Some((mut commits, has_more)) = cached {
+    let page = if let Some(cache::CachedLogPage {
+        mut commits,
+        has_more,
+        ..
+    }) = cached
+    {
         if let Some(against_sha) = &against_sha {
             let shas: Vec<String> = commits.iter().map(|commit| commit.sha.clone()).collect();
             let non_ancestors = match cache::lookup_marks(pool, &shas, against_sha).await {
@@ -5719,5 +5751,400 @@ repo.to_str().unwrap().into(),
         assert_eq!(pruned_scripts.len(), 1);
         assert!(pruned_scripts[0].contains("'rev-parse'"));
         assert!(pruned_scripts[0].contains(&format!("'{pruned_sha}' '--'")));
+    }
+
+    #[tokio::test]
+    async fn pre_0012_log_page_refreshes_badges_once_on_symbolic_open() {
+        let repo = test_repo("pre-0012-symbolic");
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+        test_git(&repo, &["branch", "-M", "main"]);
+        test_git(&repo, &["tag", "v1"]);
+        let head_sha = test_rev_parse(&repo, "HEAD");
+
+        let baseline = commit_page(&pool, &repo_path, repo_path.clone(), None, None, None, None)
+            .await
+            .unwrap();
+        let commit_shas_json = serde_json::to_string(
+            &baseline
+                .commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        sqlx::query("DELETE FROM log_pages WHERE repo_path = ?")
+            .bind(&repo_path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Omit `commit_refs` so migration 0012's empty-string default marks a
+        // pre-0012 row whose badges have not yet been backfilled.
+        sqlx::query(
+            "INSERT INTO log_pages (repo_path, start_sha, against_sha, skip, limit_value, commit_shas, has_more) \
+             VALUES (?, ?, '', 0, 100, ?, 0)",
+        )
+        .bind(&repo_path)
+        .bind(&head_sha)
+        .bind(&commit_shas_json)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let legacy = cache::lookup_log_page(&pool, &repo_path, &head_sha, "", 0, 100)
+            .await
+            .unwrap();
+        assert!(!legacy.has_refs);
+        assert!(legacy.commits[0].refs.is_empty());
+
+        let (spawns, first) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 2);
+        let first = first.unwrap();
+        assert_eq!(first, baseline);
+        assert!(first.commits[0]
+            .refs
+            .contains(&"refs/heads/main".to_string()));
+        assert!(first.commits[0]
+            .refs
+            .contains(&"tag: refs/tags/v1".to_string()));
+        assert!(
+            cache::lookup_log_page(&pool, &repo_path, &head_sha, "", 0, 100)
+                .await
+                .unwrap()
+                .has_refs
+        );
+
+        let (spawns, second) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 1);
+        assert_eq!(second.unwrap(), first);
+
+        // Remote symbolic open follows the same one-time backfill contract.
+        let target = remote_target("/srv/repo");
+        let remote_repo = "dev@host.example:/srv/repo";
+        seed_repo(&pool, remote_repo).await;
+        let remote_sha = "3".repeat(40);
+        sqlx::query(
+            "INSERT INTO commits (sha, subject, author, date, refs, parents) \
+             VALUES (?, 'remote tip', 'A U Thor', '2026-01-02T03:04:05+00:00', '[]', '[]')",
+        )
+        .bind(&remote_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO log_pages (repo_path, start_sha, against_sha, skip, limit_value, commit_shas, has_more) \
+             VALUES (?, ?, '', 0, 100, ?, 0)",
+        )
+        .bind(remote_repo)
+        .bind(&remote_sha)
+        .bind(format!("[\"{remote_sha}\"]"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let log_record = format!(
+            "{remote_sha}\x1fremote tip\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1fHEAD -> refs/heads/main, tag: refs/tags/v1\x1f\x1e\n"
+        );
+        let (refresh_spawner, refresh_scripts) = batch_fake_spawner(vec![
+            vec![(0, format!("{remote_sha}\nrefs/heads/main\n").into_bytes())],
+            vec![(0, log_record.into_bytes())],
+        ]);
+        let refreshed = commit_page_remote_with(
+            &refresh_spawner,
+            &pool,
+            remote_repo,
+            &target,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refresh_scripts.lock().unwrap().len(), 2);
+        assert_eq!(
+            refreshed.commits[0].refs,
+            ["refs/heads/main", "tag: refs/tags/v1"]
+        );
+        assert!(
+            cache::lookup_log_page(&pool, remote_repo, &remote_sha, "", 0, 100)
+                .await
+                .unwrap()
+                .has_refs
+        );
+
+        let (warm_spawner, warm_scripts) = batch_fake_spawner(vec![vec![(
+            0,
+            format!("{remote_sha}\nrefs/heads/main\n").into_bytes(),
+        )]]);
+        let warm = commit_page_remote_with(
+            &warm_spawner,
+            &pool,
+            remote_repo,
+            &target,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm_scripts.lock().unwrap().len(), 1);
+        assert!(!warm_scripts.lock().unwrap()[0].contains("'log'"));
+        assert_eq!(warm, refreshed);
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_0012_log_page_literal_sha_backfills_live_and_falls_back_when_pruned() {
+        let repo = test_repo("pre-0012-literal");
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+        test_git(&repo, &["branch", "-M", "main"]);
+        test_git(&repo, &["tag", "v1"]);
+        let head_sha = test_rev_parse(&repo, "HEAD");
+
+        // 1. Live local literal SHA with a pre-0012 row backfills badges once
+        // and serves with 0 spawns afterward.
+        let baseline = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let commit_shas_json = serde_json::to_string(
+            &baseline
+                .commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        sqlx::query("DELETE FROM log_pages WHERE repo_path = ?")
+            .bind(&repo_path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO log_pages (repo_path, start_sha, against_sha, skip, limit_value, commit_shas, has_more) \
+             VALUES (?, ?, '', 0, 100, ?, 0)",
+        )
+        .bind(&repo_path)
+        .bind(&head_sha)
+        .bind(&commit_shas_json)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (spawns, refreshed) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            None,
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 2);
+        let refreshed = refreshed.unwrap();
+        assert_eq!(refreshed, baseline);
+        assert!(refreshed.commits[0]
+            .refs
+            .contains(&"tag: refs/tags/v1".to_string()));
+
+        let (spawns, warm) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            None,
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(warm.unwrap(), refreshed);
+
+        // 2. GC-pruned local literal SHA with a pre-0012 row falls back to the
+        // legacy cached page (empty refs) instead of failing content_unavailable.
+        let pruned_sha = "9".repeat(40);
+        sqlx::query(
+            "INSERT INTO commits (sha, subject, author, date, refs, parents) \
+             VALUES (?, 'pruned local', 'A U Thor', '2026-01-01T00:00:00+00:00', '[]', '[]')",
+        )
+        .bind(&pruned_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO log_pages (repo_path, start_sha, against_sha, skip, limit_value, commit_shas, has_more) \
+             VALUES (?, ?, '', 0, 100, ?, 0)",
+        )
+        .bind(&repo_path)
+        .bind(&pruned_sha)
+        .bind(format!("[\"{pruned_sha}\"]"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fallback = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(pruned_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!fallback.has_more);
+        assert_eq!(fallback.commits.len(), 1);
+        assert_eq!(fallback.commits[0].sha, pruned_sha);
+        assert_eq!(fallback.commits[0].subject, "pruned local");
+        assert!(fallback.commits[0].refs.is_empty());
+
+        let uncached_pruned = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some("8".repeat(40)),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(uncached_pruned.code, "content_unavailable");
+
+        // 3. Remote literal SHA with a pre-0012 row backfills when live and
+        // falls back cleanly when GC-pruned.
+        let target = remote_target("/srv/repo");
+        let remote_repo = "dev@host.example:/srv/repo";
+        seed_repo(&pool, remote_repo).await;
+        let live_remote_sha = "4".repeat(40);
+        sqlx::query(
+            "INSERT INTO commits (sha, subject, author, date, refs, parents) \
+             VALUES (?, 'remote live', 'A U Thor', '2026-01-02T03:04:05+00:00', '[]', '[]')",
+        )
+        .bind(&live_remote_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO log_pages (repo_path, start_sha, against_sha, skip, limit_value, commit_shas, has_more) \
+             VALUES (?, ?, '', 0, 100, ?, 0)",
+        )
+        .bind(remote_repo)
+        .bind(&live_remote_sha)
+        .bind(format!("[\"{live_remote_sha}\"]"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let live_record = format!(
+            "{live_remote_sha}\x1fremote live\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1frefs/heads/release\x1f\x1e\n"
+        );
+        let (live_spawner, live_scripts) = batch_fake_spawner(vec![vec![
+            (0, format!("{live_remote_sha}\n").into_bytes()),
+            (0, live_record.into_bytes()),
+        ]]);
+        let live_page = commit_page_remote_with(
+            &live_spawner,
+            &pool,
+            remote_repo,
+            &target,
+            Some(live_remote_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_scripts.lock().unwrap().len(), 1);
+        assert_eq!(live_page.commits[0].refs, ["refs/heads/release"]);
+
+        let (zero_spawner, zero_scripts) = batch_fake_spawner(vec![]);
+        let live_warm = commit_page_remote_with(
+            &zero_spawner,
+            &pool,
+            remote_repo,
+            &target,
+            Some(live_remote_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zero_scripts.lock().unwrap().len(), 0);
+        assert_eq!(live_warm, live_page);
+
+        let pruned_remote_sha = "7".repeat(40);
+        sqlx::query(
+            "INSERT INTO commits (sha, subject, author, date, refs, parents) \
+             VALUES (?, 'pruned remote', 'A U Thor', '2026-01-01T00:00:00+00:00', '[]', '[]')",
+        )
+        .bind(&pruned_remote_sha)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO log_pages (repo_path, start_sha, against_sha, skip, limit_value, commit_shas, has_more) \
+             VALUES (?, ?, '', 0, 100, ?, 0)",
+        )
+        .bind(remote_repo)
+        .bind(&pruned_remote_sha)
+        .bind(format!("[\"{pruned_remote_sha}\"]"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (pruned_spawner, pruned_scripts) = batch_fake_spawner(vec![vec![
+            (128, Vec::new()),
+            (128, b"fatal: bad object\n".to_vec()),
+        ]]);
+        let remote_fallback = commit_page_remote_with(
+            &pruned_spawner,
+            &pool,
+            remote_repo,
+            &target,
+            Some(pruned_remote_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruned_scripts.lock().unwrap().len(), 1);
+        assert!(!remote_fallback.has_more);
+        assert_eq!(remote_fallback.commits.len(), 1);
+        assert_eq!(remote_fallback.commits[0].sha, pruned_remote_sha);
+        assert_eq!(remote_fallback.commits[0].subject, "pruned remote");
+        assert!(remote_fallback.commits[0].refs.is_empty());
+
+        std::fs::remove_dir_all(repo).unwrap();
     }
 }
