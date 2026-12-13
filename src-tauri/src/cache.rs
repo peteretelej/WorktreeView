@@ -9,6 +9,12 @@ use std::collections::HashMap;
 // `carry_repo_path` propagates, because it runs inside startup
 // normalization, which owns the error contract.
 
+pub(crate) struct CachedLogPage {
+    pub(crate) commits: Vec<CommitInfo>,
+    pub(crate) has_more: bool,
+    pub(crate) has_refs: bool,
+}
+
 pub(crate) async fn lookup_log_page(
     pool: &SqlitePool,
     repo_path: &str,
@@ -16,7 +22,7 @@ pub(crate) async fn lookup_log_page(
     against_sha: &str,
     skip: u32,
     limit: usize,
-) -> Option<(Vec<CommitInfo>, bool)> {
+) -> Option<CachedLogPage> {
     let Some(Some(row)) = sqlx::query(
         "SELECT commit_shas, commit_refs, has_more FROM log_pages \
          WHERE repo_path = ? AND start_sha = ? AND against_sha = ? AND skip = ? AND limit_value = ?",
@@ -35,7 +41,12 @@ pub(crate) async fn lookup_log_page(
     let commit_shas: String = row.try_get("commit_shas").ok()?;
     let commit_refs_json: String = row.try_get("commit_refs").ok()?;
     let shas: Vec<String> = serde_json::from_str(&commit_shas).ok()?;
-    let commit_refs: HashMap<String, Vec<String>> = serde_json::from_str(&commit_refs_json).ok()?;
+    let has_refs = !commit_refs_json.is_empty();
+    let commit_refs: HashMap<String, Vec<String>> = if has_refs {
+        serde_json::from_str(&commit_refs_json).ok()?
+    } else {
+        HashMap::new()
+    };
     let mut commits = Vec::with_capacity(shas.len());
     for sha in &shas {
         let Some(Some(row)) =
@@ -58,7 +69,11 @@ pub(crate) async fn lookup_log_page(
             default_base_ancestor: false,
         });
     }
-    Some((commits, has_more))
+    Some(CachedLogPage {
+        commits,
+        has_more,
+        has_refs,
+    })
 }
 
 pub(crate) async fn store_log_page(
@@ -270,14 +285,15 @@ mod tests {
         )
         .await;
 
-        let (cached, has_more) = lookup_log_page(&pool, "/repo", &"a".repeat(40), "", 0, 2)
+        let cached = lookup_log_page(&pool, "/repo", &"a".repeat(40), "", 0, 2)
             .await
             .unwrap();
-        assert!(has_more);
-        assert_eq!(cached.len(), 2);
-        assert_eq!(cached[0].sha, commits[0].sha);
-        assert_eq!(cached[0].refs, ["refs/heads/main"]);
-        assert_eq!(cached[1].subject, "plain");
+        assert!(cached.has_more);
+        assert!(cached.has_refs);
+        assert_eq!(cached.commits.len(), 2);
+        assert_eq!(cached.commits[0].sha, commits[0].sha);
+        assert_eq!(cached.commits[0].refs, ["refs/heads/main"]);
+        assert_eq!(cached.commits[1].subject, "plain");
 
         let marks = lookup_marks(
             &pool,
@@ -304,7 +320,10 @@ mod tests {
 
         // Pages store payloads, not marks: an identical cached page without
         // `against` carries no ancestry flags.
-        assert!(cached.iter().all(|commit| !commit.default_base_ancestor));
+        assert!(cached
+            .commits
+            .iter()
+            .all(|commit| !commit.default_base_ancestor));
     }
 
     #[tokio::test]
@@ -317,11 +336,12 @@ mod tests {
         let reworded = [commit(&sha, "original")];
         store_log_page(&pool, "/repo", &sha, "", 0, 1, &reworded, true).await;
 
-        let (cached, has_more) = lookup_log_page(&pool, "/repo", &sha, "", 0, 1)
+        let cached = lookup_log_page(&pool, "/repo", &sha, "", 0, 1)
             .await
             .unwrap();
-        assert!(has_more);
-        assert_eq!(cached[0].subject, "original");
+        assert!(cached.has_more);
+        assert!(cached.has_refs);
+        assert_eq!(cached.commits[0].subject, "original");
     }
 
     #[tokio::test]
@@ -338,14 +358,19 @@ mod tests {
         store_log_page(&pool, "/repo-a", &sha, "", 0, 1, &[commit_a], false).await;
         store_log_page(&pool, "/repo-b", &sha, "", 0, 1, &[commit_b], false).await;
 
-        let (cached_a, _) = lookup_log_page(&pool, "/repo-a", &sha, "", 0, 1)
+        let cached_a = lookup_log_page(&pool, "/repo-a", &sha, "", 0, 1)
             .await
             .unwrap();
-        let (cached_b, _) = lookup_log_page(&pool, "/repo-b", &sha, "", 0, 1)
+        let cached_b = lookup_log_page(&pool, "/repo-b", &sha, "", 0, 1)
             .await
             .unwrap();
-        assert_eq!(cached_a[0].refs, ["refs/heads/main", "tag: refs/tags/v1"]);
-        assert_eq!(cached_b[0].refs, ["refs/heads/release"]);
+        assert!(cached_a.has_refs);
+        assert!(cached_b.has_refs);
+        assert_eq!(
+            cached_a.commits[0].refs,
+            ["refs/heads/main", "tag: refs/tags/v1"]
+        );
+        assert_eq!(cached_b.commits[0].refs, ["refs/heads/release"]);
 
         let stored_commit_refs: String =
             sqlx::query_scalar("SELECT refs FROM commits WHERE sha = ?")
@@ -428,9 +453,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored_refs, "[]");
-        let (cached, _) = lookup_log_page(&pool, "/repo", &sha, "", 0, 1)
+        let stored_page_refs: String =
+            sqlx::query_scalar("SELECT commit_refs FROM log_pages WHERE repo_path = '/repo'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_page_refs, "");
+        let cached = lookup_log_page(&pool, "/repo", &sha, "", 0, 1)
             .await
             .unwrap();
-        assert!(cached[0].refs.is_empty());
+        assert!(!cached.has_refs);
+        assert!(cached.commits[0].refs.is_empty());
     }
 }

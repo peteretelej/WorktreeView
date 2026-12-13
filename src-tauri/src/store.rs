@@ -1550,12 +1550,16 @@ mod tests {
 
         normalize_stored_paths(&pool).await.unwrap();
 
-        let (cached, has_more) = crate::cache::lookup_log_page(&pool, plain, &start_sha, "", 0, 1)
+        let cached = crate::cache::lookup_log_page(&pool, plain, &start_sha, "", 0, 1)
             .await
             .unwrap();
-        assert!(!has_more);
-        assert_eq!(cached[0].subject, "carried");
-        assert_eq!(cached[0].refs, ["refs/heads/main", "tag: refs/tags/v1"]);
+        assert!(!cached.has_more);
+        assert!(cached.has_refs);
+        assert_eq!(cached.commits[0].subject, "carried");
+        assert_eq!(
+            cached.commits[0].refs,
+            ["refs/heads/main", "tag: refs/tags/v1"]
+        );
         assert!(
             crate::cache::lookup_log_page(&pool, verbatim, &start_sha, "", 0, 1)
                 .await
