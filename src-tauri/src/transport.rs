@@ -1,6 +1,9 @@
-use crate::agents::{authenticate_token_in_pool, provision_default_token_in_pool, AgentIdentity};
+use crate::agents::{
+    authenticate_token_in_pool, is_agent_token_live_in_pool, provision_default_token_in_pool,
+    AgentIdentity,
+};
 use crate::commands::refresh_repo;
-use crate::identity::{self, verify_user_token_in_pool};
+use crate::identity::{self, is_user_token_live_in_pool, verify_user_token_in_pool};
 use crate::requests::{announce_review_in_pool, Actor as RequestActor};
 use crate::reviews::{ingest_submission_in_pool, Actor, SubmissionPayload};
 use axum::body::to_bytes;
@@ -27,10 +30,11 @@ const TRANSPORT_BODY_GUARD_BYTES: usize = 3 * 1024 * 1024;
 // Per-phase socket I/O stall limit (head read, auth, body read, response
 // write); real deliveries are single sub-3 MiB loopback requests.
 const CONNECTION_STALL_LIMIT: Duration = Duration::from_secs(30);
-// Safety ceiling for request handler execution: sits 30 s above the 300 s
-// Git fetch timeout so legitimate remote fetches do not trip the socket
-// stall limit.
-const HANDLER_TIMEOUT: Duration = Duration::from_secs(330);
+// Safety ceiling for request handler execution: sits 60 s above the 360 s
+// worst-case sequential remote refresh budget (60 s remote probe + 300 s
+// remote fetch, and above the 330 s local probe + fetch budget) so
+// legitimate refreshes do not trip the ceiling.
+const HANDLER_TIMEOUT: Duration = Duration::from_secs(420);
 
 // Bounded concurrency caps: SSE streams stay capped at half the connection
 // budget so long-lived subscribers cannot starve RPC or command-API traffic.
@@ -59,6 +63,7 @@ const SSE_IDLE_LIMIT: Duration = CONNECTION_STALL_LIMIT;
 const SSE_KEEPALIVE_PERIOD: Duration = Duration::from_secs(15);
 
 static CONFIG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const CONFIG_TMP_MAX_ATTEMPTS: usize = 32;
 
 pub(crate) const PARSE_ERROR: i32 = -32700;
 pub(crate) const INVALID_REQUEST: i32 = -32600;
@@ -332,12 +337,12 @@ fn bearer_secret(request: &Request) -> Option<String> {
 // (independent 256-bit draws), so a secret resolves to exactly one actor
 // kind. Revoked, unknown, and missing secrets all answer identically so
 // callers cannot probe which tokens exist.
-async fn authenticate(state: &TransportState, secret: Option<String>) -> Option<AuthenticatedActor> {
+async fn authenticate(state: &TransportState, secret: Option<&str>) -> Option<AuthenticatedActor> {
     let secret = secret?;
-    if let Some(identity) = authenticate_token_in_pool(&state.pool, &secret).await {
+    if let Some(identity) = authenticate_token_in_pool(&state.pool, secret).await {
         return Some(AuthenticatedActor::Agent(identity));
     }
-    verify_user_token_in_pool(&state.pool, &secret)
+    verify_user_token_in_pool(&state.pool, secret)
         .await
         .map(AuthenticatedActor::Human)
 }
@@ -367,7 +372,7 @@ fn unauthorized_response() -> Response {
 async fn authorize_request(
     state: &TransportState,
     path: &str,
-    secret: Option<String>,
+    secret: Option<&str>,
 ) -> Result<AuthenticatedActor, Response> {
     let Some(actor) = authenticate(state, secret).await else {
         // The presented secret is never logged, only the miss. Each
@@ -396,6 +401,45 @@ async fn authorize_request(
         return Err(unauthorized_response());
     }
     Ok(actor)
+}
+
+// Re-checks token liveness after reading a request body without recording a
+// second last_used_at write, closing the revocation TOCTOU window during
+// slow body transmission.
+async fn verify_actor_live(
+    state: &TransportState,
+    path: &str,
+    actor: &AuthenticatedActor,
+    secret: Option<&str>,
+) -> Result<(), Box<Response>> {
+    let live = match actor {
+        AuthenticatedActor::Agent(identity) => {
+            is_agent_token_live_in_pool(&state.pool, identity.token_id).await
+        }
+        AuthenticatedActor::Human(_) => match secret {
+            Some(secret) => is_user_token_live_in_pool(&state.pool, secret).await,
+            None => false,
+        },
+    };
+    if live {
+        return Ok(());
+    }
+    log::warn!("endpoint rejected a revoked or deleted token after body read on {}", path);
+    if path.starts_with("/api/") {
+        return Err(Box::new(crate::dispatch::unauthorized(
+            "Missing, wrong, or deleted bearer token.",
+        )));
+    }
+    Err(Box::new(unauthorized_response()))
+}
+
+fn too_large_response() -> Response {
+    rpc_error(
+        &Value::Null,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        REQUEST_TOO_LARGE,
+        format!("The request body exceeds the {TRANSPORT_BODY_GUARD_BYTES} byte guard."),
+    )
 }
 
 async fn handle_authenticated(
@@ -455,7 +499,7 @@ pub(crate) async fn handle(State(state): State<TransportState>, request: Request
     // borrow of a request may cross an await.
     let secret = bearer_secret(&request);
     let path = request.uri().path().to_string();
-    let actor = match authorize_request(&state, &path, secret).await {
+    let actor = match authorize_request(&state, &path, secret.as_deref()).await {
         Ok(actor) => actor,
         Err(response) => return response,
     };
@@ -761,16 +805,27 @@ fn remove_endpoint_config_if_owned(path: &Path, port: u16, token: &str) {
     }
 }
 
-fn write_endpoint_config(path: &Path, port: u16, token: &str) -> Result<(), String> {
-    use std::io::Write;
-    let payload = serde_json::to_vec(&EndpointDiscovery { port, token: token.to_string() })
-        .map_err(|error| format!("Could not serialize the endpoint config file: {error}"))?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent.join(format!(
-        "config.json.{}.{}.tmp",
-        std::process::id(),
-        CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+fn random_tmp_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let mut hex = String::with_capacity(16);
+        for byte in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        return hex;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}")
+}
+
+fn open_unique_config_tmp(
+    parent: &Path,
+    mut make_name: impl FnMut() -> String,
+) -> Result<(PathBuf, std::fs::File), String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -778,9 +833,30 @@ fn write_endpoint_config(path: &Path, port: u16, token: &str) -> Result<(), Stri
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|error| format!("Could not write the endpoint config file: {error}"))?;
+    for _ in 0..CONFIG_TMP_MAX_ATTEMPTS {
+        let tmp_path = parent.join(make_name());
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("Could not write the endpoint config file: {error}"));
+            }
+        }
+    }
+    Err("Could not write the endpoint config file: too many temporary file collisions".into())
+}
+
+fn write_endpoint_config(path: &Path, port: u16, token: &str) -> Result<(), String> {
+    use std::io::Write;
+    let payload = serde_json::to_vec(&EndpointDiscovery { port, token: token.to_string() })
+        .map_err(|error| format!("Could not serialize the endpoint config file: {error}"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let (tmp_path, mut file) = open_unique_config_tmp(parent, || {
+        let seq = CONFIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = random_tmp_suffix();
+        format!("config.json.{pid}.{seq}.{nonce}.tmp")
+    })?;
     if let Err(error) = file.write_all(&payload) {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
@@ -804,6 +880,7 @@ fn status_reason(code: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Content Too Large",
+        417 => "Expectation Failed",
         501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "",
@@ -918,7 +995,51 @@ enum BodyReadError {
     Io,
 }
 
-fn parse_body_framing(headers: &[httparse::Header<'_>]) -> Result<BodyFraming, FramingError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectHeader {
+    None,
+    Continue,
+    Unsupported,
+}
+
+fn parse_expect_header(version: Option<u8>, headers: &[httparse::Header<'_>]) -> ExpectHeader {
+    if version != Some(1) {
+        return ExpectHeader::None;
+    }
+    let mut saw_header = false;
+    let mut saw_token = false;
+    for header in headers {
+        if !header.name.eq_ignore_ascii_case("expect") {
+            continue;
+        }
+        saw_header = true;
+        let Ok(value) = std::str::from_utf8(header.value) else {
+            return ExpectHeader::Unsupported;
+        };
+        for token in value.split(',') {
+            let trimmed = token.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            saw_token = true;
+            if !trimmed.eq_ignore_ascii_case("100-continue") {
+                return ExpectHeader::Unsupported;
+            }
+        }
+    }
+    if !saw_header {
+        ExpectHeader::None
+    } else if saw_token {
+        ExpectHeader::Continue
+    } else {
+        ExpectHeader::Unsupported
+    }
+}
+
+fn parse_body_framing(
+    version: Option<u8>,
+    headers: &[httparse::Header<'_>],
+) -> Result<BodyFraming, FramingError> {
     let mut transfer_encodings: Vec<&str> = Vec::new();
     let mut content_lengths: Vec<&str> = Vec::new();
     for header in headers {
@@ -938,6 +1059,9 @@ fn parse_body_framing(headers: &[httparse::Header<'_>]) -> Result<BodyFraming, F
         ));
     }
     if !transfer_encodings.is_empty() {
+        if version != Some(1) {
+            return Err(FramingError::BadRequest("Transfer-Encoding requires HTTP/1.1."));
+        }
         let mut codings: Vec<String> = Vec::new();
         for value in transfer_encodings {
             for item in value.split(',') {
@@ -1002,6 +1126,7 @@ struct RequestHead {
     origin: Option<String>,
     bearer_secret: Option<String>,
     framing: Result<BodyFraming, FramingError>,
+    expect: ExpectHeader,
 }
 
 // Reads the socket until a complete HTTP/1.1 head is buffered and parsed;
@@ -1034,8 +1159,15 @@ async fn read_request_head_full(
         .and_then(|header| std::str::from_utf8(header.value).ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_string);
-    let framing = parse_body_framing(parsed.headers);
-    Ok(RequestHead { buffer, head_len, method, path, origin, bearer_secret, framing })
+    let framing = parse_body_framing(parsed.version, parsed.headers);
+    let expect = parse_expect_header(parsed.version, parsed.headers);
+    Ok(RequestHead { buffer, head_len, method, path, origin, bearer_secret, framing, expect })
+}
+
+async fn write_continue(stream: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    stream.flush().await
 }
 
 async fn read_fixed_body(
@@ -1279,7 +1411,7 @@ async fn serve_connection(
     };
     let actor = match tokio::time::timeout(
         CONNECTION_STALL_LIMIT,
-        authorize_request(&state, &path, head.bearer_secret),
+        authorize_request(&state, &path, head.bearer_secret.as_deref()),
     )
     .await
     {
@@ -1298,6 +1430,48 @@ async fn serve_connection(
         }
         Err(_) => return,
     };
+    if matches!(framing, BodyFraming::ContentLength(len) if len > TRANSPORT_BODY_GUARD_BYTES) {
+        let response = with_webview_cors(too_large_response(), cors_origin);
+        let _ = tokio::time::timeout(
+            CONNECTION_STALL_LIMIT,
+            write_response(&mut stream, response, RESPONSE_BODY_LIMIT),
+        )
+        .await;
+        return;
+    }
+    match head.expect {
+        ExpectHeader::Unsupported => {
+            let response = with_webview_cors(
+                plain_error_response(
+                    StatusCode::EXPECTATION_FAILED,
+                    "Unsupported Expect header.",
+                ),
+                cors_origin,
+            );
+            let _ = tokio::time::timeout(
+                CONNECTION_STALL_LIMIT,
+                write_response(&mut stream, response, RESPONSE_BODY_LIMIT),
+            )
+            .await;
+            return;
+        }
+        ExpectHeader::Continue => {
+            let needs_continue = match framing {
+                BodyFraming::Empty => false,
+                BodyFraming::ContentLength(len) => len > 0 && head.buffer.len() == head.head_len,
+                BodyFraming::Chunked => head.buffer.len() == head.head_len,
+            };
+            if needs_continue
+                && !matches!(
+                    tokio::time::timeout(CONNECTION_STALL_LIMIT, write_continue(&mut stream)).await,
+                    Ok(Ok(()))
+                )
+            {
+                return;
+            }
+        }
+        ExpectHeader::None => {}
+    }
     let body = match tokio::time::timeout(CONNECTION_STALL_LIMIT, async {
         match framing {
             BodyFraming::Empty => Ok(Vec::new()),
@@ -1314,17 +1488,7 @@ async fn serve_connection(
     {
         Ok(Ok(body)) => body,
         Ok(Err(BodyReadError::TooLarge)) => {
-            let response = with_webview_cors(
-                rpc_error(
-                    &Value::Null,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    REQUEST_TOO_LARGE,
-                    format!(
-                        "The request body exceeds the {TRANSPORT_BODY_GUARD_BYTES} byte guard."
-                    ),
-                ),
-                cors_origin,
-            );
+            let response = with_webview_cors(too_large_response(), cors_origin);
             let _ = tokio::time::timeout(
                 CONNECTION_STALL_LIMIT,
                 write_response(&mut stream, response, RESPONSE_BODY_LIMIT),
@@ -1346,6 +1510,29 @@ async fn serve_connection(
         }
         Ok(Err(BodyReadError::Io)) | Err(_) => return,
     };
+    if framing != BodyFraming::Empty {
+        match tokio::time::timeout(
+            CONNECTION_STALL_LIMIT,
+            verify_actor_live(&state, &path, &actor, head.bearer_secret.as_deref()),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(response)) => {
+                let _ = tokio::time::timeout(
+                    CONNECTION_STALL_LIMIT,
+                    write_response(
+                        &mut stream,
+                        with_webview_cors(*response, cors_origin),
+                        RESPONSE_BODY_LIMIT,
+                    ),
+                )
+                .await;
+                return;
+            }
+            Err(_) => return,
+        }
+    }
     let response = match tokio::time::timeout(
         HANDLER_TIMEOUT,
         handle_authenticated(state, &path, actor, &body),
@@ -1379,7 +1566,12 @@ async fn stream_events(
     cors_origin: Option<&str>,
     sse_permits: &Arc<Semaphore>,
 ) {
-    match tokio::time::timeout(CONNECTION_STALL_LIMIT, authenticate(state, bearer_secret)).await {
+    match tokio::time::timeout(
+        CONNECTION_STALL_LIMIT,
+        authenticate(state, bearer_secret.as_deref()),
+    )
+    .await
+    {
         Ok(Some(_)) => {}
         Ok(None) => {
             // The presented secret is never logged, only the miss.
@@ -3259,6 +3451,20 @@ mod tests {
             rpc.starts_with("HTTP/1.1 200 OK"),
             "RPC should not be starved by 64 SSE streams: {rpc}"
         );
+        let parsed: Value = serde_json::from_str(
+            rpc.split("\r\n\r\n")
+                .nth(1)
+                .expect("RPC response should contain a JSON body"),
+        )
+        .unwrap();
+        assert!(
+            parsed.get("error").is_none(),
+            "expected JSON-RPC success without error, got: {parsed}"
+        );
+        assert!(
+            parsed["result"]["submission_id"].as_i64().unwrap_or(0) > 0,
+            "expected positive submission_id, got: {parsed}"
+        );
 
         drop(held_streams);
         handle.stop();
@@ -3565,9 +3771,10 @@ mod tests {
 
     #[test]
     fn handler_timeout_exceeds_fetch_timeout_and_stall_limit() {
-        assert!(HANDLER_TIMEOUT > crate::git::FETCH_TIMEOUT);
+        assert!(HANDLER_TIMEOUT > crate::git::GIT_TIMEOUT + crate::git::FETCH_TIMEOUT);
+        assert!(HANDLER_TIMEOUT > crate::git::REMOTE_TIMEOUT + crate::git::REMOTE_FETCH_TIMEOUT);
         assert!(HANDLER_TIMEOUT > CONNECTION_STALL_LIMIT);
-        assert_eq!(HANDLER_TIMEOUT, Duration::from_secs(330));
+        assert_eq!(HANDLER_TIMEOUT, Duration::from_secs(420));
         assert_eq!(CONNECTION_STALL_LIMIT, Duration::from_secs(30));
     }
 
@@ -3658,5 +3865,386 @@ mod tests {
             skill_dir: String::new(),
         };
         assert_eq!(tray_status_line(&status), "Agent API at [::1]:9890");
+    }
+
+    #[test]
+    fn write_endpoint_config_handles_existing_tmp_and_retries_collisions() {
+        let dir = crate::testutil::test_path("transport-config-tmp-collision");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = endpoint_config_path(&dir);
+        let pid = std::process::id();
+        let next_counter = CONFIG_TMP_COUNTER.load(Ordering::Relaxed);
+
+        // Pre-create orphan temp files at counter 0 and at the current counter.
+        let orphan_zero = dir.join(format!("config.json.{pid}.0.tmp"));
+        let orphan_next = dir.join(format!("config.json.{pid}.{next_counter}.tmp"));
+        std::fs::write(&orphan_zero, b"stale-0").unwrap();
+        std::fs::write(&orphan_next, b"stale-next").unwrap();
+
+        write_endpoint_config(&path, 45125, "tok-fresh").unwrap();
+        let parsed: EndpointDiscovery =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed, EndpointDiscovery { port: 45125, token: "tok-fresh".into() });
+        assert_eq!(std::fs::read(&orphan_zero).unwrap(), b"stale-0");
+        assert_eq!(std::fs::read(&orphan_next).unwrap(), b"stale-next");
+
+        // Exercise AlreadyExists retry loop directly with deterministic colliding names.
+        let c1 = dir.join("collide-1.tmp");
+        let c2 = dir.join("collide-2.tmp");
+        std::fs::write(&c1, b"preexisting-1").unwrap();
+        std::fs::write(&c2, b"preexisting-2").unwrap();
+        let mut attempt = 0usize;
+        let (created_path, file) = open_unique_config_tmp(&dir, || {
+            attempt += 1;
+            format!("collide-{attempt}.tmp")
+        })
+        .unwrap();
+        drop(file);
+        assert_eq!(attempt, 3);
+        assert_eq!(created_path, dir.join("collide-3.tmp"));
+        assert_eq!(std::fs::read(&c1).unwrap(), b"preexisting-1");
+        assert_eq!(std::fs::read(&c2).unwrap(), b"preexisting-2");
+
+        // Exhausting all retry attempts returns an error instead of looping forever.
+        let exhausted = open_unique_config_tmp(&dir, || "collide-1.tmp".to_string());
+        assert!(exhausted.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http10_rejects_transfer_encoding_and_allows_content_length() {
+        let pool = test_pool().await;
+        seed_repo(&pool, "/demo").await;
+        let dir = crate::testutil::test_path("transport-http10-framing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = start(
+            pool,
+            test_deps(&dir, Arc::new(|_| {}), noop_refreshes(), noop_comment_changes()),
+            test_config(0),
+            McpStatusHandle::for_config(&test_config(0)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let discovery: EndpointDiscovery =
+            serde_json::from_slice(&std::fs::read(endpoint_config_path(&dir)).unwrap()).unwrap();
+
+        for te in ["chunked", "gzip"] {
+            let resp = send_raw_bytes_over_socket(
+                discovery.port,
+                format!(
+                    "POST / HTTP/1.0\r\nhost: 127.0.0.1\r\nauthorization: Bearer {}\r\ntransfer-encoding: {te}\r\n\r\n0\r\n\r\n",
+                    discovery.token
+                )
+                .into_bytes(),
+            )
+            .join()
+            .unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 for HTTP/1.0 Transfer-Encoding: {te}, got: {resp}"
+            );
+        }
+
+        let body = rpc_body(json!(9), "post_review", review_params("/demo"));
+        let ok = send_raw_bytes_over_socket(
+            discovery.port,
+            format!(
+                "POST / HTTP/1.0\r\nhost: 127.0.0.1\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                discovery.token,
+                body.len(),
+                body
+            )
+            .into_bytes(),
+        )
+        .join()
+        .unwrap();
+        assert!(
+            ok.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for HTTP/1.0 fixed-length POST, got: {ok}"
+        );
+        let parsed: Value =
+            serde_json::from_str(ok.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(parsed["result"]["submission_id"].as_i64().unwrap() > 0);
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expect_100_continue_handshake_and_refusals() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let pool = test_pool().await;
+        seed_repo(&pool, "/demo").await;
+        let dir = crate::testutil::test_path("transport-expect-100");
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = start(
+            pool,
+            test_deps(&dir, Arc::new(|_| {}), noop_refreshes(), noop_comment_changes()),
+            test_config(0),
+            McpStatusHandle::for_config(&test_config(0)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let discovery: EndpointDiscovery =
+            serde_json::from_slice(&std::fs::read(endpoint_config_path(&dir)).unwrap()).unwrap();
+
+        // Valid authenticated HTTP/1.1 Expect: 100-Continue receives interim 100 Continue,
+        // then completes the POST after sending the body.
+        let body = rpc_body(json!(11), "post_review", review_params("/demo"));
+        let port = discovery.port;
+        let token = discovery.token.clone();
+        let body_clone = body.clone();
+        let (interim, final_resp) = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = format!(
+                "POST / HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\nexpect: 100-Continue\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body_clone.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut interim = Vec::new();
+            let mut buf = [0u8; 256];
+            while !interim.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "socket closed before 100 Continue");
+                interim.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(body_clone.as_bytes()).unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).unwrap();
+            (
+                String::from_utf8_lossy(&interim).into_owned(),
+                String::from_utf8_lossy(&rest).into_owned(),
+            )
+        })
+        .join()
+        .unwrap();
+        assert_eq!(interim, "HTTP/1.1 100 Continue\r\n\r\n");
+        assert!(
+            final_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK after 100 Continue, got: {final_resp}"
+        );
+        let parsed: Value =
+            serde_json::from_str(final_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(parsed["result"]["submission_id"].as_i64().unwrap() > 0);
+
+        // Unauthenticated Expect: 100-continue gets 401 directly without 100 Continue.
+        let unauth = send_raw_bytes_over_socket(
+            discovery.port,
+            b"POST / HTTP/1.1\r\nhost: 127.0.0.1\r\nexpect: 100-continue\r\ncontent-length: 100\r\nconnection: close\r\n\r\n".to_vec(),
+        )
+        .join()
+        .unwrap();
+        assert!(
+            unauth.starts_with("HTTP/1.1 401 Unauthorized"),
+            "expected 401 without 100 Continue, got: {unauth}"
+        );
+        assert!(!unauth.contains("100 Continue"), "must not send 100 Continue on 401: {unauth}");
+
+        // Oversized Content-Length with Expect: 100-continue gets 413 without 100 Continue.
+        let too_large = send_raw_bytes_over_socket(
+            discovery.port,
+            format!(
+                "POST / HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer {}\r\nexpect: 100-continue\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                discovery.token,
+                TRANSPORT_BODY_GUARD_BYTES + 1
+            )
+            .into_bytes(),
+        )
+        .join()
+        .unwrap();
+        assert!(
+            too_large.starts_with("HTTP/1.1 413 Content Too Large"),
+            "expected 413 without 100 Continue, got: {too_large}"
+        );
+        assert!(
+            !too_large.contains("100 Continue"),
+            "must not send 100 Continue on 413: {too_large}"
+        );
+
+        // Unsupported Expect value returns 417 Expectation Failed.
+        let unsupported = send_raw_bytes_over_socket(
+            discovery.port,
+            format!(
+                "POST / HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer {}\r\nexpect: unsupported-token\r\ncontent-length: 2\r\nconnection: close\r\n\r\n",
+                discovery.token
+            )
+            .into_bytes(),
+        )
+        .join()
+        .unwrap();
+        assert!(
+            unsupported.starts_with("HTTP/1.1 417 Expectation Failed"),
+            "expected 417 for unsupported Expect, got: {unsupported}"
+        );
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn token_revoked_or_deleted_mid_body_fails_closed_with_401() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let pool = test_pool().await;
+        seed_repo(&pool, "/demo").await;
+        sqlx::query("CREATE TABLE auth_updates (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER count_auth_updates AFTER UPDATE OF last_used_at ON agent_tokens \
+             BEGIN INSERT INTO auth_updates (id) VALUES (NULL); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let agent = crate::agents::create_agent_token_in_pool(&pool, "ephemeral-agent")
+            .await
+            .unwrap();
+        let admin = crate::identity::create_first_admin_in_pool(&pool, "ops")
+            .await
+            .unwrap();
+        let second_human_token =
+            crate::identity::create_user_token_in_pool(&pool, admin.user.id)
+                .await
+                .unwrap();
+
+        let dir = crate::testutil::test_path("transport-mid-body-revoke");
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = start(
+            pool.clone(),
+            test_deps(&dir, Arc::new(|_| {}), noop_refreshes(), noop_comment_changes()),
+            test_config(0),
+            McpStatusHandle::for_config(&test_config(0)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let port = handle_local_port(&dir);
+
+        // 1. Agent token revoked mid-body on POST / must fail closed with 401,
+        // commit no submission, and bump last_used_at only once.
+        let body = rpc_body(json!(77), "post_review", review_params("/demo"));
+        let (part1, part2) = body.split_at(body.len() / 2);
+        let head_and_part1 = format!(
+            "POST / HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            agent.secret,
+            body.len(),
+            part1
+        );
+        let part2_bytes = part2.as_bytes().to_vec();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let agent_thread = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(head_and_part1.as_bytes()).unwrap();
+            release_rx.recv().unwrap();
+            stream.write_all(&part2_bytes).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        });
+
+        // Wait until pre-body auth has run (last_used_at set on the fresh token).
+        let mut saw_auth = false;
+        for _ in 0..400 {
+            let last_used: Option<i64> =
+                sqlx::query_scalar("SELECT last_used_at FROM agent_tokens WHERE id = ?")
+                    .bind(agent.token.id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if last_used.is_some() {
+                saw_auth = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_auth, "timed out waiting for pre-body agent auth");
+
+        // Revoke the agent token while the server is blocked reading the body.
+        sqlx::query("UPDATE agent_tokens SET revoked_at = 1 WHERE id = ?")
+            .bind(agent.token.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        release_tx.send(()).unwrap();
+        let agent_resp = agent_thread.join().unwrap();
+        assert!(
+            agent_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+            "expected 401 when agent token revoked mid-body, got: {agent_resp}"
+        );
+        assert!(agent_resp.contains("-32001"), "expected -32001 body: {agent_resp}");
+        let submissions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM submissions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(submissions, 0, "revoked token must not commit submission");
+        let updates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(updates, 1, "post-body liveness check must not write last_used_at again");
+
+        // 2. Human token deleted mid-body on POST /api/list_repos must fail closed
+        // with 401 and webview CORS.
+        let human_body = "{}";
+        let head_and_part1 = format!(
+            "POST /api/list_repos HTTP/1.1\r\nhost: 127.0.0.1\r\norigin: tauri://localhost\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{{",
+            second_human_token.secret,
+            human_body.len()
+        );
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let human_thread = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(head_and_part1.as_bytes()).unwrap();
+            release_rx.recv().unwrap();
+            stream.write_all(b"}").unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        });
+
+        let mut saw_human_auth = false;
+        for _ in 0..400 {
+            let last_used: Option<i64> =
+                sqlx::query_scalar("SELECT last_used_at FROM user_tokens WHERE id = ?")
+                    .bind(second_human_token.token.id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if last_used.is_some() {
+                saw_human_auth = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_human_auth, "timed out waiting for pre-body human auth");
+
+        crate::identity::delete_user_token_in_pool(&pool, second_human_token.token.id)
+            .await
+            .unwrap();
+        release_tx.send(()).unwrap();
+        let human_resp = human_thread.join().unwrap();
+        assert!(
+            human_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+            "expected 401 when human token deleted mid-body, got: {human_resp}"
+        );
+        assert!(
+            human_resp.contains("access-control-allow-origin: tauri://localhost"),
+            "expected webview CORS on mid-body 401: {human_resp}"
+        );
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -35,7 +35,8 @@ worktreeview-server serve [--home <dir>] [--bind <addr:port>]
 
 `--bind` defaults to `127.0.0.1:9890`, one port above the desktop's
 9888, so a desktop app and a server coexist on one host; bracketed IPv6
-literals such as `--bind [::1]:9890` are also accepted. A bind failure
+literals such as `--bind '[::1]:9890'` (quoted so shells like zsh do
+not glob-expand `[...]`) are also accepted. A bind failure
 is fatal for the server: the reason lands on stderr and the process
 exits nonzero, with no config file and no default token left behind for
 a dead endpoint. An unexpected listener exit after startup likewise logs
@@ -44,7 +45,11 @@ restart policies restart the process. On a successful bind the server provisions
 agent token and writes `config.json` `{port, token}` into the server
 home; the file is rewritten at every start, and agents discover the
 server exactly as [connect-an-agent.md](connect-an-agent.md) describes,
-reading that file. A stale `config.json` after an unclean stop is
+reading that file. Because `config.json` does not store a host, a
+listener bound to IPv6 loopback (such as `--bind '[::1]:9890'`) requires
+clients to use the explicit bracketed URL form (`http://[::1]:9890/mcp`
+for MCP and `http://[::1]:9890/` for submissions) instead of relying on
+`127.0.0.1`. A stale `config.json` after an unclean stop is
 survivable: the next start overwrites it, and clients re-read on
 refusal.
 
@@ -148,10 +153,11 @@ server {
     server_name reviews.example.com;
 
     location / {
+        client_max_body_size 3m; # match the 3 MiB transport guard (nginx defaults to 1m)
         proxy_pass http://127.0.0.1:9890;
         proxy_http_version 1.1;
-        proxy_buffering off;   # /events streams; buffering delays it
-        proxy_read_timeout 1h; # keep idle event streams alive
+        proxy_buffering off;     # /events streams; buffering delays it
+        proxy_read_timeout 1h;   # keep idle event streams alive
     }
 }
 ```

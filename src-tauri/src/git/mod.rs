@@ -15,12 +15,14 @@ pub(crate) use exec::{
     MAX_OUTPUT,
 };
 #[cfg(test)]
-pub(crate) use exec::{read_bounded, spawn_counted, FETCH_TIMEOUT};
+pub(crate) use exec::{read_bounded, spawn_counted, FETCH_TIMEOUT, GIT_TIMEOUT};
 #[cfg(test)]
 pub(crate) use remote::tests::{
     batch_fake_spawner, batch_fake_spawner_with_per_invocation_stderr,
     batch_fake_spawner_with_stderr, hybrid_fake_spawner,
 };
+#[cfg(test)]
+pub(crate) use remote::{REMOTE_FETCH_TIMEOUT, REMOTE_TIMEOUT};
 pub(crate) use filters::{
     configured_filter_names, filter_override_args, parse_applicable_filter_paths,
     parse_configured_filter_names, reject_applicable_filters, unsupported_filter_error,

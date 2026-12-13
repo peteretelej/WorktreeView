@@ -16,7 +16,7 @@ use tokio::time::{timeout, Duration};
 // Azure DevOps clones carry thousands of remote branches, and cold-cache
 // probes on such repositories can legitimately run for tens of seconds.
 pub(crate) const MAX_OUTPUT: usize = 16 * 1024 * 1024;
-const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 // Fetch crosses the network; slow remotes must not trip the local probe
 // budget, and the child stays kill_on_drop so cancellation still works. A
 // fetch --all over thousands of remote refs takes minutes on slow links.

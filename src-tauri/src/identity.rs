@@ -312,6 +312,22 @@ pub(crate) async fn verify_user_token_in_pool(pool: &SqlitePool, secret: &str) -
     })
 }
 
+// Read-only liveness check used after body receipt so a user or token deleted
+// mid-request fails closed without recording a second last_used_at write.
+pub(crate) async fn is_user_token_live_in_pool(pool: &SqlitePool, secret: &str) -> bool {
+    let hash = hash_secret(secret);
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM user_tokens JOIN users ON users.id = user_tokens.user_id \
+         WHERE user_tokens.token_hash = ?",
+    )
+    .bind(hash)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 // Revokes one token without touching the account: a leaked token is
 // dropped while the user's other tokens (and the account) survive.
 pub(crate) async fn delete_user_token_in_pool(

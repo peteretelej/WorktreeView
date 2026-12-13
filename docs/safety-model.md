@@ -231,7 +231,7 @@ for every caller on every face.
 - Transport limits apply to every face alike: bearer authentication runs
   before reading request bodies, total concurrency is capped (128
   connections, 64 SSE streams), heads and bodies are bounded, each I/O
-  phase carries a 30 s stall limit alongside a 330 s handler execution
+  phase carries a 30 s stall limit alongside a 420 s handler execution
   ceiling, and refusals are identical for missing, wrong, and revoked
   tokens so callers cannot probe which tokens exist.
 - The desktop client is also an outbound network client of user-configured
