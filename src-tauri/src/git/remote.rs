@@ -1,5 +1,6 @@
 use super::exec::{
-    git_execution_error, is_not_a_repository_diagnostic, read_bounded, AbortOnDrop,
+    git_execution_error, is_not_a_repository_diagnostic, raw_git_execution_error, read_bounded,
+    AbortOnDrop,
 };
 use super::parse::{parse_framed_output, FragmentOutput};
 use super::validate::validate_posix_file;
@@ -8,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
@@ -46,6 +47,11 @@ impl RemoteTarget {
         let port = port.filter(|port| *port != DEFAULT_PORT);
         let path = path.trim();
         validate_path(path)?;
+        if port.is_some() && !path.starts_with('/') && path != "~" && !path.starts_with("~/") {
+            return Err(malformed(
+                "A non-default SSH port requires an absolute path or '~/...' home path.",
+            ));
+        }
         Ok(Self {
             user: user.map(str::to_string),
             host: host.to_string(),
@@ -77,6 +83,11 @@ impl RemoteTarget {
             return Err(malformed("The ssh URL needs a path after the host."));
         };
         let (authority, path) = rest.split_at(slash);
+        let path = if path.starts_with("/~") {
+            &path[1..]
+        } else {
+            path
+        };
         let (user, hostport) = match authority.split_once('@') {
             Some((user, hostport)) => (Some(user), hostport),
             None => (None, authority),
@@ -106,11 +117,16 @@ impl RemoteTarget {
     pub(crate) fn identity(&self) -> String {
         let host = &self.host;
         let path = &self.path;
+        let slash = if path == "~" || path.starts_with("~/") {
+            "/"
+        } else {
+            ""
+        };
         match (self.user.as_deref(), self.port) {
             (Some(user), None) => format!("{user}@{host}:{path}"),
             (None, None) => format!("{host}:{path}"),
-            (Some(user), Some(port)) => format!("ssh://{user}@{host}:{port}{path}"),
-            (None, Some(port)) => format!("ssh://{host}:{port}{path}"),
+            (Some(user), Some(port)) => format!("ssh://{user}@{host}:{port}{slash}{path}"),
+            (None, Some(port)) => format!("ssh://{host}:{port}{slash}{path}"),
         }
     }
 
@@ -155,10 +171,24 @@ fn validate_host(host: &str) -> Result<(), CommandError> {
     }
     let bracketed = host.starts_with('[');
     if bracketed || host.ends_with(']') {
-        // A bracketed IPv6 literal must be exactly [..]; colons are only
-        // allowed inside the brackets.
+        // A bracketed IPv6 literal must be exactly [addr] or [addr%zone];
+        // colons are only allowed inside the brackets.
         if !(bracketed && host.ends_with(']') && host.len() >= 3) {
             return Err(malformed("The host name is not valid."));
+        }
+        let inner = &host[1..host.len() - 1];
+        let valid_ipv6 = match inner.split_once('%') {
+            Some((addr, zone)) => {
+                !zone.is_empty()
+                    && zone
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    && addr.parse::<std::net::Ipv6Addr>().is_ok()
+            }
+            None => inner.parse::<std::net::Ipv6Addr>().is_ok(),
+        };
+        if !valid_ipv6 {
+            return Err(malformed("The IPv6 host literal is not valid."));
         }
     } else if host.contains(':') || host.contains('[') || host.contains(']') {
         return Err(malformed(
@@ -179,6 +209,9 @@ pub(crate) fn validate_path(path: &str) -> Result<(), CommandError> {
         return Err(malformed(
             "The path must be a non-empty POSIX path on the host.",
         ));
+    }
+    if path.starts_with('~') && path != "~" && !path.starts_with("~/") {
+        return Err(malformed("Only '~' and '~/...' home paths are supported."));
     }
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -245,6 +278,22 @@ pub(crate) fn shell_quote(value: &str) -> String {
     quoted
 }
 
+// Host-side repository/worktree path quoting: expands leading `~` and `~/...`
+// via `"${HOME:?}"` (failing closed if HOME is unset/empty) while keeping the
+// remainder strictly single-quoted.
+pub(crate) fn shell_quote_path(value: &str) -> String {
+    if value == "~" {
+        return "\"${HOME:?}\"".to_string();
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        if rest.is_empty() {
+            return "\"${HOME:?}\"".to_string();
+        }
+        return format!("\"${{HOME:?}}\"/{}", shell_quote(rest));
+    }
+    shell_quote(value)
+}
+
 // Sentinel output framing: one ssh invocation can carry several commands.
 // Each allowlisted fragment rides in a subshell (so its own `exit` cannot
 // end the batch) between two nonce sentinel lines, and the closing line
@@ -285,12 +334,18 @@ fn allowlisted(args: &[String]) -> Result<(), CommandError> {
     match subcommand.as_str() {
         "rev-parse" => flags(
             rest,
-            &["--is-inside-work-tree", "--verify", "--quiet"],
+            &[
+                "--is-inside-work-tree",
+                "--show-toplevel",
+                "--verify",
+                "--quiet",
+                "--symbolic-full-name",
+            ],
             &[],
         ),
         "log" => flags(
             rest,
-            &["-1", "--decorate=full"],
+            &["-1", "--decorate=full", "--"],
             &["--skip=", "--max-count=", "--format="],
         ),
         "diff" => {
@@ -494,20 +549,78 @@ pub(crate) fn git_command_string(
     if machine_parsed {
         command.push_str("LC_ALL=C LANG=C ");
     }
+    let is_fetch = leading_globals_and_configs(args)
+        .ok()
+        .and_then(|rest| rest.first())
+        .map(String::as_str)
+        == Some("fetch");
+    if !is_fetch {
+        command.push_str("GIT_NO_LAZY_FETCH=1 ");
+    }
     command.push_str(
-        "GIT_NO_LAZY_FETCH=1 GIT_ATTR_NOSYSTEM=1 GIT_LITERAL_PATHSPECS=0 GIT_GLOB_PATHSPECS=0 GIT_NOGLOB_PATHSPECS=0 GIT_ICASE_PATHSPECS=0 git",
+        "GIT_ATTR_NOSYSTEM=1 GIT_LITERAL_PATHSPECS=0 GIT_GLOB_PATHSPECS=0 GIT_NOGLOB_PATHSPECS=0 GIT_ICASE_PATHSPECS=0 git",
     );
     for config in ["core.fsmonitor=false", "diff.autoRefreshIndex=false", "core.attributesFile="] {
         command.push_str(" -c ");
         command.push_str(&shell_quote(config));
     }
     command.push_str(" -C ");
-    command.push_str(&shell_quote(&target.path));
+    command.push_str(&shell_quote_path(&target.path));
     for arg in args {
         command.push(' ');
         command.push_str(&shell_quote(arg));
     }
     command
+}
+
+// macOS sun_path is 104 bytes and OpenSSH appends a 16-byte random suffix
+// when creating ControlPath sockets, leaving 85 bytes as a safe ceiling.
+#[cfg(any(unix, test))]
+const MAX_CONTROL_PATH_BYTES: usize = 85;
+#[cfg(any(unix, test))]
+const SOCKET_SUFFIX_BYTES: usize = 15; // "/s-" + 12 hex chars
+#[cfg(any(unix, test))]
+const MAX_CONTROL_DIR_BYTES: usize = MAX_CONTROL_PATH_BYTES - SOCKET_SUFFIX_BYTES;
+
+fn escape_control_path(path: &str) -> String {
+    path.replace('%', "%%")
+}
+
+#[cfg(any(unix, test))]
+fn valid_control_dir(dir: &str) -> bool {
+    dir.starts_with('/')
+        && !dir
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+}
+
+#[cfg(any(unix, test))]
+fn format_multiplex_socket(dir: &str, identity: &str) -> Option<String> {
+    if !valid_control_dir(dir) {
+        return None;
+    }
+    let trimmed = dir.trim_end_matches('/');
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in identity.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let candidate = format!("{trimmed}/s-{:012x}", hash & 0xffff_ffff_ffff);
+    (candidate.len() <= MAX_CONTROL_PATH_BYTES).then_some(candidate)
+}
+
+fn control_master_options_for_unix(socket: Option<&str>) -> Vec<String> {
+    let Some(socket) = socket else {
+        return Vec::new();
+    };
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={}", escape_control_path(socket)),
+        "-o".into(),
+        "ControlPersist=60".into(),
+    ]
 }
 
 // ControlMaster multiplexes connections where the platform supports it;
@@ -517,25 +630,16 @@ pub(crate) fn control_master_options(socket: Option<&str>) -> Vec<String> {
     if cfg!(windows) {
         return Vec::new();
     }
-    let Some(socket) = socket else {
-        return Vec::new();
-    };
-    vec![
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        format!("ControlPath={socket}"),
-        "-o".into(),
-        "ControlPersist=60".into(),
-    ]
+    control_master_options_for_unix(socket)
 }
 
-// Everything the spawner needs: ssh's resolved program and its explicit
-// argument array. No shell ever interpolates these.
+// Everything the spawner needs: ssh's resolved program, explicit argument
+// array, and optional stdin payload. No shell ever interpolates these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SshSpawn {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
+    pub(crate) stdin: Option<Vec<u8>>,
 }
 
 fn ssh_invocation(
@@ -543,21 +647,29 @@ fn ssh_invocation(
     program: &str,
     remote_command: &str,
     multiplex_socket: Option<&str>,
+    stdin: Option<Vec<u8>>,
 ) -> SshSpawn {
-    let mut args: Vec<String> = vec!["-o".into(), "BatchMode=yes".into()];
+    let mut args: Vec<String> = vec!["-T".into(), "-o".into(), "BatchMode=yes".into()];
     args.extend(control_master_options(multiplex_socket));
     if let Some(port) = target.port {
         args.push("-p".into());
         args.push(port.to_string());
     }
+    args.push("--".into());
+    let host = target
+        .host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&target.host);
     args.push(match &target.user {
-        Some(user) => format!("{user}@{}", target.host),
-        None => target.host.clone(),
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
     });
     args.push(remote_command.to_string());
     SshSpawn {
         program: program.to_string(),
         args,
+        stdin,
     }
 }
 
@@ -565,6 +677,7 @@ type BoxReader = Box<dyn AsyncRead + Unpin + Send>;
 type BoxWait<'a> =
     Pin<Box<dyn Future<Output = std::io::Result<std::process::ExitStatus>> + Send + 'a>>;
 type BoxKill<'a> = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>>;
+type BoxStdinWait = Pin<Box<dyn Future<Output = Result<(), CommandError>> + Send>>;
 
 // One spawned remote command. Implementations own kill-on-drop: dropping
 // the value ends the remote command.
@@ -573,6 +686,9 @@ pub(crate) trait RemoteChild: Send {
     fn stderr(&mut self) -> BoxReader;
     fn wait(&mut self) -> BoxWait<'_>;
     fn kill(&mut self) -> BoxKill<'_>;
+    fn wait_stdin(&mut self) -> BoxStdinWait {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 type BoxChild = Box<dyn RemoteChild>;
@@ -586,6 +702,7 @@ struct SshChild {
     child: tokio::process::Child,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
+    stdin_task: Option<AbortOnDrop<Result<(), CommandError>>>,
 }
 
 impl SshChild {
@@ -594,6 +711,19 @@ impl SshChild {
             stdout: child.stdout.take(),
             stderr: child.stderr.take(),
             child,
+            stdin_task: None,
+        }
+    }
+
+    fn with_stdin(
+        mut child: tokio::process::Child,
+        stdin_task: AbortOnDrop<Result<(), CommandError>>,
+    ) -> Self {
+        Self {
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            child,
+            stdin_task: Some(stdin_task),
         }
     }
 }
@@ -623,6 +753,18 @@ impl RemoteChild for SshChild {
     fn kill(&mut self) -> BoxKill<'_> {
         Box::pin(self.child.kill())
     }
+
+    fn wait_stdin(&mut self) -> BoxStdinWait {
+        let task = self.stdin_task.take();
+        Box::pin(async move {
+            match task {
+                Some(task) => task.join().await.map_err(|_| {
+                    CommandError::new("remote_execution", "The remote stdin task failed.")
+                })?,
+                None => Ok(()),
+            }
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -645,17 +787,53 @@ fn process_spawner_impl() -> Spawner {
                     let mut command = Command::new(&spawn.program);
                     command
                         .args(&spawn.args)
-                        .stdin(Stdio::null())
+                        .stdin(if spawn.stdin.is_some() {
+                            Stdio::piped()
+                        } else {
+                            Stdio::null()
+                        })
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .kill_on_drop(true);
                     hide_console(&mut command);
-                    let child = command.spawn().map_err(|_| {
+                    let mut child = command.spawn().map_err(|_| {
                         CommandError::new(
                             "remote_spawn",
                             "The ssh client could not be started.",
                         )
                     })?;
+                    if let Some(bytes) = spawn.stdin {
+                        let Some(mut stdin) = child.stdin.take() else {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return Err(CommandError::new(
+                                "remote_execution",
+                                "The ssh stdin pipe was unavailable.",
+                            ));
+                        };
+                        let stdin_task = AbortOnDrop::new(tokio::spawn(async move {
+                            if let Err(error) = stdin.write_all(&bytes).await {
+                                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                                    return Err(CommandError::new(
+                                        "remote_execution",
+                                        "The remote stdin could not be written.",
+                                    ));
+                                }
+                                return Ok(());
+                            }
+                            if let Err(error) = stdin.shutdown().await {
+                                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                                    return Err(CommandError::new(
+                                        "remote_execution",
+                                        "The remote stdin could not be closed.",
+                                    ));
+                                }
+                            }
+                            drop(stdin);
+                            Ok(())
+                        }));
+                        return Ok(Box::new(SshChild::with_stdin(child, stdin_task)) as BoxChild);
+                    }
                     Ok(Box::new(SshChild::new(child)) as BoxChild)
                 }) as SpawnResult
             })
@@ -713,7 +891,7 @@ async fn run_remote_git_budgeted(
 ) -> Result<(i32, Vec<u8>, Vec<u8>), CommandError> {
     allowlisted(args)?;
     let remote_command = git_command_string(target, args, machine_parsed);
-    let spawn = ssh_invocation(target, &ssh_program(), &remote_command, None);
+    let spawn = ssh_invocation(target, &ssh_program(), &remote_command, None, None);
     let child = (spawner)(spawn).await?;
     run_child(child, budget).await
 }
@@ -737,6 +915,7 @@ async fn run_child(
 ) -> Result<(i32, Vec<u8>, Vec<u8>), CommandError> {
     let stdout_task = AbortOnDrop::new(tokio::spawn(read_bounded(child.stdout())));
     let stderr_task = AbortOnDrop::new(tokio::spawn(read_bounded(child.stderr())));
+    let stdin_future = child.wait_stdin();
     let result = timeout(budget, async {
         tokio::try_join!(
             async {
@@ -745,13 +924,14 @@ async fn run_child(
                     .await
                     .map_err(|_| CommandError::new("remote_execution", "The remote command did not finish."))
             },
+            stdin_future,
             join_read(stdout_task),
             join_read(stderr_task),
         )
     })
     .await;
     match result {
-        Ok(Ok((status, stdout, stderr))) => Ok((status.code().unwrap_or(-1), stdout, stderr)),
+        Ok(Ok((status, (), stdout, stderr))) => Ok((status.code().unwrap_or(-1), stdout, stderr)),
         Ok(Err(error)) => {
             kill_and_reap(child.as_mut()).await;
             Err(error)
@@ -767,35 +947,129 @@ async fn run_child(
     }
 }
 
-// Stable per-target socket path so ControlMaster=auto multiplexes the
-// app's invocations on platforms that support it; the option builder
-// drops it on Windows, where every batch runs one-shot.
-fn multiplex_socket(target: &RemoteTarget) -> Option<String> {
-    if cfg!(windows) {
+#[cfg(unix)]
+fn ensure_private_subdir(parent: &std::path::Path, child_name: &str) -> Option<std::path::PathBuf> {
+    use std::fs::{DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    if !parent.is_absolute() {
         return None;
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in target.identity().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let parent_str = parent.to_str()?;
+    let normalized_parent = if parent_str == "/" {
+        Path::new("/")
+    } else {
+        let trimmed = parent_str.trim_end_matches('/');
+        if trimmed.is_empty() {
+            Path::new("/")
+        } else {
+            Path::new(trimmed)
+        }
+    };
+    let parent_meta = std::fs::symlink_metadata(normalized_parent).ok()?;
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || (parent_meta.mode() & 0o077) != 0
+    {
+        return None;
     }
-    Some(
-        std::env::temp_dir()
-            .join(format!("worktreeview-ssh-{hash:016x}.sock"))
-            .to_string_lossy()
-            .into_owned(),
-    )
+    let dir = normalized_parent.join(child_name);
+    let dir_str = dir.to_str()?;
+    if !valid_control_dir(dir_str) || dir_str.len() > MAX_CONTROL_DIR_BYTES {
+        return None;
+    }
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(&dir) {
+        Ok(()) => {
+            if std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).is_ok() {
+                Some(dir)
+            } else {
+                let _ = std::fs::remove_dir(&dir);
+                None
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+            if !dir_meta.file_type().is_symlink()
+                && dir_meta.is_dir()
+                && (dir_meta.mode() & 0o077) == 0
+                && dir_meta.uid() == parent_meta.uid()
+            {
+                Some(dir)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(unix)]
+fn create_fallback_socket_dir() -> Option<std::path::PathBuf> {
+    use std::fs::{DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
+    for _ in 0..8 {
+        let nonce = new_nonce().ok()?;
+        let dir = PathBuf::from(format!("/tmp/wtv-{}", &nonce[..8]));
+        match builder.create(&dir) {
+            Ok(()) => {
+                if std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).is_ok() {
+                    return Some(dir);
+                }
+                let _ = std::fs::remove_dir(&dir);
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn unix_socket_dir() -> Option<&'static std::path::Path> {
+    static SOCKET_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    SOCKET_DIR
+        .get_or_init(|| {
+            if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+                if let Some(dir) = ensure_private_subdir(std::path::Path::new(&xdg), "wtv") {
+                    return Some(dir);
+                }
+            }
+            if let Some(dir) = ensure_private_subdir(&std::env::temp_dir(), "wtv") {
+                return Some(dir);
+            }
+            create_fallback_socket_dir()
+        })
+        .as_deref()
+}
+
+// Stable per-target socket path inside a private 0700 directory so
+// ControlMaster=auto multiplexes invocations on Unix without exceeding
+// sun_path bounds; Windows runs one-shot.
+#[cfg(unix)]
+fn multiplex_socket(target: &RemoteTarget) -> Option<String> {
+    let dir = unix_socket_dir()?.to_str()?;
+    format_multiplex_socket(dir, &target.identity())
+}
+
+#[cfg(not(unix))]
+fn multiplex_socket(_target: &RemoteTarget) -> Option<String> {
+    None
 }
 
 // One allowlisted git command inside a read group. `cwd` addresses a
 // specific worktree on the host instead of the target's repository path
-// (per-worktree probes); `stdin` feeds NUL-separated operands through the
-// host shell's printf so stdin-reading plumbing (check-attr) keeps its
-// exact allowlisted argv inside the batch.
+// (per-worktree probes).
 pub(crate) struct BatchFragment {
     pub(crate) cwd: Option<String>,
     pub(crate) args: Vec<String>,
-    pub(crate) stdin: Option<Vec<String>>,
 }
 
 // One ssh invocation's demultiplexed result: per-fragment outputs plus the
@@ -861,15 +1135,7 @@ pub(crate) async fn run_remote_batch_with(
             },
             None => target.clone(),
         };
-        let mut command = git_command_string(&effective, &fragment.args, true);
-        if let Some(operands) = &fragment.stdin {
-            let mut feed = String::from("printf '%s\\000'");
-            for operand in operands {
-                feed.push(' ');
-                feed.push_str(&shell_quote(operand));
-            }
-            command = format!("{feed} | {command}");
-        }
+        let command = git_command_string(&effective, &fragment.args, true);
         if !script.is_empty() {
             script.push('\n');
         }
@@ -880,6 +1146,7 @@ pub(crate) async fn run_remote_batch_with(
         &ssh_program(),
         &script,
         multiplex_socket(target).as_deref(),
+        None,
     );
     let child = (spawner)(spawn).await?;
     let (exit_code, stdout, stderr) = run_child(child, REMOTE_TIMEOUT).await?;
@@ -899,12 +1166,101 @@ pub(crate) async fn run_remote_batch_with(
     })
 }
 
-// Adding a remote project validates with the same probe the local open
-// uses, run on the host. Failures land in the three typed errors the
-// frontend renders inline; ssh reserves exit 255 for its own failures
-// (git never exits it here), which is the classification seam.
-pub(crate) async fn validate_work_tree(target: &RemoteTarget) -> Result<(), CommandError> {
-    validate_work_tree_with(&process_spawner_impl(), target).await
+// Runs one allowlisted remote git command with raw bytes streamed over SSH
+// stdin and framed stdout so login banners cannot corrupt machine-parsed
+// responses (such as NUL-delimited `check-attr --stdin`).
+pub(crate) async fn run_remote_git_with_stdin_with(
+    spawner: &Spawner,
+    target: &RemoteTarget,
+    args: &[String],
+    stdin: Vec<u8>,
+) -> Result<(i32, Vec<u8>, Vec<u8>), CommandError> {
+    allowlisted(args)?;
+    let nonce = new_nonce()?;
+    let command = git_command_string(target, args, true);
+    let script = frame_fragment(&nonce, &command);
+    let spawn = ssh_invocation(
+        target,
+        &ssh_program(),
+        &script,
+        multiplex_socket(target).as_deref(),
+        Some(stdin),
+    );
+    let child = (spawner)(spawn).await?;
+    let (exit_code, stdout, stderr) = run_child(child, REMOTE_TIMEOUT).await?;
+    if exit_code == 255 {
+        return Err(ssh_failure(&stderr));
+    }
+    let outputs = parse_framed_output(&nonce, &stdout)?;
+    if outputs.len() != 1 {
+        return Err(CommandError::new(
+            "remote_framing",
+            "The remote batch output was truncated or malformed.",
+        ));
+    }
+    let output = outputs.into_iter().next().unwrap();
+    Ok((output.exit_code, output.stdout, stderr))
+}
+
+// Adding a remote project validates and canonicalizes the target work tree
+// in one framed SSH round-trip, stripping login banners and resolving tilde
+// or relative paths to the host's absolute toplevel path.
+pub(crate) async fn resolve_work_tree_with(
+    spawner: &Spawner,
+    target: &RemoteTarget,
+) -> Result<String, CommandError> {
+    let args = vec![
+        "rev-parse".to_string(),
+        "--is-inside-work-tree".to_string(),
+        "--show-toplevel".to_string(),
+    ];
+    let batch =
+        run_remote_batch_with(spawner, target, &[BatchFragment { cwd: None, args }]).await?;
+    let fragment = &batch.fragments[0];
+    let exit_code = fragment.exit_code;
+    let stdout = &fragment.stdout;
+    let stderr = &batch.stderr;
+
+    let (first_line, rest) = match stdout.iter().position(|&b| b == b'\n') {
+        Some(index) => (&stdout[..index], Some(&stdout[index + 1..])),
+        None => (stdout.as_slice(), None),
+    };
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+
+    if first_line == b"false"
+        || String::from_utf8_lossy(stderr)
+            .to_ascii_lowercase()
+            .contains("must be run in a work tree")
+    {
+        return Err(CommandError::new(
+            "not_a_work_tree",
+            "The remote path is not a Git work tree and was not added.",
+        ));
+    }
+    if exit_code != 0 && !is_not_a_repository_diagnostic(stderr) {
+        return Err(git_execution_error(stderr));
+    }
+    if exit_code != 0 || first_line != b"true" {
+        return Err(CommandError::new(
+            "not_a_work_tree",
+            "The remote path is not a Git work tree and was not added.",
+        ));
+    }
+
+    let malformed_path = || {
+        CommandError::new(
+            "git_output_malformed",
+            "Git returned an invalid remote work tree path.",
+        )
+    };
+    let second_line = rest.ok_or_else(malformed_path)?;
+    let second_line = second_line.strip_suffix(b"\n").unwrap_or(second_line);
+    let second_line = second_line.strip_suffix(b"\r").unwrap_or(second_line);
+    let resolved = std::str::from_utf8(second_line).map_err(|_| malformed_path())?;
+    if !resolved.starts_with('/') || validate_path(resolved).is_err() {
+        return Err(malformed_path());
+    }
+    Ok(resolved.to_string())
 }
 
 pub(crate) fn classify_work_tree_probe(
@@ -1034,7 +1390,7 @@ pub(crate) fn read_command_string(worktree: &str, file: &str) -> Result<String, 
     Ok(format!(
         "LC_ALL=C LANG=C sh -c {} sh {} {}",
         shell_quote(REMOTE_READ_SCRIPT),
-        shell_quote(worktree),
+        shell_quote_path(worktree),
         shell_quote(file)
     ))
 }
@@ -1073,6 +1429,7 @@ pub(crate) async fn run_remote_read_with(
         &ssh_program(),
         &remote_command,
         multiplex_socket(target).as_deref(),
+        None,
     );
     let child = (spawner)(spawn).await?;
     let (exit_code, stdout, stderr) = run_child(child, REMOTE_READ_TIMEOUT).await?;
@@ -1123,7 +1480,6 @@ pub(crate) fn no_index_diff_fragment(
     BatchFragment {
         cwd: Some("/tmp".into()),
         args,
-        stdin: None,
     }
 }
 
@@ -1147,7 +1503,7 @@ pub(crate) async fn run_remote_fetch_with(
         return Err(ssh_failure(&stderr));
     }
     if exit_code != 0 {
-        return Err(git_execution_error(&stderr));
+        return Err(raw_git_execution_error(&stderr));
     }
     Ok(())
 }
@@ -1840,16 +2196,37 @@ pub(crate) fn batch_fake_spawner(
         .unwrap();
         assert_eq!(outcome.0, 0);
         let spawn = recorded.lock().unwrap().take().unwrap();
-        assert_eq!(spawn.args[0], "-o");
-        assert_eq!(spawn.args[1], "BatchMode=yes");
+        assert_eq!(spawn.args[0], "-T");
+        assert_eq!(spawn.args[1], "-o");
+        assert_eq!(spawn.args[2], "BatchMode=yes");
         let port_at = spawn.args.iter().position(|argument| argument == "-p").unwrap();
         assert_eq!(spawn.args[port_at + 1], "2200");
+        assert_eq!(spawn.args[spawn.args.len() - 3], "--");
         assert_eq!(spawn.args[spawn.args.len() - 2], "dev@host.example");
         assert_eq!(
             spawn.args.last().unwrap(),
             &git_command_string(&target, &git_args, true)
         );
         assert!(spawn.args.last().unwrap().contains("'/srv/re po'"));
+        assert_eq!(spawn.stdin, None);
+
+        let ipv6_target = RemoteTarget::from_parts(
+            Some("dev"),
+            "[2001:db8::1]",
+            None,
+            "/srv/repo",
+        )
+        .unwrap();
+        let ipv6_spawn = ssh_invocation(&ipv6_target, "ssh", "true", None, None);
+        assert_eq!(ipv6_spawn.args[0], "-T");
+        assert_eq!(ipv6_spawn.args[ipv6_spawn.args.len() - 3], "--");
+        assert_eq!(ipv6_spawn.args[ipv6_spawn.args.len() - 2], "dev@2001:db8::1");
+
+        let zoned = RemoteTarget::from_parts(None, "[fe80::1%eth0]", Some(2222), "/srv/repo")
+            .unwrap();
+        let zoned_spawn = ssh_invocation(&zoned, "ssh", "true", None, None);
+        assert_eq!(zoned_spawn.args[zoned_spawn.args.len() - 3], "--");
+        assert_eq!(zoned_spawn.args[zoned_spawn.args.len() - 2], "fe80::1%eth0");
     }
 
     #[tokio::test]
@@ -2208,6 +2585,7 @@ pub(crate) fn batch_fake_spawner(
         let child = (spawner)(SshSpawn {
             program: String::new(),
             args: Vec::new(),
+            stdin: None,
         })
         .await
         .unwrap();
@@ -2226,6 +2604,7 @@ pub(crate) fn batch_fake_spawner(
         let child = (spawner)(SshSpawn {
             program: String::new(),
             args: Vec::new(),
+            stdin: None,
         })
         .await
         .unwrap();
@@ -2373,27 +2752,25 @@ pub(crate) fn batch_fake_spawner(
     }
 
     #[tokio::test]
-    async fn batch_composes_quoted_fragments_and_stdin_feeds() {
+    async fn batch_composes_quoted_fragments_without_shell_stdin_expansion() {
         let (spawner, scripts) =
-            batch_fake_spawner(vec![vec![(0, b"a.bin\0filter\0lfs\0".to_vec())]]);
+            batch_fake_spawner(vec![vec![(0, b"abc123\n".to_vec())]]);
         run_remote_batch_with(
             &spawner,
             &target(),
             &[BatchFragment {
                 cwd: Some("/srv/re po".into()),
-                args: args_of(&["check-attr", "-z", "--stdin", "filter"]),
-                stdin: Some(vec!["it's a file".into()]),
+                args: args_of(&["rev-parse", "--verify", "--quiet", "it's a ref"]),
             }],
         )
         .await
         .unwrap();
         let script = scripts.lock().unwrap()[0].clone();
-        // Every variable slot rides the quoting helper.
+        // Every variable slot rides the quoting helper, and machine-parsed
+        // output keeps the locale pin with no shell printf stdin pipeline.
         assert!(script.contains("'/srv/re po'"));
-        assert!(script.contains("'it'\\''s a file'"));
-        // The stdin feed pipes NUL-separated operands into the allowlisted
-        // command, and machine-parsed output keeps the locale pin.
-        assert!(script.contains("printf '%s\\000' 'it'\\''s a file' | "));
+        assert!(script.contains("'it'\\''s a ref'"));
+        assert!(!script.contains("printf"));
         assert!(script.contains("LC_ALL=C LANG=C"));
         assert!(script.contains("GIT_NO_LAZY_FETCH=1"));
     }
@@ -2543,5 +2920,542 @@ pub(crate) fn batch_fake_spawner(
             .await
             .expect("stderr reader task should be aborted promptly");
         assert!(drop_outcome.is_err(), "expected drop sentinel sender to be dropped");
+    }
+
+    #[test]
+    fn validates_bracketed_ipv6_literals_and_zone_ids() {
+        for good in [
+            "user@[::1]:/srv/repo",
+            "user@[2001:db8::1]:/srv/repo",
+            "user@[fe80::1%eth0]:/srv/repo",
+            "user@[fe80::1%en0.1]:/srv/repo",
+            "ssh://user@[fe80::1%eth_0-1]:2222/srv/repo",
+        ] {
+            let parsed = RemoteTarget::parse_identity(good).unwrap();
+            assert_eq!(parsed.identity(), good, "{good}");
+        }
+        for bad in [
+            "user@[-oProxyCommand=id]:/srv/repo",
+            "user@[not-an-ip]:/srv/repo",
+            "user@[fe80::1%]:/srv/repo",
+            "user@[fe80::1%a/b]:/srv/repo",
+            "user@[fe80::1%a:b]:/srv/repo",
+            "user@[fe80::1%a b]:/srv/repo",
+            "ssh://[-oProxyCommand=id]:2222/srv/repo",
+        ] {
+            let error = RemoteTarget::parse_identity(bad).unwrap_err();
+            assert_eq!(error.code, "invalid_remote_target", "{bad}");
+        }
+    }
+
+    #[test]
+    fn enforces_tilde_and_port_identity_rules() {
+        for identity in [
+            "ssh://user@host:2200/~/repos/demo",
+            "ssh://user@host:2200/~",
+            "ssh://host:2200/~/repos/demo",
+            "user@host:~",
+            "user@host:~/repos/demo",
+        ] {
+            let parsed = RemoteTarget::parse_identity(identity).unwrap();
+            assert_eq!(parsed.identity(), identity, "{identity}");
+            assert_eq!(RemoteTarget::parse_identity(&parsed.identity()).unwrap(), parsed);
+        }
+        let default_port_tilde =
+            RemoteTarget::parse_identity("ssh://user@host:22/~/repos/demo").unwrap();
+        assert_eq!(default_port_tilde.port, None);
+        assert_eq!(default_port_tilde.path, "~/repos/demo");
+        assert_eq!(default_port_tilde.identity(), "user@host:~/repos/demo");
+
+        for bad in [
+            "user@host:~otheruser/repo",
+            "user@host:~otheruser",
+            "ssh://user@host:2200/~bob/repo",
+        ] {
+            let error = RemoteTarget::parse_identity(bad).unwrap_err();
+            assert_eq!(error.code, "invalid_remote_target", "{bad}");
+        }
+        let port_relative =
+            RemoteTarget::from_parts(Some("user"), "host", Some(2200), "repos/demo").unwrap_err();
+        assert_eq!(port_relative.code, "invalid_remote_target");
+        // Default port 22 collapses to None so relative scp paths stay valid.
+        let default_port_relative =
+            RemoteTarget::from_parts(Some("user"), "host", Some(22), "repos/demo").unwrap();
+        assert_eq!(default_port_relative.identity(), "user@host:repos/demo");
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_omits_lazy_fetch_and_preserves_upstream_error() {
+        let fetch_cmd = git_command_string(
+            &target(),
+            &args_of(&["fetch", "--all", "--prune", "--quiet"]),
+            false,
+        );
+        assert!(!fetch_cmd.contains("GIT_NO_LAZY_FETCH=1"));
+        assert!(fetch_cmd.contains("GIT_ATTR_NOSYSTEM=1"));
+        assert!(fetch_cmd.contains("GIT_LITERAL_PATHSPECS=0"));
+
+        for read_args in [
+            &["log", "-1", "HEAD"][..],
+            &["diff", "--no-ext-diff", "--no-textconv", "a...b", "--"][..],
+            &["rev-parse", "--is-inside-work-tree"][..],
+        ] {
+            let cmd = git_command_string(&target(), &args_of(read_args), true);
+            assert!(cmd.contains("GIT_NO_LAZY_FETCH=1"), "{read_args:?}");
+        }
+
+        let spawner = canned_spawner(
+            128,
+            b"",
+            b"fatal: '/srv/upstream.git' does not appear to be a git repository\nfatal: not a git repository\n",
+        );
+        let error = run_remote_fetch_with(&spawner, &target()).await.unwrap_err();
+        assert_eq!(error.code, "git_execution");
+    }
+
+    #[test]
+    fn allowlists_rev_parse_toplevel_symbolic_and_log_double_dash() {
+        for argv in [
+            &["rev-parse", "--is-inside-work-tree", "--show-toplevel"][..],
+            &["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"][..],
+            &[
+                "log",
+                "--skip=0",
+                "--max-count=51",
+                "--decorate=full",
+                "--format=%H%x1f%s",
+                "abc123",
+                "--",
+            ][..],
+        ] {
+            assert!(
+                allowlisted(&args_of(argv)).is_ok(),
+                "expected allowlisted: {argv:?}"
+            );
+        }
+        let error = allowlisted(&args_of(&["log", "--", "--exec=evil"])).unwrap_err();
+        assert_eq!(error.code, "remote_command_refused");
+    }
+
+    #[test]
+    fn shell_quote_path_expands_home_and_quotes_rest() {
+        assert_eq!(shell_quote_path("~"), "\"${HOME:?}\"");
+        assert_eq!(shell_quote_path("~/"), "\"${HOME:?}\"");
+        assert_eq!(shell_quote_path("~/repos/demo"), "\"${HOME:?}\"/'repos/demo'");
+        assert_eq!(
+            shell_quote_path("~/my 'repo' $(id)"),
+            "\"${HOME:?}\"/'my '\\''repo'\\'' $(id)'"
+        );
+        assert_eq!(shell_quote_path("/srv/repo"), "'/srv/repo'");
+        assert_eq!(shell_quote_path("repos/demo"), "'repos/demo'");
+
+        let tilde_target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, "~/repos/my 'demo'")
+                .unwrap();
+        let git_cmd = git_command_string(&tilde_target, &args_of(&["remote"]), true);
+        assert!(git_cmd.contains("-C \"${HOME:?}\"/'repos/my '\\''demo'\\'''"));
+
+        let read_cmd = read_command_string("~/repos/demo", "src/file.rs").unwrap();
+        assert!(read_cmd.ends_with(" sh \"${HOME:?}\"/'repos/demo' 'src/file.rs'"));
+    }
+
+    #[tokio::test]
+    async fn resolve_work_tree_canonicalizes_strips_banners_and_classifies_errors() {
+        let tilde =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, "~/repos/demo").unwrap();
+
+        // Strips leading SSH login banner via framing and preserves embedded and trailing spaces.
+        let banner_spawner: Spawner = Arc::new(|spawn: SshSpawn| {
+            let script = spawn.args.last().cloned().unwrap_or_default();
+            let nonce = script
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("echo WTV-")
+                        .and_then(|rest| rest.strip_suffix("-begin"))
+                })
+                .unwrap()
+                .to_string();
+            let output = format!(
+                "Welcome to Ubuntu 24.04 LTS\nMOTD line 2\nWTV-{nonce}-begin\ntrue\n/home/dev/my repo \nWTV-{nonce}-exit-0\n"
+            );
+            let child = canned_child(0, output.as_bytes(), b"");
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        let resolved = resolve_work_tree_with(&banner_spawner, &tilde)
+            .await
+            .unwrap();
+        assert_eq!(resolved, "/home/dev/my repo ");
+
+        // Bare repo or `.git` directory returns exit 128, stdout "false\n", stderr "...must be run in a work tree".
+        let (bare_spawner, _) = batch_fake_spawner_with_stderr(
+            vec![(128, b"false\n".to_vec())],
+            b"fatal: this operation must be run in a work tree\n".to_vec(),
+        );
+        assert_eq!(
+            resolve_work_tree_with(&bare_spawner, &tilde)
+                .await
+                .unwrap_err()
+                .code,
+            "not_a_work_tree"
+        );
+
+        // Non-git directory maps to not_a_work_tree.
+        let (not_repo, _) = batch_fake_spawner_with_stderr(
+            vec![(128, Vec::new())],
+            b"fatal: not a git repository (or any of the parent directories): .git\n".to_vec(),
+        );
+        assert_eq!(
+            resolve_work_tree_with(&not_repo, &tilde)
+                .await
+                .unwrap_err()
+                .code,
+            "not_a_work_tree"
+        );
+
+        // Other git failures preserve git_execution.
+        let (other_err, _) = batch_fake_spawner_with_stderr(
+            vec![(128, Vec::new())],
+            b"fatal: cannot change to '/nope': No such file or directory\n".to_vec(),
+        );
+        assert_eq!(
+            resolve_work_tree_with(&other_err, &tilde)
+                .await
+                .unwrap_err()
+                .code,
+            "git_execution"
+        );
+
+        // Missing second line, non-absolute path, slash-only, control chars, or invalid UTF-8 -> git_output_malformed.
+        for bad_stdout in [
+            b"true".as_slice(),
+            b"true\n".as_slice(),
+            b"true\nrelative/path\n".as_slice(),
+            b"true\n/\n".as_slice(),
+            b"true\n/srv/a\n/srv/b\n".as_slice(),
+            b"true\n/srv/\x00bad\n".as_slice(),
+        ] {
+            let (spawner, _) = batch_fake_spawner(vec![vec![(0, bad_stdout.to_vec())]]);
+            assert_eq!(
+                resolve_work_tree_with(&spawner, &tilde)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "git_output_malformed",
+                "{bad_stdout:?}"
+            );
+        }
+        // Invalid UTF-8 bytes passed directly without lossy conversion in the fake spawner.
+        let non_utf8_spawner: Spawner = Arc::new(|spawn: SshSpawn| {
+            let script = spawn.args.last().cloned().unwrap_or_default();
+            let nonce = script
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("echo WTV-")
+                        .and_then(|rest| rest.strip_suffix("-begin"))
+                })
+                .unwrap()
+                .to_string();
+            let mut out = format!("WTV-{nonce}-begin\ntrue\n/srv/").into_bytes();
+            out.push(0xff);
+            out.extend_from_slice(format!("\nWTV-{nonce}-exit-0\n").as_bytes());
+            let child = canned_child(0, &out, b"");
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        assert_eq!(
+            resolve_work_tree_with(&non_utf8_spawner, &tilde)
+                .await
+                .unwrap_err()
+                .code,
+            "git_output_malformed"
+        );
+
+        // SSH exit 255 maps through ssh_failure.
+        let ssh_err = canned_spawner(255, b"", b"host.example: Permission denied.\n");
+        assert_eq!(
+            resolve_work_tree_with(&ssh_err, &tilde)
+                .await
+                .unwrap_err()
+                .code,
+            "auth_failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_remote_git_with_stdin_streams_bytes_frames_and_guards_allowlist() {
+        let recorded: Arc<std::sync::Mutex<Option<SshSpawn>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let recorder = recorded.clone();
+        let spawner: Spawner = Arc::new(move |spawn: SshSpawn| {
+            let script = spawn.args.last().cloned().unwrap_or_default();
+            let nonce = script
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("echo WTV-")
+                        .and_then(|rest| rest.strip_suffix("-begin"))
+                })
+                .unwrap()
+                .to_string();
+            *recorder.lock().unwrap() = Some(spawn);
+            let mut out = format!("SSH login banner\nWTV-{nonce}-begin\n").into_bytes();
+            out.extend_from_slice(b"a.lfs\0filter\0lfs\0");
+            out.extend_from_slice(format!("WTV-{nonce}-exit-0\n").as_bytes());
+            let child = canned_child(0, &out, b"");
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        let payload = b"a.lfs\0it's a file.txt\0".to_vec();
+        let (exit_code, stdout, stderr) = run_remote_git_with_stdin_with(
+            &spawner,
+            &target(),
+            &args_of(&["check-attr", "-z", "--stdin", "filter"]),
+            payload.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit_code, 0);
+        assert_eq!(stdout, b"a.lfs\0filter\0lfs\0");
+        assert!(stderr.is_empty());
+        let spawn = recorded.lock().unwrap().take().unwrap();
+        assert_eq!(spawn.stdin.as_deref(), Some(payload.as_slice()));
+        assert!(!spawn.args.last().unwrap().contains("printf"));
+
+        // Truncated/missing frame maps to remote_framing.
+        let truncated = canned_spawner(0, b"banner only\n", b"");
+        let err = run_remote_git_with_stdin_with(
+            &truncated,
+            &target(),
+            &args_of(&["check-attr", "-z", "--stdin", "filter"]),
+            b"a.txt\0".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "remote_framing");
+
+        // SSH exit 255 maps via ssh_failure.
+        let auth_err = canned_spawner(255, b"", b"host.example: Permission denied.\n");
+        let err = run_remote_git_with_stdin_with(
+            &auth_err,
+            &target(),
+            &args_of(&["check-attr", "-z", "--stdin", "filter"]),
+            b"a.txt\0".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "auth_failed");
+
+        // Refuses non-allowlisted commands before spawn.
+        let spawned = Arc::new(AtomicBool::new(false));
+        let flag = spawned.clone();
+        let guard_spawner: Spawner = Arc::new(move |_spawn: SshSpawn| {
+            flag.store(true, Ordering::Relaxed);
+            let child = canned_child(0, b"", b"");
+            Box::pin(async move { Ok(child) }) as SpawnResult
+        });
+        let err = run_remote_git_with_stdin_with(
+            &guard_spawner,
+            &target(),
+            &args_of(&["push", "origin"]),
+            b"x\0".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "remote_command_refused");
+        assert!(!spawned.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn process_spawner_streams_large_stdin_handles_broken_pipe_and_fails_closed() {
+        // 1. Stream >128 KiB (5,000 NUL-delimited paths) through real local child
+        // process stdin via process_spawner_impl without pipe deadlock.
+        let repo = crate::testutil::test_repo("remote-stdin-large");
+        std::fs::write(repo.join(".gitattributes"), "*.lfs filter=lfs\n").unwrap();
+        let mut payload = Vec::with_capacity(160 * 1024);
+        payload.extend_from_slice(b"matched.lfs\0");
+        for i in 1..5000 {
+            payload.extend_from_slice(
+                format!("dir_{i:04}/sub_{:02}/file_{i:04}.txt\0", i % 97).as_bytes(),
+            );
+        }
+        assert!(payload.len() > 128 * 1024);
+
+        let spawner = process_spawner_impl();
+        let child = (spawner)(SshSpawn {
+            program: "git".into(),
+            args: vec![
+                "-C".into(),
+                repo.to_string_lossy().into_owned(),
+                "check-attr".into(),
+                "-z".into(),
+                "--stdin".into(),
+                "filter".into(),
+            ],
+            stdin: Some(payload),
+        })
+        .await
+        .unwrap();
+        let (exit_code, stdout, stderr) = run_child(child, REMOTE_TIMEOUT).await.unwrap();
+        assert_eq!(exit_code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        let applicable = super::super::parse_applicable_filter_paths(&stdout, &["lfs".to_string()]);
+        assert_eq!(applicable, vec!["matched.lfs".to_string()]);
+        let nul_count = stdout.iter().filter(|&&b| b == 0).count();
+        assert_eq!(nul_count, 5000 * 3);
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // 2. Early child exit closes stdin pipe: BrokenPipe must be ignored so
+        // the child's nonzero exit code and stderr remain unmasked.
+        let missing = crate::testutil::test_path("remote-stdin-missing");
+        let child = (spawner)(SshSpawn {
+            program: "git".into(),
+            args: vec![
+                "-C".into(),
+                missing.to_string_lossy().into_owned(),
+                "rev-parse".into(),
+                "--git-dir".into(),
+            ],
+            stdin: Some(vec![b'a'; 512 * 1024]),
+        })
+        .await
+        .unwrap();
+        let (exit_code, _stdout, stderr) = run_child(child, REMOTE_TIMEOUT).await.unwrap();
+        assert_ne!(exit_code, 0);
+        assert!(!stderr.is_empty());
+
+        // 3. Non-BrokenPipe wait_stdin failure must fail closed and kill child.
+        struct StdinFailChild {
+            killed: Arc<AtomicBool>,
+        }
+        impl RemoteChild for StdinFailChild {
+            fn stdout(&mut self) -> BoxReader {
+                Box::new(std::io::Cursor::new(Vec::new()))
+            }
+            fn stderr(&mut self) -> BoxReader {
+                Box::new(std::io::Cursor::new(Vec::new()))
+            }
+            fn wait(&mut self) -> BoxWait<'_> {
+                let killed = self.killed.clone();
+                Box::pin(async move {
+                    if killed.load(Ordering::SeqCst) {
+                        Ok(exit_status(1))
+                    } else {
+                        std::future::pending().await
+                    }
+                })
+            }
+            fn kill(&mut self) -> BoxKill<'_> {
+                self.killed.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn wait_stdin(&mut self) -> BoxStdinWait {
+                Box::pin(async {
+                    Err(CommandError::new(
+                        "remote_execution",
+                        "The remote stdin could not be written.",
+                    ))
+                })
+            }
+        }
+        let killed = Arc::new(AtomicBool::new(false));
+        let failing_child: BoxChild = Box::new(StdinFailChild {
+            killed: killed.clone(),
+        });
+        let err = run_child(failing_child, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "remote_execution");
+        assert!(killed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn control_path_enforces_length_guard_characters_and_percent_escaping() {
+        assert_eq!(MAX_CONTROL_DIR_BYTES + SOCKET_SUFFIX_BYTES, MAX_CONTROL_PATH_BYTES);
+
+        let macos_dir = "/var/folders/xx/012345678901234567890123456789/T/wtv";
+        let socket = format_multiplex_socket(macos_dir, "dev@host.example:/srv/repo").unwrap();
+        assert!(socket.starts_with(&format!("{macos_dir}/s-")));
+        assert_eq!(socket.len(), macos_dir.len() + SOCKET_SUFFIX_BYTES);
+        assert!(socket.len() <= MAX_CONTROL_PATH_BYTES);
+
+        // Exact 70-byte directory hits the 85-byte ceiling; 71 bytes fails open to None.
+        let dir_70 = format!("/{}", "a".repeat(MAX_CONTROL_DIR_BYTES - 1));
+        assert_eq!(dir_70.len(), MAX_CONTROL_DIR_BYTES);
+        let at_limit = format_multiplex_socket(&dir_70, "dev@host:/repo").unwrap();
+        assert_eq!(at_limit.len(), MAX_CONTROL_PATH_BYTES);
+
+        let dir_71 = format!("/{}", "a".repeat(MAX_CONTROL_DIR_BYTES));
+        assert_eq!(dir_71.len(), MAX_CONTROL_DIR_BYTES + 1);
+        assert_eq!(format_multiplex_socket(&dir_71, "dev@host:/repo"), None);
+
+        // Reject relative paths, whitespace, quotes, and control characters.
+        for bad_dir in [
+            "tmp/wtv",
+            "",
+            "/tmp/with space",
+            "/tmp/with\"quote",
+            "/tmp/with\nnewline",
+            "/tmp/with\ttab",
+        ] {
+            assert_eq!(
+                format_multiplex_socket(bad_dir, "dev@host:/repo"),
+                None,
+                "{bad_dir:?}"
+            );
+        }
+
+        // Percent signs in ControlPath must be escaped as %% for OpenSSH token safety.
+        assert_eq!(escape_control_path("/tmp/100%safe/s-1"), "/tmp/100%%safe/s-1");
+        let opts = control_master_options_for_unix(Some("/tmp/100%safe/s-0123456789ab"));
+        assert!(opts.contains(&"ControlMaster=auto".to_string()));
+        assert!(opts.contains(&"ControlPath=/tmp/100%%safe/s-0123456789ab".to_string()));
+        assert!(opts.contains(&"ControlPersist=60".to_string()));
+        assert!(control_master_options_for_unix(None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_dir_creates_0700_non_symlink_and_strips_trailing_slash() {
+        use std::fs::{DirBuilder, Permissions};
+        use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let nonce = new_nonce().unwrap();
+        let base = std::path::PathBuf::from(format!("/tmp/wtv-t-{}", &nonce[..8]));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Private 0700 parent creates 0700 child and reuses it on subsequent calls.
+        let private_parent = base.join("p");
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&private_parent).unwrap();
+        std::fs::set_permissions(&private_parent, Permissions::from_mode(0o700)).unwrap();
+
+        let created = ensure_private_subdir(&private_parent, "wtv").unwrap();
+        let meta = std::fs::symlink_metadata(&created).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert_eq!(ensure_private_subdir(&private_parent, "wtv"), Some(created));
+
+        // Trailing slash on a symlinked parent must be stripped before lstat so
+        // the symlink is rejected rather than silently followed.
+        let link_parent = base.join("l");
+        symlink(&private_parent, &link_parent).unwrap();
+        let with_trailing = std::path::PathBuf::from(format!("{}/", link_parent.display()));
+        assert_eq!(ensure_private_subdir(&with_trailing, "wtv"), None);
+
+        // World-writable parent (mode & 0o077 != 0) is rejected.
+        let open_parent = base.join("o");
+        std::fs::create_dir(&open_parent).unwrap();
+        std::fs::set_permissions(&open_parent, Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(ensure_private_subdir(&open_parent, "wtv"), None);
+
+        // Process-wide unix_socket_dir() resolves a real 0700 non-symlink directory
+        // whose formatted socket fits within MAX_CONTROL_PATH_BYTES.
+        let dir = unix_socket_dir().expect("expected private unix socket dir");
+        let dir_meta = std::fs::symlink_metadata(dir).unwrap();
+        assert!(!dir_meta.file_type().is_symlink());
+        assert!(dir_meta.is_dir());
+        assert_eq!(dir_meta.mode() & 0o077, 0);
+        let socket = format_multiplex_socket(dir.to_str().unwrap(), "dev@host:/srv/repo").unwrap();
+        assert!(socket.len() <= MAX_CONTROL_PATH_BYTES);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

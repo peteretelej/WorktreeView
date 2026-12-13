@@ -8,7 +8,8 @@ use crate::git::{
     parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_failure,
     primary_branch_preferring, read_target, read_worktree_target, reject_applicable_filters,
     resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch,
-    run_remote_batch_with, run_remote_read_with, stdin_git_command, unsupported_filter_error,
+    run_remote_batch_with, run_remote_git_with_stdin_with, run_remote_read_with,
+    stdin_git_command, unsupported_filter_error,
     validate_file, validate_posix_file, validate_ref, validate_scope_combination,
     validate_untracked_combination,
     BatchFragment, ChangedFile, CommitInfo, CommitPage, ReadTarget, RemoteRead, RemoteTarget,
@@ -1503,22 +1504,27 @@ async fn review_changes_remote_with(
     if !filters.is_empty() {
         let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
         if !paths.is_empty() {
-            let check = run_remote_batch_with(
+            let mut payload = Vec::new();
+            for path in &paths {
+                payload.extend_from_slice(path.as_bytes());
+                payload.push(0);
+            }
+            let (exit_code, stdout, stderr) = run_remote_git_with_stdin_with(
                 spawner,
                 target,
-                &[BatchFragment {
-                    cwd: None,
-                    args: vec![
-                        "check-attr".into(),
-                        "-z".into(),
-                        "--stdin".into(),
-                        "filter".into(),
-                    ],
-                    stdin: Some(paths),
-                }],
+                &[
+                    "check-attr".into(),
+                    "-z".into(),
+                    "--stdin".into(),
+                    "filter".into(),
+                ],
+                payload,
             )
             .await?;
-            let applicable = parse_applicable_filter_paths(&check.ok(0)?.stdout, &filters);
+            if exit_code != 0 {
+                return Err(git_execution_error(&stderr));
+            }
+            let applicable = parse_applicable_filter_paths(&stdout, &filters);
             if !applicable.is_empty() {
                 return Err(unsupported_filter_error());
             }
@@ -1900,22 +1906,25 @@ async fn review_patch_remote_with(
         };
         let overrides = filter_override_args(&filters)?;
         if !filters.is_empty() {
-            let check = run_remote_batch_with(
+            let mut payload = Vec::with_capacity(file.len() + 1);
+            payload.extend_from_slice(file.as_bytes());
+            payload.push(0);
+            let (exit_code, stdout, stderr) = run_remote_git_with_stdin_with(
                 spawner,
                 target,
-                &[BatchFragment {
-                    cwd: None,
-                    args: vec![
-                        "check-attr".into(),
-                        "-z".into(),
-                        "--stdin".into(),
-                        "filter".into(),
-                    ],
-                    stdin: Some(vec![file.clone()]),
-                }],
+                &[
+                    "check-attr".into(),
+                    "-z".into(),
+                    "--stdin".into(),
+                    "filter".into(),
+                ],
+                payload,
             )
             .await?;
-            let applicable = parse_applicable_filter_paths(&check.ok(0)?.stdout, &filters);
+            if exit_code != 0 {
+                return Err(git_execution_error(&stderr));
+            }
+            let applicable = parse_applicable_filter_paths(&stdout, &filters);
             if !applicable.is_empty() {
                 return Err(unsupported_filter_error());
             }
@@ -5043,5 +5052,98 @@ repo.to_str().unwrap().into(),
                 "unsupported filter name must fail closed before spawning check-attr"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn remote_review_changes_and_patch_stream_check_attr_over_ssh_stdin() {
+        use std::sync::{Arc, Mutex};
+
+        let wrap_with_stdin = |per_invocation: Vec<Vec<(i32, Vec<u8>)>>| {
+            let (inner, scripts) = batch_fake_spawner(per_invocation);
+            let stdins: Arc<Mutex<Vec<Option<Vec<u8>>>>> = Arc::new(Mutex::new(Vec::new()));
+            let recorder = stdins.clone();
+            let spawner: crate::git::Spawner = Arc::new(move |spawn| {
+                recorder.lock().unwrap().push(spawn.stdin.clone());
+                (inner)(spawn)
+            });
+            (spawner, scripts, stdins)
+        };
+
+        let target = remote_target("/srv/repo");
+        let pool = test_pool().await;
+
+        // 1. review_changes_remote_with streams NUL-delimited file paths over SshSpawn.stdin
+        // with no shell `printf`, and rejects when check-attr matches a configured filter.
+        let (spawner, scripts, stdins) = wrap_with_stdin(vec![
+            vec![
+                (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+                (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+                (0, b"filter.lfs.clean\ngit-lfs clean -- %f\0".to_vec()),
+                (0, Vec::new()),
+            ],
+            vec![
+                (0, b"M\0a.txt\0M\0asset.lfs\0".to_vec()),
+                (0, b"1\t0\ta.txt\01\t0\tasset.lfs\0".to_vec()),
+            ],
+            vec![(
+                0,
+                b"a.txt\0filter\0unspecified\0asset.lfs\0filter\0lfs\0".to_vec(),
+            )],
+        ]);
+        let err = review_changes_remote_with(
+            &spawner,
+            &pool,
+            "dev@host.example:/srv/repo",
+            &target,
+            "HEAD".into(),
+            "HEAD".into(),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "git_filter_unsupported");
+        let recorded_scripts = scripts.lock().unwrap();
+        let recorded_stdins = stdins.lock().unwrap();
+        assert_eq!(recorded_scripts.len(), 3);
+        assert!(!recorded_scripts[2].contains("printf"));
+        assert!(recorded_scripts[2].contains("'check-attr' '-z' '--stdin' 'filter'"));
+        assert_eq!(
+            recorded_stdins[2].as_deref(),
+            Some(b"a.txt\0asset.lfs\0".as_slice())
+        );
+
+        // 2. review_patch_remote_with streams the single path over SshSpawn.stdin with no printf.
+        let (spawner, scripts, stdins) = wrap_with_stdin(vec![
+            vec![
+                (0, b"1111111111111111111111111111111111111111\n".to_vec()),
+                (0, b"2222222222222222222222222222222222222222\n".to_vec()),
+                (0, b"filter.lfs.clean\ngit-lfs clean -- %f\0".to_vec()),
+            ],
+            vec![(0, b"asset.lfs\0filter\0lfs\0".to_vec())],
+        ]);
+        let err = review_patch_remote_with(
+            &spawner,
+            &target,
+            "HEAD".into(),
+            "HEAD".into(),
+            false,
+            false,
+            "asset.lfs".into(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "git_filter_unsupported");
+        let recorded_scripts = scripts.lock().unwrap();
+        let recorded_stdins = stdins.lock().unwrap();
+        assert_eq!(recorded_scripts.len(), 2);
+        assert!(!recorded_scripts[1].contains("printf"));
+        assert!(recorded_scripts[1].contains("'check-attr' '-z' '--stdin' 'filter'"));
+        assert_eq!(
+            recorded_stdins[1].as_deref(),
+            Some(b"asset.lfs\0".as_slice())
+        );
     }
 }
