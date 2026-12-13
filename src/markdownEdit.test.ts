@@ -40,6 +40,15 @@ test("toggleLinePrefix numbers lines with an index function", () => {
   assert.equal(edit.value, "1. a\n2. b\n3. c");
 });
 
+test("toggleLinePrefix at index 0 on a leading newline prefixes line 0 without duplicating it", () => {
+  const added = toggleLinePrefix(state("\nhello", 0, 0), "- ");
+  assert.equal(added.value, "- \nhello");
+  assert.deepEqual([added.start, added.end], [0, 2]);
+  const removed = toggleLinePrefix(state(added.value, added.start, added.end), "- ");
+  assert.equal(removed.value, "\nhello");
+  assert.deepEqual([removed.start, removed.end], [0, 0]);
+});
+
 test("insertLink turns a text selection into the label and selects the url", () => {
   const edit = insertLink(state("see docs here", 4, 8));
   assert.equal(edit.value, "see [docs](url) here");
@@ -55,5 +64,6 @@ test("insertLink turns a url selection into the target and selects the label", (
 test("insertLink with no selection inserts a template", () => {
   const edit = insertLink(state("x", 1));
   assert.equal(edit.value, "x[text](url)");
-  assert.deepEqual([edit.start, edit.end], [4, 7]);
+  assert.deepEqual([edit.start, edit.end], [8, 11]);
+  assert.equal(edit.value.slice(edit.start, edit.end), "url");
 });

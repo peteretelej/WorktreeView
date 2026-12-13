@@ -23,8 +23,18 @@ test("visibleRange scrolled to the bottom reaches the last row", () => {
 test("visibleRange never extends start below 0 or end past totalRows", () => {
   assert.equal(visibleRange(500, 1, 10 * ONE_LINE_ROW_HEIGHT, ONE_LINE_ROW_HEIGHT).start, 0);
   const deep = visibleRange(30, 29 * ONE_LINE_ROW_HEIGHT, 10 * ONE_LINE_ROW_HEIGHT, ONE_LINE_ROW_HEIGHT);
-  assert.equal(deep.start, 29 - OVERSCAN_ROWS);
+  assert.equal(deep.start, 20 - OVERSCAN_ROWS);
   assert.equal(deep.end, 30);
+});
+
+test("visibleRange clamps stale scrollTop when the list shrinks or scrollTop is negative", () => {
+  assert.deepEqual(
+    visibleRange(5, 500 * ONE_LINE_ROW_HEIGHT, 10 * ONE_LINE_ROW_HEIGHT, ONE_LINE_ROW_HEIGHT),
+    { start: 0, end: 5 },
+  );
+  const negative = visibleRange(500, -200, 10 * ONE_LINE_ROW_HEIGHT, ONE_LINE_ROW_HEIGHT);
+  assert.equal(negative.start, 0);
+  assert.equal(negative.end, 10 + 2 * OVERSCAN_ROWS);
 });
 
 test("visibleRange with zero total rows stays empty", () => {

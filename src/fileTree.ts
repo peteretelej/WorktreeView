@@ -119,10 +119,13 @@ export function flattenFileTree(root: TreeDir, open: Set<string> | null): FileTr
 
 export function allTreeDirPaths(root: TreeDir): string[] {
   const paths: string[] = [];
-  function collect(dir: TreeDir) {
+  const stack: TreeDir[] = [];
+  for (const child of root.dirs.values()) stack.push(child);
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    if (!dir) break;
     paths.push(dir.path);
-    for (const child of dir.dirs.values()) collect(child);
+    for (const child of dir.dirs.values()) stack.push(child);
   }
-  for (const child of root.dirs.values()) collect(child);
   return paths;
 }

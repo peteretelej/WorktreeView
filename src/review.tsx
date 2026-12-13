@@ -844,6 +844,7 @@ function FileIndexPaneImpl({ base, index, loading, selectedFile, view, onView, o
     const { scrollTop, viewportHeight } = scrollMetrics.current;
     commitRange(visibleRange(rows.length, scrollTop, viewportHeight, rowHeight));
   }, [rows.length, rowHeight, commitRange]);
+  const listMounted = !loading && !index?.error && files.length > 0;
   // The viewport height comes from the scroll container itself, measured in
   // a layout effect so the first window is on screen before the first
   // paint; the observer covers later resizes (pane collapse, window edges,
@@ -851,7 +852,11 @@ function FileIndexPaneImpl({ base, index, loading, selectedFile, view, onView, o
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
-    const markLayout = () => { scrollMetrics.current.viewportHeight = el.clientHeight; syncRange(); };
+    const markLayout = () => {
+      scrollMetrics.current.viewportHeight = el.clientHeight;
+      scrollMetrics.current.scrollTop = el.scrollTop;
+      syncRange();
+    };
     markLayout();
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
@@ -859,7 +864,7 @@ function FileIndexPaneImpl({ base, index, loading, selectedFile, view, onView, o
       observer.observe(el);
     }
     return () => observer?.disconnect();
-  }, [syncRange]);
+  }, [syncRange, listMounted]);
   // The focused row must always be inside the rendered window, so an
   // out-of-window arrow target extends the bounds and focuses after it
   // renders; an in-window target focuses immediately as before.
@@ -1221,6 +1226,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
   // Hunks tokenize whole, in order, off the UI thread; token spans swap in
   // as results land and can never block rendering or input.
   const lang = diffPrefs.syntaxVisible && patch && !patch.binary && selectedFile ? languageForPath(selectedFile.path) : null;
+  const overRenderCap = rows.length > MAX_RENDERED_ROWS;
   const [tokenMap, setTokenMap] = useState<Map<DiffLine, TokenLine> | null>(null);
   const tokenizedHunksRef = useRef(new Set<string>());
   useEffect(() => {
@@ -1228,7 +1234,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
     setTokenMap(null);
   }, [patch, lang]);
   useEffect(() => {
-    if (fileMode || !lang || !patch) return;
+    if (fileMode || !lang || !patch || overRenderCap) return;
     let cancelled = false;
     void (async () => {
       for (let hunkIndex = 0; hunkIndex < expandedHunks.length; hunkIndex += 1) {
@@ -1253,7 +1259,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
       }
     })();
     return () => { cancelled = true; };
-  }, [fileMode, lang, patch, expandedHunks]);
+  }, [fileMode, lang, patch, expandedHunks, overRenderCap]);
   const tokensOf = (line: DiffLine) => tokenMap?.get(line);
   // The file view tokenizes in bounded chunks; a chunk's rows swap from
   // plain text to token spans once its worker round trip lands.
@@ -1264,7 +1270,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
     setFileTokenChunks(new Map());
   }, [contentLines, lang]);
   useEffect(() => {
-    if (!fileMode || !lang || contentLines === null) return;
+    if (!fileMode || !lang || contentLines === null || overRenderCap) return;
     let cancelled = false;
     void (async () => {
       for (let start = 0; start < contentLines.length; start += FILE_TOKEN_CHUNK_LINES) {
@@ -1278,7 +1284,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
       }
     })();
     return () => { cancelled = true; };
-  }, [fileMode, lang, contentLines]);
+  }, [fileMode, lang, contentLines, overRenderCap]);
   const fileTokenOf = (lineNumber: number) => fileTokenChunks.get(Math.floor((lineNumber - 1) / FILE_TOKEN_CHUNK_LINES))?.[(lineNumber - 1) % FILE_TOKEN_CHUNK_LINES];
   const renderRow = (row: RowSpec, index: number): React.ReactNode => {
     if (row.kind === "header") return <div key={`h${index}`} className="hunk-header" data-index={index}>{row.header}</div>;
@@ -1329,7 +1335,7 @@ function PatchPaneImpl({ selectedFile, patch, patchError, patchLoading, diffPref
   const imageBody = fileMode && selectedFile && imageMimeForPath(selectedFile.path) !== null ? imageLoading ? <div className="patch-skeleton" aria-label="Loading image"><i /><i /><i /><i /></div> : imageError ? <Empty icon={<FileDiff size={24} />} title="Image unavailable" detail={imageError} /> : !imageSrc ? <Empty icon={<CircleDot size={24} />} title="No file on this side" detail="The image does not exist on this side of the diff." /> : <div className="image-preview-body"><img className="image-preview" src={imageSrc} alt={selectedFile.path} /></div> : null;
   // Freeze guard for pathological files, not a feature: past the cap the
   // pane declines and points at the open/reveal actions instead.
-  const capBody = rows.length > MAX_RENDERED_ROWS ? <Empty icon={<FileWarning size={24} />} title="File too large to render" detail={`This file has about ${rows.length.toLocaleString()} lines, past what WorktreeView renders so the app stays fast. Open it externally instead.`} action={onDiskWorktree && !osOpenBlocked ? <div className="cap-actions"><button className="secondary-button" type="button" onClick={() => openOnDisk(false)}><ExternalLink size={13} />Open in default app</button><button className="secondary-button" type="button" onClick={() => openOnDisk(true)}><FolderOpen size={13} />Reveal in file explorer</button></div> : undefined} /> : null;
+  const capBody = overRenderCap ? <Empty icon={<FileWarning size={24} />} title="File too large to render" detail={`This file has about ${rows.length.toLocaleString()} lines, past what WorktreeView renders so the app stays fast. Open it externally instead.`} action={onDiskWorktree && !osOpenBlocked ? <div className="cap-actions"><button className="secondary-button" type="button" onClick={() => openOnDisk(false)}><ExternalLink size={13} />Open in default app</button><button className="secondary-button" type="button" onClick={() => openOnDisk(true)}><FolderOpen size={13} />Reveal in file explorer</button></div> : undefined} /> : null;
   const streamPane = <div ref={scrollRef} className="patch-scroll"><div className={`hunk-list ${fileMode ? "file-view" : ""} ${split ? "split-layout" : ""} ${diffPrefs.lineWrap ? "wrap-lines" : ""}`}>{rows.map((row, index) => renderRow(row, index))}</div></div>;
   return <section ref={paneRef} className="patch-pane" aria-label="File patch">{selectedFile && <div className="patch-heading"><code title={selectedFile.path}>{selectedFile.path}</code><span className="patch-heading-meta"><span>{selectedFile.status}</span><div className="patch-view-toggle" role="group" aria-label="Patch or full file view"><button type="button" className={patchView === "diff" ? "active" : ""} aria-pressed={patchView === "diff"} title="Diff view" onClick={() => setPatchView("diff")}>Diff</button><button type="button" className={patchView === "file" ? "active" : ""} aria-pressed={patchView === "file"} title="Full file view" onClick={() => { setPatchView("file"); onEnsureContent(); }}>File</button></div>{regions.length > 0 && <ChangeNav scrollRef={scrollRef} regions={regions} regionRows={regionRows} onStep={scrollToRegion} streamKey={`${selectedFile?.path ?? ""}:${patchView}:${rows.length}:${contentLines?.length ?? 0}`} />}{onDiskWorktree && !osOpenBlocked && <><button className="icon-button" type="button" aria-label="Open file" title="Open file" onClick={() => openOnDisk(false)}><ExternalLink size={13} /></button><button className="icon-button" type="button" aria-label="Reveal in file explorer" title="Reveal in file explorer" onClick={() => openOnDisk(true)}><FolderOpen size={13} /></button></>}{canComment && <button className="icon-button" type="button" aria-label="Comment on file" title="Comment on file" onClick={() => comments.openFileComposer(selectedFile.path)}><MessageSquare size={13} /></button>}</span></div>}{openError && <p className="patch-open-error" role="status">{openError}</p>}{comments.composer?.kind === "file" && selectedFile && comments.composer.filePath === selectedFile.path && <div className="comment-composer-panel"><p className="eyebrow">Comment on {selectedFile.path}</p><DraftComposer placeholder={`Comment on ${selectedFile.path}`} submitLabel="Comment" onSubmit={async ({ body, severity }) => { await comments.create({ body, severity, file_path: selectedFile.path, side: null, start_line: null, end_line: null, lines: [] }); comments.closeComposer(); }} onCancel={comments.closeComposer} /></div>}<div className="patch-body">{!selectedFile ? <Empty icon={<FileDiff size={24} />} title="Pick a file to review" detail="Choose one from Changed files and its diff opens here." /> : imageBody !== null ? imageBody : fileMode ? contentLoading ? <div className="patch-skeleton" aria-label="Loading file"><i /><i /><i /><i /></div> : contentError ? <Empty icon={<FileDiff size={24} />} title="File content unavailable" detail={contentError} /> : !content || content.binary ? <Empty icon={<FileDiff size={24} />} title="Binary file" detail="The full file view is unavailable for binary content." /> : rows.length === 0 ? <Empty icon={<CircleDot size={24} />} title="No file on this side" detail="The file does not exist on this side of the diff." /> : capBody ?? streamPane : patchLoading ? <div className="patch-skeleton" aria-label="Loading patch"><i /><i /><i /><i /></div> : patchError ? <Empty icon={<FileDiff size={24} />} title="Patch not rendered" detail={patchError} /> : patch?.binary ? <Empty icon={<FileDiff size={24} />} title="Binary file changed" detail={selectedFile.path} /> : patch?.text === "" ? <Empty icon={<CircleDot size={24} />} title="No changes in this file" detail="The selected file has no renderable patch." /> : hunks.length === 0 ? <pre className="patch-metadata"><code>{patch?.text}</code></pre> : capBody ?? streamPane}{streamReady() && fileMode && regions.length > 0 && <ChangeStrip scrollRef={scrollRef} regions={regions} regionRows={regionRows} onJump={scrollToRegion} streamKey={`${selectedFile?.path ?? ""}:${patchView}:${rows.length}`} />}</div></section>;
 

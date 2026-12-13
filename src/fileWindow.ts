@@ -15,7 +15,9 @@ export function rowHeightFor(view: ChangedFilesView): number {
 }
 
 export function visibleRange(totalRows: number, scrollTop: number, viewportHeight: number, rowHeight: number, overscan = OVERSCAN_ROWS): { start: number; end: number } {
-  const start = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+  const maxScroll = Math.max(0, totalRows * rowHeight - viewportHeight);
+  const clampedScrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+  const start = Math.max(0, Math.floor(clampedScrollTop / rowHeight) - overscan);
   const visible = viewportHeight > 0 ? Math.ceil(viewportHeight / rowHeight) : 0;
   const end = Math.min(totalRows, start + visible + 2 * overscan);
   return { start, end };

@@ -7,7 +7,7 @@
 // render as plain text; the per-line time limit stops pathological lines.
 
 import { bundledLanguages } from "shiki/langs";
-import { hunkSideSources, sideContent, toTokenLine, HUNK_TOKENIZE_LINE_LIMIT, type TokenLine, type TokenWithVariants, type TokenizeRequest } from "./highlight";
+import { toTokenLine, tokenizeHunkSides, type TokenLine, type TokenWithVariants, type TokenizeRequest } from "./highlight";
 type ShikiHighlighter = {
   loadLanguage: (input: unknown) => Promise<void>;
   codeToTokensWithThemes: (code: string, options: Record<string, unknown>) => TokenWithVariants[][] | Promise<TokenWithVariants[][]>;
@@ -54,14 +54,12 @@ function ensureGrammar(highlighter: ShikiHighlighter, lang: string): Promise<unk
 }
 
 async function tokenize(lines: Array<{ text: string }>, lang: string): Promise<{ old: TokenLine[]; new: TokenLine[] } | null> {
-  const sides = hunkSideSources(lines);
-  if (sides.old.length > HUNK_TOKENIZE_LINE_LIMIT || sides.new.length > HUNK_TOKENIZE_LINE_LIMIT) return null;
-  const { highlighter, themes } = await getHighlighter();
-  await ensureGrammar(highlighter, lang);
-  const options = { lang, themes: { light: themes.light, dark: themes.dark }, defaultColor: false, tokenizeMaxLineLength: TOKENIZE_MAX_LINE_LENGTH, tokenizeTimeLimit: TOKENIZE_TIME_LIMIT_MS };
-  const oldTokens = await highlighter.codeToTokensWithThemes(sides.old.map(sideContent).join("\n"), options);
-  const newTokens = await highlighter.codeToTokensWithThemes(sides.new.map(sideContent).join("\n"), options);
-  return { old: oldTokens.map(toTokenLine), new: newTokens.map(toTokenLine) };
+  return tokenizeHunkSides(lines, async (code) => {
+    const { highlighter, themes } = await getHighlighter();
+    await ensureGrammar(highlighter, lang);
+    const options = { lang, themes: { light: themes.light, dark: themes.dark }, defaultColor: false, tokenizeMaxLineLength: TOKENIZE_MAX_LINE_LENGTH, tokenizeTimeLimit: TOKENIZE_TIME_LIMIT_MS };
+    return (await highlighter.codeToTokensWithThemes(code, options)).map(toTokenLine);
+  });
 }
 
 const scope = self as unknown as Worker;

@@ -73,3 +73,11 @@ test("very deep paths flatten without recursing on path depth", () => {
   assert.equal(dir.count, 1);
   assert.equal(dir.depth, 0);
 });
+
+test("allTreeDirPaths traverses very deep paths without overflowing the call stack", () => {
+  const deep = Array.from({ length: 5000 }, (_, i) => `d${i}`).join("/") + "/leaf.txt";
+  const paths = allTreeDirPaths(buildFileTree([file(deep)]));
+  assert.equal(paths.length, 5000);
+  assert.equal(paths[0], "d0");
+  assert.equal(paths[paths.length - 1], Array.from({ length: 5000 }, (_, i) => `d${i}`).join("/"));
+});

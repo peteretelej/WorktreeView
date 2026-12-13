@@ -107,6 +107,26 @@ export function sideContent(line: { text: string }): string {
   return line.text.slice(1);
 }
 
+// Tokenizes a hunk's old and new sides while skipping empty sides and
+// reusing tokens when both sides contain identical source (such as full-file
+// chunks or context-only hunks).
+export async function tokenizeHunkSides(
+  lines: Array<{ text: string }>,
+  tokenizeText: (code: string) => Promise<TokenLine[]>,
+): Promise<HighlightHunk | null> {
+  const sides = hunkSideSources(lines);
+  if (sides.old.length > HUNK_TOKENIZE_LINE_LIMIT || sides.new.length > HUNK_TOKENIZE_LINE_LIMIT) return null;
+  const oldText = sides.old.length > 0 ? sides.old.map(sideContent).join("\n") : null;
+  const newText = sides.new.length > 0 ? sides.new.map(sideContent).join("\n") : null;
+  const oldLines = oldText !== null ? await tokenizeText(oldText) : [];
+  const newLines = newText === null
+    ? []
+    : newText === oldText
+      ? oldLines
+      : await tokenizeText(newText);
+  return { old: oldLines, new: newLines };
+}
+
 // Must match the `tab-size` rule on `.diff-line` in App.css so whitespace
 // glyphs land on the same stops the hidden renderer's raw tabs use.
 export const DIFF_TAB_WIDTH = 4;
@@ -114,12 +134,13 @@ export const DIFF_TAB_WIDTH = 4;
 // Splits token content into visible-whitespace parts matching the plain-text
 // renderer's line semantics: tabs become glyphs anywhere, but a trailing
 // space run only becomes glyphs when the token ends the line (the plain
-// renderer's ` +$` anchors at the line, not the token). Each tab renders as
-// an arrow padded to the stop the hidden mode would advance to, so toggling
-// whitespace never shifts line geometry; `column` is the 0-based column the
-// content starts at (the diff marker occupies one).
+// renderer's ` +(?=\r?$)` anchors at the line end, including CRLF lines,
+// not the token). Each tab renders as an arrow padded to the stop the hidden
+// mode would advance to, so toggling whitespace never shifts line geometry;
+// `column` is the 0-based column the content starts at (the diff marker
+// occupies one).
 export function splitWhitespace(content: string, atLineEnd: boolean, column: number): { parts: Array<{ glyph?: string; text?: string }>; endColumn: number } {
-  const pattern = atLineEnd ? /\t| +$/g : /\t/g;
+  const pattern = atLineEnd ? /\t| +(?=\r?$)/g : /\t/g;
   const parts: Array<{ glyph?: string; text?: string }> = [];
   let last = 0;
   let endColumn = column;
