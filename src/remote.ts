@@ -124,6 +124,18 @@ export function fallbackActiveRepo(
   return { path: "", connectionId: null };
 }
 
+export function withoutServerProject(
+  connections: readonly ServerConnectionRow[],
+  connectionId: number,
+  repoPath: string,
+): ServerConnectionRow[] {
+  return connections.map((connection) =>
+    connection.id === connectionId
+      ? { ...connection, projects: connection.projects.filter((project) => project.repo_path !== repoPath) }
+      : connection,
+  );
+}
+
 // The tree group's label: the connection's label, else its host.
 export function connectionLabel(connection: Pick<ServerConnectionRow, "url" | "label">): string {
   const label = connection.label?.trim();
