@@ -1542,7 +1542,7 @@ mod tests {
             subject: "carried".into(),
             author: "A U Thor".into(),
             date: "2026-01-02T03:04:05+00:00".into(),
-            refs: Vec::new(),
+            refs: vec!["refs/heads/main".into(), "tag: refs/tags/v1".into()],
             parents: Vec::new(),
             default_base_ancestor: false,
         }];
@@ -1555,6 +1555,7 @@ mod tests {
             .unwrap();
         assert!(!has_more);
         assert_eq!(cached[0].subject, "carried");
+        assert_eq!(cached[0].refs, ["refs/heads/main", "tag: refs/tags/v1"]);
         assert!(
             crate::cache::lookup_log_page(&pool, verbatim, &start_sha, "", 0, 1)
                 .await

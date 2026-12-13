@@ -878,8 +878,8 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        // The embedded set: the consolidated baseline plus 0002 through 0011.
-        assert_eq!(versions.len(), 11);
+        // The embedded set: the consolidated baseline plus 0002 through 0012.
+        assert_eq!(versions.len(), 12);
         sqlx::query("SELECT path, name, last_opened_at, created_at FROM repos LIMIT 1")
             .fetch_all(&pool)
             .await
@@ -940,7 +940,7 @@ mod tests {
                 .unwrap();
         // The overwritten backup held the first rebuilt store: the full
         // embedded migration set.
-        assert_eq!(preserved.0, 11);
+        assert_eq!(preserved.0, 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1015,7 +1015,7 @@ mod tests {
                 .await
                 .unwrap();
         // The rebuilt store carries the full embedded migration set.
-        assert_eq!(versions.len(), 11);
+        assert_eq!(versions.len(), 12);
         sqlx::query("SELECT path, name, last_opened_at, created_at FROM repos LIMIT 1")
             .fetch_all(&pool)
             .await

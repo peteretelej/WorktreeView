@@ -7,9 +7,9 @@ use crate::git::{
     parse_applicable_filter_paths, parse_commits, parse_configured_filter_names,
     parse_name_status, parse_numstat, parse_untracked_paths, partial_clone_failure,
     primary_branch_preferring, read_target, read_worktree_target, reject_applicable_filters,
-    resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch,
-    run_remote_batch_with, run_remote_git_with_stdin_with, run_remote_read_with,
-    stdin_git_command, unsupported_filter_error,
+    resolve_empty_tree, resolve_ref, run_git, run_git_with_stdin, run_remote_batch_with,
+    run_remote_git_with_stdin_with, run_remote_read_with, stdin_git_command,
+    unsupported_filter_error,
     validate_file, validate_posix_file, validate_ref, validate_scope_combination,
     validate_untracked_combination,
     BatchFragment, ChangedFile, CommitInfo, CommitPage, ReadTarget, RemoteRead, RemoteTarget,
@@ -570,27 +570,75 @@ async fn mark_default_base_ancestors(
     Ok(())
 }
 
-// Exactly 40 ASCII hex characters: a literal commit SHA, whose content is
-// immutable, versus a symbolic ref that must resolve fresh every time.
+// Exactly 40 (SHA-1) or 64 (SHA-256) ASCII hex characters: a literal commit
+// SHA, whose content is immutable, versus a symbolic ref that must resolve
+// fresh every time.
 fn literal_sha(reference: &str) -> bool {
-    reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
+    matches!(reference.len(), 40 | 64)
+        && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-// The opened page already carries `%D` decorations: the `HEAD ->` entry
-// names the opened worktree's branch without another spawn. Empty when
-// detached or when the page has no commits.
-fn head_decoration_label(commits: &[CommitInfo]) -> String {
-    let Some(first) = commits.first() else {
-        return String::new();
-    };
-    for reference in &first.refs {
-        if let Some(("HEAD", target)) = reference.split_once(" -> ") {
-            if let Some(branch) = target.strip_prefix("refs/heads/") {
-                return branch.to_string();
+// Strip worktree-local `HEAD` markers before storing or returning a commit
+// page so cached pages stay identical across worktrees sharing a commit.
+fn normalize_commit_decorations(commits: &mut [CommitInfo]) {
+    for commit in commits.iter_mut() {
+        let mut normalized = Vec::with_capacity(commit.refs.len());
+        for entry in commit.refs.drain(..) {
+            if entry == "HEAD" {
+                continue;
+            }
+            let stripped = entry
+                .strip_prefix("HEAD -> ")
+                .map(str::to_string)
+                .unwrap_or(entry);
+            if !normalized.contains(&stripped) {
+                normalized.push(stripped);
             }
         }
+        commit.refs = normalized;
     }
-    String::new()
+}
+
+// Parse `git rev-parse 'HEAD^{commit}' --symbolic-full-name HEAD`: line 1 is
+// the commit SHA; line 2 is `refs/heads/<branch>` on a branch or `HEAD` when
+// detached.
+fn parse_head_with_branch(stdout: &[u8]) -> Result<(String, String), CommandError> {
+    let text = std::str::from_utf8(stdout).map_err(|_| {
+        CommandError::new("git_output_malformed", "Git returned invalid ref data.")
+    })?;
+    let mut lines = text.lines();
+    let sha = lines.next().map(str::trim).unwrap_or("");
+    if sha.is_empty() {
+        return Err(CommandError::new(
+            "unresolvable_ref",
+            "The ref 'HEAD' does not resolve to a commit.",
+        ));
+    }
+    let branch = lines
+        .next()
+        .map(str::trim)
+        .and_then(|line| line.strip_prefix("refs/heads/"))
+        .unwrap_or("")
+        .to_string();
+    Ok((sha.to_string(), branch))
+}
+
+async fn resolve_head_with_branch(path: &Path) -> Result<(String, String), CommandError> {
+    let owned_args = vec![
+        "rev-parse".into(),
+        "HEAD^{commit}".into(),
+        "--symbolic-full-name".into(),
+        "HEAD".into(),
+    ];
+    let args = git_args(&owned_args);
+    let (exit_code, stdout, _) = run_git(path, &args).await?;
+    if exit_code != 0 {
+        return Err(CommandError::new(
+            "unresolvable_ref",
+            "The ref 'HEAD' does not resolve to a commit.",
+        ));
+    }
+    parse_head_with_branch(&stdout)
 }
 
 // One commit's identity: full SHA, author, commit time, title, body, and
@@ -621,6 +669,7 @@ async fn commit_detail_local(path: &Path, rev: &str) -> Result<CommitDetail, Com
         // keeps the abbreviations stable).
         "--format=%H%x00%an%x00%cd%x00%P%x00%s%x00%b".into(),
         sha.clone(),
+        "--".into(),
     ];
     let args = git_args(&owned_args);
     let (exit_code, stdout, stderr) = run_git(path, &args).await?;
@@ -633,8 +682,20 @@ async fn commit_detail_local(path: &Path, rev: &str) -> Result<CommitDetail, Com
 // The remote twin rides one batched invocation: the log fragment addresses
 // the raw rev expression, which names the same commit the resolved SHA
 // names, so resolution and read land together.
-async fn commit_detail_remote(target: &RemoteTarget, rev: &str) -> Result<CommitDetail, CommandError> {
-    let batch = run_remote_batch(
+async fn commit_detail_remote(
+    target: &RemoteTarget,
+    rev: &str,
+) -> Result<CommitDetail, CommandError> {
+    commit_detail_remote_with(&crate::git::process_spawner(), target, rev).await
+}
+
+async fn commit_detail_remote_with(
+    spawner: &crate::git::Spawner,
+    target: &RemoteTarget,
+    rev: &str,
+) -> Result<CommitDetail, CommandError> {
+    let batch = run_remote_batch_with(
+        spawner,
         target,
         &[
             batch_fragment(vec![
@@ -648,6 +709,7 @@ async fn commit_detail_remote(target: &RemoteTarget, rev: &str) -> Result<Commit
                 "-1".into(),
                 "--format=%H%x00%an%x00%cd%x00%P%x00%s%x00%b".into(),
                 rev.to_string(),
+                "--".into(),
             ]),
         ],
     )
@@ -727,8 +789,8 @@ pub(crate) async fn commit_page(
 
 // Open-time retrospection shared by the local and remote history pages:
 // record a surface only for opens that resolved a real one. A HEAD-based
-// open is the worktree surface, labeled from the page's `HEAD ->`
-// decoration (empty when detached, keeping any recorded label); an explicit
+// open is the worktree surface, labeled from the worktree's resolved branch
+// (empty when detached, keeping any recorded label); an explicit
 // `refs/heads/` open is the branch surface; tags, raw SHAs, and rev
 // expressions record nothing, so reopening a gone surface by SHA leaves
 // `last_seen` at "last open while alive".
@@ -738,7 +800,7 @@ async fn record_page_surface(
     branch_start: Option<String>,
     explicit_start: bool,
     worktree_key: &str,
-    commits: &[CommitInfo],
+    worktree_branch: Option<&str>,
     start_sha: &str,
 ) {
     if let Some(branch_ref) = branch_start {
@@ -754,13 +816,13 @@ async fn record_page_surface(
         )
         .await;
     } else if !explicit_start {
-        let label = head_decoration_label(commits);
+        let label = worktree_branch.unwrap_or("");
         retrospection::record_surface_open(
             pool,
             repo_path,
             "worktree",
             worktree_key,
-            &label,
+            label,
             worktree_key,
             start_sha,
         )
@@ -797,25 +859,29 @@ async fn commit_page_local(
     // fresh, and a literal-SHA base is used as-is.
     let start_sha: String;
     let against_sha: Option<String>;
+    let worktree_branch: Option<String>;
     let cached: Option<(Vec<CommitInfo>, bool)>;
     if literal_sha(&start_ref) {
+        let start_key = start_ref.to_ascii_lowercase();
         against_sha = match &against {
+            Some(against) if literal_sha(against) => Some(against.to_ascii_lowercase()),
             Some(against) => Some(resolve_ref(&path, against).await?),
             None => None,
         };
+        worktree_branch = None;
         cached = cache::lookup_log_page(
             pool,
             repo_path,
-            &start_ref,
+            &start_key,
             against_sha.as_deref().unwrap_or(""),
             skip,
             limit,
         )
         .await;
         if cached.is_some() {
-            start_sha = start_ref.clone();
+            start_sha = start_key;
         } else {
-            start_sha = resolve_ref(&path, &start_ref).await.map_err(|error| {
+            start_sha = resolve_ref(&path, &start_key).await.map_err(|error| {
                 if error.code == "unresolvable_ref" {
                     // The literal SHA is the recorded head of an opened
                     // surface: when Git can no longer resolve it (reflog
@@ -831,8 +897,16 @@ async fn commit_page_local(
             })?;
         }
     } else {
-        start_sha = resolve_ref(&path, &start_ref).await?;
+        if !explicit_start {
+            let (sha, branch) = resolve_head_with_branch(&path).await?;
+            start_sha = sha;
+            worktree_branch = Some(branch);
+        } else {
+            start_sha = resolve_ref(&path, &start_ref).await?;
+            worktree_branch = None;
+        }
         against_sha = match &against {
+            Some(against) if literal_sha(against) => Some(against.to_ascii_lowercase()),
             Some(against) => Some(resolve_ref(&path, against).await?),
             None => None,
         };
@@ -868,18 +942,15 @@ async fn commit_page_local(
         }
         CommitPage { commits, has_more }
     } else {
-        let mut owned_args = vec![
+        let owned_args = vec![
             "log".into(),
             format!("--skip={skip}"),
             format!("--max-count={}", limit + 1),
-            // Decorations feed the opened worktree's recorded label and must
-            // be full refnames regardless of tty and log.decorate defaults.
             "--decorate=full".into(),
             "--format=%H%x1f%s%x1f%an%x1f%aI%x1f%D%x1f%P%x1e".into(),
+            start_sha.clone(),
+            "--".into(),
         ];
-        if explicit_start {
-            owned_args.push(start_sha.clone());
-        }
         let args = git_args(&owned_args);
         let (exit_code, stdout, stderr) = run_git(&path, &args).await?;
         if exit_code != 0 {
@@ -888,6 +959,7 @@ async fn commit_page_local(
         let mut commits = parse_commits(&stdout)?;
         let has_more = commits.len() > limit;
         commits.truncate(limit);
+        normalize_commit_decorations(&mut commits);
         if let Some(against_sha) = &against_sha {
             mark_default_base_ancestors(&path, &mut commits, against_sha).await?;
         }
@@ -921,18 +993,40 @@ async fn commit_page_local(
         branch_start,
         explicit_start,
         &worktree_key,
-        &page.commits,
+        worktree_branch.as_deref(),
         &start_sha,
     )
     .await;
     Ok(page)
 }
 
-// The remote history page rides at most two batched invocations: the
-// resolutions, the page itself, and the ancestry probe when the marks are
-// not cached. The log fragment addresses the start ref expression directly,
-// so a symbolic page needs only one round trip before the probe.
+// Remote history mirrors the local cache contract: literal SHAs check SQLite
+// before spawning SSH (0 round trips on hit, serving GC-pruned cached pages);
+// symbolic opens resolve in Batch 1 and skip remote `git log` on cache hit.
 async fn commit_page_remote(
+    pool: &SqlitePool,
+    repo_path: &str,
+    target: &RemoteTarget,
+    start_ref: Option<String>,
+    against: Option<String>,
+    skip: Option<u32>,
+    limit: Option<u16>,
+) -> Result<CommitPage, CommandError> {
+    commit_page_remote_with(
+        &crate::git::process_spawner(),
+        pool,
+        repo_path,
+        target,
+        start_ref,
+        against,
+        skip,
+        limit,
+    )
+    .await
+}
+
+async fn commit_page_remote_with(
+    spawner: &crate::git::Spawner,
     pool: &SqlitePool,
     repo_path: &str,
     target: &RemoteTarget,
@@ -950,146 +1044,212 @@ async fn commit_page_remote(
     };
     let skip = skip.unwrap_or(0);
     let limit = usize::from(limit.unwrap_or(100).min(100));
-    let literal = literal_sha(&start_ref);
-
-    let mut fragments: Vec<BatchFragment> = Vec::new();
-    let start_slot = if literal {
-        None
-    } else {
-        let slot = fragments.len();
-        fragments.push(batch_fragment(vec![
-            "rev-parse".into(),
-            "--verify".into(),
-            "--quiet".into(),
-            format!("{start_ref}^{{commit}}"),
-        ]));
-        Some(slot)
-    };
-    let against_slot = against.as_ref().map(|against| {
-        let slot = fragments.len();
-        fragments.push(batch_fragment(vec![
-            "rev-parse".into(),
-            "--verify".into(),
-            "--quiet".into(),
-            format!("{against}^{{commit}}"),
-        ]));
-        slot
-    });
-    let log_slot = {
-        let slot = fragments.len();
-        let mut owned_args = vec![
+    let log_args = |rev: &str| {
+        vec![
             "log".into(),
             format!("--skip={skip}"),
             format!("--max-count={}", limit + 1),
             "--decorate=full".into(),
             "--format=%H%x1f%s%x1f%an%x1f%aI%x1f%D%x1f%P%x1e".into(),
-        ];
-        if explicit_start {
-            owned_args.push(start_ref.clone());
-        }
-        fragments.push(batch_fragment(owned_args));
-        slot
+            rev.to_string(),
+            "--".into(),
+        ]
     };
-    let batch = run_remote_batch(target, &fragments).await?;
 
-    let mut start_sha = match start_slot {
-        Some(slot) => fragment_sha(&batch, slot, &start_ref)?,
-        None => start_ref.clone(),
-    };
-    let against_sha = match against_slot {
-        Some(slot) => Some(fragment_sha(&batch, slot, against.as_deref().unwrap_or(""))?),
-        None => None,
-    };
-    // A literal start consults the cache before paying its resolution; a
-    // miss resolves it once, so a gc-pruned SHA still fails as
-    // content_unavailable rather than as a broken page.
-    let cached = if literal {
-        cache::lookup_log_page(
+    let (start_sha, against_sha, worktree_branch, cached, fetched_log) = if literal_sha(&start_ref)
+    {
+        let start_key = start_ref.to_ascii_lowercase();
+        let against_sha = match &against {
+            Some(against) if literal_sha(against) => Some(against.to_ascii_lowercase()),
+            Some(against) => {
+                let batch = run_remote_batch_with(
+                    spawner,
+                    target,
+                    &[batch_fragment(vec![
+                        "rev-parse".into(),
+                        "--verify".into(),
+                        "--quiet".into(),
+                        format!("{against}^{{commit}}"),
+                    ])],
+                )
+                .await?;
+                Some(fragment_sha(&batch, 0, against)?)
+            }
+            None => None,
+        };
+        let cached = cache::lookup_log_page(
             pool,
             repo_path,
-            &start_ref,
+            &start_key,
             against_sha.as_deref().unwrap_or(""),
             skip,
             limit,
         )
-        .await
+        .await;
+        if cached.is_some() {
+            (start_key, against_sha, None, cached, None)
+        } else {
+            let batch = run_remote_batch_with(
+                spawner,
+                target,
+                &[
+                    batch_fragment(vec![
+                        "rev-parse".into(),
+                        "--verify".into(),
+                        "--quiet".into(),
+                        format!("{start_key}^{{commit}}"),
+                    ]),
+                    batch_fragment(log_args(&start_key)),
+                ],
+            )
+            .await?;
+            // Evaluate `rev-parse` first so a GC-pruned literal SHA reports
+            // `content_unavailable` instead of the `log` fragment's generic error.
+            let start_sha = fragment_sha(&batch, 0, &start_key).map_err(|error| {
+                if error.code == "unresolvable_ref" {
+                    CommandError::new(
+                        "content_unavailable",
+                        "This surface's content is no longer available in the repository.",
+                    )
+                } else {
+                    error
+                }
+            })?;
+            let log_stdout = batch.ok(1)?.stdout.clone();
+            (start_sha, against_sha, None, None, Some(log_stdout))
+        }
     } else {
-        None
-    };
-    if literal && cached.is_none() {
-        let resolution = run_remote_batch(
-            target,
-            &[batch_fragment(vec![
+        let mut fragments: Vec<BatchFragment> = Vec::new();
+        if !explicit_start {
+            fragments.push(batch_fragment(vec![
+                "rev-parse".into(),
+                "HEAD^{commit}".into(),
+                "--symbolic-full-name".into(),
+                "HEAD".into(),
+            ]));
+        } else {
+            fragments.push(batch_fragment(vec![
                 "rev-parse".into(),
                 "--verify".into(),
                 "--quiet".into(),
                 format!("{start_ref}^{{commit}}"),
-            ])],
-        )
-        .await?;
-        start_sha = fragment_sha(&resolution, 0, &start_ref).map_err(|error| {
-            if error.code == "unresolvable_ref" {
-                CommandError::new(
-                    "content_unavailable",
-                    "This surface's content is no longer available in the repository.",
-                )
-            } else {
-                error
+            ]));
+        }
+        let mut against_sha = None;
+        let against_slot = match &against {
+            Some(against) if literal_sha(against) => {
+                against_sha = Some(against.to_ascii_lowercase());
+                None
             }
-        })?;
-    }
+            Some(against) => {
+                let slot = fragments.len();
+                fragments.push(batch_fragment(vec![
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "--quiet".into(),
+                    format!("{against}^{{commit}}"),
+                ]));
+                Some(slot)
+            }
+            None => None,
+        };
+        let batch = run_remote_batch_with(spawner, target, &fragments).await?;
+        let (start_sha, worktree_branch) = if !explicit_start {
+            let fragment = batch.ok(0).map_err(|_| {
+                CommandError::new(
+                    "unresolvable_ref",
+                    "The ref 'HEAD' does not resolve to a commit.",
+                )
+            })?;
+            let (sha, branch) = parse_head_with_branch(&fragment.stdout)?;
+            (sha, Some(branch))
+        } else {
+            (fragment_sha(&batch, 0, &start_ref)?, None)
+        };
+        if let Some(slot) = against_slot {
+            against_sha = Some(fragment_sha(
+                &batch,
+                slot,
+                against.as_deref().unwrap_or(""),
+            )?);
+        }
+        let cached = cache::lookup_log_page(
+            pool,
+            repo_path,
+            &start_sha,
+            against_sha.as_deref().unwrap_or(""),
+            skip,
+            limit,
+        )
+        .await;
+        (start_sha, against_sha, worktree_branch, cached, None)
+    };
 
-    let log_fragment = batch.ok(log_slot)?;
-    let mut commits = parse_commits(&log_fragment.stdout)?;
-    let mut has_more = commits.len() > limit;
-    commits.truncate(limit);
-    match cached {
-        // The cached page outranks the probe just read; serve it, with the
-        // same marks logic as the local hit path.
-        Some((cached_commits, cached_has_more)) => {
-            commits = cached_commits;
-            has_more = cached_has_more;
-            if let Some(against_sha) = &against_sha {
-                let shas: Vec<String> = commits.iter().map(|commit| commit.sha.clone()).collect();
-                if let Some(non_ancestors) = cache::lookup_marks(pool, &shas, against_sha).await {
-                    for (commit, non_ancestor) in commits.iter_mut().zip(non_ancestors) {
-                        commit.default_base_ancestor = !non_ancestor;
-                    }
-                } else {
-                    mark_default_base_ancestors_remote(target, &mut commits, against_sha).await?;
+    let page = if let Some((mut commits, has_more)) = cached {
+        if let Some(against_sha) = &against_sha {
+            let shas: Vec<String> = commits.iter().map(|commit| commit.sha.clone()).collect();
+            let non_ancestors = match cache::lookup_marks(pool, &shas, against_sha).await {
+                Some(non_ancestors) => non_ancestors,
+                None => {
+                    mark_default_base_ancestors_remote_with(
+                        spawner,
+                        target,
+                        &mut commits,
+                        against_sha,
+                    )
+                    .await?;
                     let non_ancestors: Vec<bool> = commits
                         .iter()
                         .map(|commit| !commit.default_base_ancestor)
                         .collect();
                     cache::store_marks(pool, &shas, against_sha, &non_ancestors).await;
+                    non_ancestors
                 }
+            };
+            for (commit, non_ancestor) in commits.iter_mut().zip(non_ancestors) {
+                commit.default_base_ancestor = !non_ancestor;
             }
         }
-        None => {
-            if let Some(against_sha) = &against_sha {
-                mark_default_base_ancestors_remote(target, &mut commits, against_sha).await?;
+        CommitPage { commits, has_more }
+    } else {
+        let stdout = match fetched_log {
+            Some(stdout) => stdout,
+            None => {
+                let log_batch =
+                    run_remote_batch_with(spawner, target, &[batch_fragment(log_args(&start_sha))])
+                        .await?;
+                log_batch.ok(0)?.stdout.clone()
             }
-            let page_shas: Vec<String> = commits.iter().map(|commit| commit.sha.clone()).collect();
-            cache::store_log_page(
-                pool,
-                repo_path,
-                &start_sha,
-                against_sha.as_deref().unwrap_or(""),
-                skip,
-                limit,
-                &commits,
-                has_more,
-            )
-            .await;
-            if let Some(against_sha) = &against_sha {
-                let non_ancestors: Vec<bool> = commits
-                    .iter()
-                    .map(|commit| !commit.default_base_ancestor)
-                    .collect();
-                cache::store_marks(pool, &page_shas, against_sha, &non_ancestors).await;
-            }
+        };
+        let mut commits = parse_commits(&stdout)?;
+        let has_more = commits.len() > limit;
+        commits.truncate(limit);
+        normalize_commit_decorations(&mut commits);
+        if let Some(against_sha) = &against_sha {
+            mark_default_base_ancestors_remote_with(spawner, target, &mut commits, against_sha)
+                .await?;
         }
-    }
+        let page_shas: Vec<String> = commits.iter().map(|commit| commit.sha.clone()).collect();
+        cache::store_log_page(
+            pool,
+            repo_path,
+            &start_sha,
+            against_sha.as_deref().unwrap_or(""),
+            skip,
+            limit,
+            &commits,
+            has_more,
+        )
+        .await;
+        if let Some(against_sha) = &against_sha {
+            let non_ancestors: Vec<bool> = commits
+                .iter()
+                .map(|commit| !commit.default_base_ancestor)
+                .collect();
+            cache::store_marks(pool, &page_shas, against_sha, &non_ancestors).await;
+        }
+        CommitPage { commits, has_more }
+    };
     record_page_surface(
         pool,
         repo_path,
@@ -1098,14 +1258,15 @@ async fn commit_page_remote(
         // The remote worktree key is the caller's host-side path, compared
         // raw because local canonicalization cannot resolve it.
         &target.path,
-        &commits,
+        worktree_branch.as_deref(),
         &start_sha,
     )
     .await;
-    Ok(CommitPage { commits, has_more })
+    Ok(page)
 }
 
-async fn mark_default_base_ancestors_remote(
+async fn mark_default_base_ancestors_remote_with(
+    spawner: &crate::git::Spawner,
     target: &RemoteTarget,
     commits: &mut [CommitInfo],
     against_sha: &str,
@@ -1119,7 +1280,7 @@ async fn mark_default_base_ancestors_remote(
     owned_args.extend(commits.iter().map(|commit| commit.sha.clone()));
     owned_args.push("--not".into());
     owned_args.push(against_sha.into());
-    let batch = run_remote_batch(target, &[batch_fragment(owned_args)]).await?;
+    let batch = run_remote_batch_with(spawner, target, &[batch_fragment(owned_args)]).await?;
     let fragment = batch.ok(0)?;
     let excluded = String::from_utf8_lossy(&fragment.stdout).into_owned();
     let non_ancestors: Vec<&str> = excluded.split_whitespace().collect();
@@ -5145,5 +5306,418 @@ repo.to_str().unwrap().into(),
             recorded_stdins[1].as_deref(),
             Some(b"asset.lfs\0".as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn worktrees_sharing_commit_keep_distinct_labels_and_normalized_refs() {
+        let repo = test_repo("shared-sha-worktrees");
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+        test_git(&repo, &["branch", "-M", "main"]);
+        test_git(&repo, &["tag", "v1"]);
+        let head_sha = test_rev_parse(&repo, "HEAD");
+
+        let detached = test_path("shared-sha-worktrees-detached");
+        test_git(
+            &repo,
+            &["worktree", "add", "--detach", detached.to_str().unwrap(), "HEAD"],
+        );
+        let detached_path = detached.to_str().unwrap().to_string();
+
+        let main_page = commit_page(&pool, &repo_path, repo_path.clone(), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(main_page.commits[0].sha, head_sha);
+        assert!(
+            main_page.commits[0]
+                .refs
+                .iter()
+                .all(|r| r != "HEAD" && !r.starts_with("HEAD -> ")),
+            "main page leaked HEAD decoration: {:?}",
+            main_page.commits[0].refs
+        );
+        assert!(main_page.commits[0]
+            .refs
+            .contains(&"refs/heads/main".to_string()));
+        assert!(main_page.commits[0]
+            .refs
+            .contains(&"tag: refs/tags/v1".to_string()));
+
+        // Detached worktree at the exact same SHA S hits the cache (1 spawn for
+        // rev-parse HEAD) and still records an empty worktree label instead of
+        // inheriting `main`'s branch label.
+        let (spawns, detached_page) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            detached_path.clone(),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 1);
+        let detached_page = detached_page.unwrap();
+        assert_eq!(detached_page, main_page);
+
+        let main_key = crate::plain_path(&repo.canonicalize().unwrap())
+            .to_str()
+            .unwrap()
+            .to_string();
+        let detached_key = crate::plain_path(&detached.canonicalize().unwrap())
+            .to_str()
+            .unwrap()
+            .to_string();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT identity_key, label FROM retrospected_surfaces \
+             WHERE repo_path = ? AND kind = 'worktree' ORDER BY identity_key",
+        )
+        .bind(&repo_path)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let label_for = |key: &str| {
+            rows.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, label)| label.as_str())
+        };
+        assert_eq!(label_for(&main_key), Some("main"));
+        assert_eq!(label_for(&detached_key), Some(""));
+
+        test_git(&repo, &["worktree", "remove", "--force", &detached_path]);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn literal_sha_supports_sha1_and_sha256_and_zero_spawn_sha256_cache() {
+        assert!(literal_sha(&"a".repeat(40)));
+        assert!(literal_sha(&"A".repeat(40)));
+        assert!(literal_sha(&"0123456789abcdef".repeat(4)));
+        assert!(literal_sha(&"0123456789ABCDEF".repeat(4)));
+        assert!(!literal_sha(&"a".repeat(39)));
+        assert!(!literal_sha(&"a".repeat(41)));
+        assert!(!literal_sha(&"a".repeat(63)));
+        assert!(!literal_sha(&"a".repeat(65)));
+        assert!(!literal_sha(&format!("{}g", "a".repeat(39))));
+        assert!(!literal_sha(&format!("{}g", "a".repeat(63))));
+
+        let repo = test_path("sha256-cache");
+        std::fs::create_dir(&repo).unwrap();
+        test_git(&repo, &["init", "--quiet", "--object-format=sha256"]);
+        test_git(&repo, &["config", "user.name", "Test"]);
+        test_git(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("tracked.txt"), "initial\n").unwrap();
+        test_git(&repo, &["add", "tracked.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "initial"]);
+        std::fs::write(repo.join("tracked.txt"), "second\n").unwrap();
+        test_git(&repo, &["add", "tracked.txt"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "second"]);
+        let head_sha = test_rev_parse(&repo, "HEAD");
+        assert_eq!(head_sha.len(), 64);
+
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+
+        let first = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (spawns, second) = spawn_counted(commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(head_sha.to_ascii_uppercase()),
+            None,
+            None,
+            None,
+        ))
+        .await;
+        assert_eq!(spawns, 0);
+        assert_eq!(second.unwrap(), first);
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_log_disambiguates_branch_matching_tracked_filename() {
+        let repo = test_repo("log-disambiguate");
+        let pool = test_pool().await;
+        let repo_path = repo.to_str().unwrap().to_string();
+        seed_repo(&pool, &repo_path).await;
+        test_git(&repo, &["checkout", "--quiet", "-b", "docs"]);
+        std::fs::write(repo.join("docs"), "file sharing branch name\n").unwrap();
+        test_git(&repo, &["add", "docs"]);
+        test_git(&repo, &["commit", "--quiet", "-m", "branch docs"]);
+        let docs_sha = test_rev_parse(&repo, "docs");
+        // Also create a tracked file matching the literal SHA so git log fails
+        // without `--` even after rev-parse resolves `docs` to its SHA.
+        std::fs::write(repo.join(&docs_sha), "file sharing commit sha\n").unwrap();
+        test_git(&repo, &["add", &docs_sha]);
+        test_git(&repo, &["commit", "--quiet", "-m", "file named after sha"]);
+
+        let page = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some(docs_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.commits[0].sha, docs_sha);
+
+        let detail = commit_detail(&pool, repo_path.clone(), docs_sha.clone())
+            .await
+            .unwrap();
+        assert_eq!(detail.sha, docs_sha);
+
+        let by_branch = commit_page(
+            &pool,
+            &repo_path,
+            repo_path.clone(),
+            Some("docs".into()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_branch.commits[0].subject, "file named after sha");
+
+        let detail_by_branch = commit_detail(&pool, repo_path.clone(), "docs".into())
+            .await
+            .unwrap();
+        assert_eq!(detail_by_branch.subject, "file named after sha");
+
+        // Remote callers also append `--` after the revision operand.
+        let target = remote_target("/srv/repo");
+        let remote_repo = "dev@host.example:/srv/repo";
+        seed_repo(&pool, remote_repo).await;
+        let log_record = format!(
+            "{docs_sha}\x1fbranch docs\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1frefs/heads/docs\x1f\x1e\n"
+        );
+        let (page_spawner, page_scripts) = batch_fake_spawner(vec![
+            vec![(0, format!("{docs_sha}\n").into_bytes())],
+            vec![(0, log_record.into_bytes())],
+        ]);
+        let remote_page = commit_page_remote_with(
+            &page_spawner,
+            &pool,
+            remote_repo,
+            &target,
+            Some("docs".into()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote_page.commits[0].sha, docs_sha);
+        let page_scripts = page_scripts.lock().unwrap();
+        assert_eq!(page_scripts.len(), 2);
+        assert!(
+            page_scripts[1].contains(&format!("'{docs_sha}' '--'")),
+            "remote commit_page log must terminate revisions with `--`: {}",
+            page_scripts[1]
+        );
+
+        let detail_record = format!(
+            "{docs_sha}\0A U Thor\0Fri Jan 2 03:04:05 2026 +0000\0\0branch docs\0body\n"
+        );
+        let (detail_spawner, detail_scripts) = batch_fake_spawner(vec![vec![
+            (0, format!("{docs_sha}\n").into_bytes()),
+            (0, detail_record.into_bytes()),
+        ]]);
+        let remote_detail = commit_detail_remote_with(&detail_spawner, &target, "docs")
+            .await
+            .unwrap();
+        assert_eq!(remote_detail.sha, docs_sha);
+        let detail_scripts = detail_scripts.lock().unwrap();
+        assert_eq!(detail_scripts.len(), 1);
+        assert!(
+            detail_scripts[0].contains("'docs' '--'"),
+            "remote commit_detail log must terminate revisions with `--`: {}",
+            detail_scripts[0]
+        );
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_history_cache_hits_misses_and_gc_pruned_shas() {
+        let pool = test_pool().await;
+        let target = remote_target("/srv/repo");
+        let repo_path = "dev@host.example:/srv/repo";
+        seed_repo(&pool, repo_path).await;
+
+        let head_sha = "1".repeat(40);
+        let base_sha = "2".repeat(40);
+        let log_records = format!(
+            "{head_sha}\x1ffeature tip\x1fA U Thor\x1f2026-01-02T03:04:05+00:00\x1fHEAD -> refs/heads/feature, HEAD, refs/heads/feature, tag: refs/tags/v1\x1f{base_sha}\x1e\n\
+             {base_sha}\x1fbase commit\x1fA U Thor\x1f2026-01-01T03:04:05+00:00\x1frefs/heads/main\x1f\x1e\n"
+        );
+
+        // 1. Cold symbolic HEAD open with no `against`: 2 SSH calls (Batch 1
+        // rev-parse HEAD + symbolic-full-name, Batch 2 git log ... --),
+        // normalizes decorations, and records the worktree branch label.
+        let (cold_spawner, cold_scripts) = batch_fake_spawner(vec![
+            vec![(0, format!("{head_sha}\nrefs/heads/feature\n").into_bytes())],
+            vec![(0, log_records.as_bytes().to_vec())],
+        ]);
+        let cold_page = commit_page_remote_with(
+            &cold_spawner,
+            &pool,
+            repo_path,
+            &target,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold_scripts.lock().unwrap().len(), 2);
+        assert!(cold_scripts.lock().unwrap()[0]
+            .contains("'rev-parse' 'HEAD^{commit}' '--symbolic-full-name' 'HEAD'"));
+        assert!(cold_scripts.lock().unwrap()[1].contains(&format!("'{head_sha}' '--'")));
+        assert_eq!(
+            cold_page.commits[0].refs,
+            ["refs/heads/feature", "tag: refs/tags/v1"]
+        );
+        assert_eq!(cold_page.commits[1].refs, ["refs/heads/main"]);
+        let recorded: (String, String, String) = sqlx::query_as(
+            "SELECT identity_key, label, head_sha FROM retrospected_surfaces \
+             WHERE repo_path = ? AND kind = 'worktree'",
+        )
+        .bind(repo_path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, ("/srv/repo".into(), "feature".into(), head_sha.clone()));
+
+        // 2. Cached literal SHA serves with 0 SSH calls even when host would
+        // fail GC-pruned `rev-parse` (uppercase input normalizes to lowercase).
+        let (zero_spawner, zero_scripts) = batch_fake_spawner(vec![]);
+        let cached_literal = commit_page_remote_with(
+            &zero_spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_sha.to_ascii_uppercase()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zero_scripts.lock().unwrap().len(), 0);
+        assert_eq!(cached_literal, cold_page);
+
+        // 3. Cold symbolic open with `against` populates page + marks, then a
+        // warm symbolic open hits BOTH page and marks in 1 SSH call (Batch 1
+        // rev-parse only, no git log, no rev-list).
+        let (cold_marked_spawner, cold_marked_scripts) = batch_fake_spawner(vec![
+            vec![
+                (0, format!("{head_sha}\nrefs/heads/feature\n").into_bytes()),
+                (0, format!("{base_sha}\n").into_bytes()),
+            ],
+            vec![(0, log_records.as_bytes().to_vec())],
+            vec![(0, format!("{head_sha}\n").into_bytes())],
+        ]);
+        let cold_marked = commit_page_remote_with(
+            &cold_marked_spawner,
+            &pool,
+            repo_path,
+            &target,
+            None,
+            Some("refs/heads/main".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold_marked_scripts.lock().unwrap().len(), 3);
+        assert!(!cold_marked.commits[0].default_base_ancestor);
+        assert!(cold_marked.commits[1].default_base_ancestor);
+
+        let (warm_spawner, warm_scripts) = batch_fake_spawner(vec![vec![
+            (0, format!("{head_sha}\nrefs/heads/feature\n").into_bytes()),
+            (0, format!("{base_sha}\n").into_bytes()),
+        ]]);
+        let warm_page = commit_page_remote_with(
+            &warm_spawner,
+            &pool,
+            repo_path,
+            &target,
+            None,
+            Some("refs/heads/main".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let warm_scripts = warm_scripts.lock().unwrap();
+        assert_eq!(warm_scripts.len(), 1);
+        assert!(warm_scripts[0].contains("'rev-parse'"));
+        assert!(!warm_scripts[0].contains("'log'"));
+        assert!(!warm_scripts[0].contains("'rev-list'"));
+        assert_eq!(warm_page, cold_marked);
+
+        // 4. Cached literal SHA with symbolic `against`: resolves `against`
+        // only (1 SSH call, no git log) and serves the cached page with marks.
+        let (sym_against_spawner, sym_against_scripts) =
+            batch_fake_spawner(vec![vec![(0, format!("{base_sha}\n").into_bytes())]]);
+        let cached_with_against = commit_page_remote_with(
+            &sym_against_spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(head_sha.clone()),
+            Some("refs/heads/main".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let sym_against_scripts = sym_against_scripts.lock().unwrap();
+        assert_eq!(sym_against_scripts.len(), 1);
+        assert!(!sym_against_scripts[0].contains("'log'"));
+        assert_eq!(cached_with_against, cold_marked);
+
+        // 5. Uncached GC-pruned literal SHA runs 1 combined batch (rev-parse +
+        // log) and maps the failed rev-parse slot to `content_unavailable`.
+        let pruned_sha = "9".repeat(40);
+        let (pruned_spawner, pruned_scripts) = batch_fake_spawner(vec![vec![
+            (128, Vec::new()),
+            (128, b"fatal: bad object\n".to_vec()),
+        ]]);
+        let err = commit_page_remote_with(
+            &pruned_spawner,
+            &pool,
+            repo_path,
+            &target,
+            Some(pruned_sha.clone()),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "content_unavailable");
+        let pruned_scripts = pruned_scripts.lock().unwrap();
+        assert_eq!(pruned_scripts.len(), 1);
+        assert!(pruned_scripts[0].contains("'rev-parse'"));
+        assert!(pruned_scripts[0].contains(&format!("'{pruned_sha}' '--'")));
     }
 }
