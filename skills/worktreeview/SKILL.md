@@ -51,8 +51,9 @@ https://github.com/peteretelej/WorktreeView/releases:
 
 - Windows: NSIS or MSI. Builds are unsigned, so Edge SmartScreen shows
   "More info" -> "Run anyway".
-- macOS: dmg (x64 or arm64). Right-click -> Open on first launch, or
-  `xattr -cr /Applications/WorktreeView.app`.
+- macOS: dmg (x64 or arm64). On first launch, allow it via System Settings
+  -> Privacy & Security -> "Open Anyway" (macOS 15+ removed the
+  right-click Open bypass), or run `xattr -cr /Applications/WorktreeView.app`.
 - Linux: deb, rpm, or AppImage.
 
 From source instead: `git clone` the repo, `npm install`, then

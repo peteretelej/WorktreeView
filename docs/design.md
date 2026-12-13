@@ -134,8 +134,9 @@ never shifts the rows beneath it. Review-level and file-level entry
 points stay always available outside the diff.
 
 Threads are a root comment plus flat replies; resolve/reopen lives on
-the root. Authors are the local human user (`you`; no account system in
-v0) or agents, and the merged stream filters by author. Editing a
+the root. Authors are humans (the local user `you` on desktop, or named
+human accounts on a server) or agents, and the merged stream filters by
+author. Editing a
 comment rewrites its body in place; the delete action inside the edit
 composer permanently removes the comment, and deleting a root takes its
 replies.
@@ -164,10 +165,11 @@ themes) persist locally.
   [safety-model.md](safety-model.md).
 - No libgit2. The native Git CLI is the semantic authority; see
   [architecture.md](architecture.md).
-- No network beyond each remote project's own SSH host. A remote
-  project's review reads run on that host through the user's own ssh,
-  and every other network touch stays the refresh action's explicit
-  fetch; see [safety-model.md](safety-model.md).
+- No unapproved or background network access. Local review paths stay
+  offline; network traffic is limited to explicit fetches, a remote
+  project's allowlisted SSH reads on its own host, user-configured
+  server connections, the authenticated endpoint, and user-driven
+  updates; see [safety-model.md](safety-model.md).
 - No repository-defined code (hooks, filters, text converters) runs
   while inspecting repositories.
 
