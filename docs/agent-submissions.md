@@ -37,11 +37,13 @@ kind vocabulary is app-owned; the body carries the content.
   app's sanitized markdown renderer (GFM extensions such as tables, task
   lists, and strikethrough render; scripts and raw HTML never reach the
   DOM).
-- `html`: static client HTML, rendered in a sandboxed iframe. The sandbox
-  denies scripts and forms and gives the document an opaque origin; the
-  app's Content Security Policy applies to the frame, so external fetches
-  are blocked (`default-src 'self'`; data images render under
-  `img-src 'self' data:`). The frame is visibly badged as client content.
+- `html`: static client HTML, rendered in a sandboxed iframe with
+  `sandbox=""`, `referrerPolicy="no-referrer"`, and a prepended strict
+  Content Security Policy (`default-src 'none'; style-src 'unsafe-inline';
+  img-src data:; font-src data:; connect-src 'none'; form-action 'none';
+  base-uri 'none'`). The sandbox and CSP allow inline styles plus `data:`
+  images and fonts while denying scripts, forms, base-URI overrides, and
+  network connections. The frame is visibly badged as client content.
 - Any other kind: stored as sent and rendered through the same safe
   generic card under its raw kind label. Unknown kinds are never rejected;
   they keep submissions forward-compatible.

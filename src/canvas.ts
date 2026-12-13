@@ -37,6 +37,17 @@ export function sectionView(section: SubmissionSection): SectionView {
   };
 }
 
+export const SUBMISSION_HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+
+// Prepend a strict <meta> CSP ahead of client HTML (stripping any leading
+// doctype so standards mode survives without duplicate doctypes). Even when
+// the app widens connect-src for server mode, the iframe stays isolated from
+// outbound connections, scripts, forms, and base-URI overrides.
+export function guardSubmissionHtml(body: string): string {
+  const stripped = body.replace(/^\s*<!doctype[^>]*>\s*/i, "");
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${SUBMISSION_HTML_CSP}">${stripped}`;
+}
+
 // One submission as markdown for pasting into another tool or agent chat:
 // author context first, then every section under its label or title.
 export function formatSubmissionForCopy(submission: Submission): string {

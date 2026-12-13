@@ -1,6 +1,7 @@
 import { defaultSchema } from "rehype-sanitize";
 import { defaultUrlTransform, type UrlTransform } from "react-markdown";
-import { isDeepLinkHref } from "./markdownLinks.ts";
+import type { CodeRef } from "./comments.ts";
+import { isDeepLinkHref, isExternalHref, parseHrefCodeRef } from "./markdownLinks.ts";
 
 // Comment bodies render through rehype-sanitize with its default schema plus
 // the app's own deep-link scheme so in-app `worktreeview://` links survive
@@ -49,3 +50,153 @@ export const markdownUrlTransform: UrlTransform = (url, key, node) => {
   }
   return defaultUrlTransform(url);
 };
+
+export const MERMAID_CACHE_LIMIT = 128;
+
+// Mermaid's default secure list omits htmlLabels and flowchart.htmlLabels, so
+// a diagram %%{init}%% directive could re-enable <foreignObject> HTML labels
+// even under securityLevel: "strict" unless both keys stay pinned here.
+export const MERMAID_SECURE_KEYS = [
+  "secure",
+  "securityLevel",
+  "startOnLoad",
+  "maxTextSize",
+  "suppressErrorRendering",
+  "maxEdges",
+  "htmlLabels",
+  "flowchart.htmlLabels",
+] as const;
+
+export function buildMermaidConfig(theme: "dark" | "default") {
+  return {
+    startOnLoad: false,
+    securityLevel: "strict" as const,
+    theme,
+    htmlLabels: false,
+    flowchart: { htmlLabels: false },
+    secure: [...MERMAID_SECURE_KEYS],
+  };
+}
+
+export type MermaidLinkAction =
+  | { kind: "deepLink"; href: string }
+  | { kind: "external"; href: string }
+  | { kind: "codeRef"; ref: CodeRef; raw: string };
+
+const MERMAID_EXTERNAL_SCHEME = /^(?:https?:|mailto:)/i;
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+export function classifyMermaidHref(rawHref: string): MermaidLinkAction | null {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  if (isDeepLinkHref(trimmed)) return { kind: "deepLink", href: trimmed };
+  if (isExternalHref(trimmed) && MERMAID_EXTERNAL_SCHEME.test(trimmed)) {
+    return { kind: "external", href: trimmed };
+  }
+  const ref = parseHrefCodeRef(trimmed);
+  if (ref) return { kind: "codeRef", ref, raw: trimmed };
+  return null;
+}
+
+export type MermaidSvgElement = {
+  readonly localName: string;
+  readonly children: ArrayLike<MermaidSvgElement>;
+  getAttribute(name: string): string | null;
+  getAttributeNS(namespace: string | null, localName: string): string | null;
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+  removeAttributeNS(namespace: string | null, localName: string): void;
+  remove(): void;
+};
+
+function stripClickableClass(node: MermaidSvgElement) {
+  const raw = node.getAttribute("class");
+  if (!raw) return;
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.includes("clickable")) return;
+  const remaining = tokens.filter((token) => token !== "clickable");
+  if (remaining.length === 0) node.removeAttribute("class");
+  else node.setAttribute("class", remaining.join(" "));
+}
+
+function ariaLabelForMermaidLink(action: MermaidLinkAction): string {
+  if (action.kind === "external") return `${action.href} (opens in your browser)`;
+  if (action.kind === "deepLink") return action.href;
+  return `Jump to ${action.ref.path}:${action.ref.start}`;
+}
+
+function scrubElement(node: MermaidSvgElement, stripClickable: boolean) {
+  const name = node.localName.toLowerCase();
+  if (name === "foreignobject") {
+    node.remove();
+    return;
+  }
+  node.removeAttribute("data-mermaid-href");
+  if (stripClickable) stripClickableClass(node);
+  let stripDescendantClickable = stripClickable;
+  if (name === "a") {
+    const rawHref = node.getAttribute("href")
+      ?? node.getAttributeNS(XLINK_NS, "href")
+      ?? node.getAttribute("xlink:href")
+      ?? "";
+    node.removeAttribute("href");
+    node.removeAttribute("xlink:href");
+    node.removeAttributeNS(XLINK_NS, "href");
+    node.removeAttribute("target");
+    node.removeAttribute("ping");
+    const action = classifyMermaidHref(rawHref);
+    if (action) {
+      node.setAttribute("data-mermaid-href", action.kind === "codeRef" ? action.raw : action.href);
+      node.setAttribute("role", "link");
+      node.setAttribute("tabindex", "0");
+      node.setAttribute("aria-label", ariaLabelForMermaidLink(action));
+    } else {
+      node.removeAttribute("data-mermaid-href");
+      node.removeAttribute("role");
+      node.removeAttribute("tabindex");
+      node.removeAttribute("aria-label");
+      stripClickableClass(node);
+      stripDescendantClickable = true;
+    }
+  }
+  for (const child of Array.from(node.children)) {
+    scrubElement(child, stripDescendantClickable);
+  }
+}
+
+export function scrubMermaidSvgElements(root: MermaidSvgElement): void {
+  scrubElement(root, false);
+}
+
+export function createMermaidQueue() {
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    enqueue<T>(task: () => Promise<T>, isCancelled: () => boolean): Promise<T | null> {
+      const run = tail.then(() => {
+        if (isCancelled()) return null;
+        return task();
+      });
+      tail = run.then(() => undefined, () => undefined);
+      return run;
+    },
+  };
+}
+
+export function setBoundedCacheEntry<K, V>(
+  cache: Map<K, V>,
+  key: K,
+  value: V,
+  limit = MERMAID_CACHE_LIMIT,
+): void {
+  if (limit <= 0) {
+    cache.clear();
+    return;
+  }
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > limit) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
+}

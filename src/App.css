@@ -2732,6 +2732,8 @@ button:disabled {
 .canvas-doc-meta { flex: none; margin-left: auto; color: var(--muted); font: 10px var(--font-mono); }
 .mermaid-figure { display: flex; justify-content: center; margin: 6px 0; padding: 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--code-surface); }
 .mermaid-figure svg { max-width: 100%; height: auto; }
+.mermaid-figure [data-mermaid-href] { cursor: pointer; }
+.mermaid-figure [data-mermaid-href]:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 3px; }
 .mermaid-loading { margin: 6px 0; color: var(--muted); font-size: calc(11px * var(--reading-scale)); }
 .mermaid-fallback { overflow-x: auto; }
 .comment-body pre:last-child { margin-bottom: 0; }
