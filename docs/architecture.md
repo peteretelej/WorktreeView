@@ -168,7 +168,8 @@ normalized domain data through narrow, typed Tauri commands.
   (with a 64-connection sub-limit for SSE streams so long-lived subscribers
   cannot starve RPC or command-API traffic); heads are capped at 64 KiB and
   64 headers, each I/O phase carries a 30 s stall limit, and handler
-  execution carries a 330 s ceiling (above the 300 s fetch timeout). On
+  execution carries a 420 s ceiling (above the 360 s sequential remote
+  probe and fetch budgets). On
   the server (`server.rs`), `GET /events` answers under the same bearer
   evaluation (with reflected CORS headers on 401 responses for webview
   origins) with the push events as server-sent events, fanned out through

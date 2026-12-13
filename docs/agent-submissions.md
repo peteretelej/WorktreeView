@@ -603,8 +603,8 @@ depends on.
   answers `405`).
 - Connections are served concurrently up to bounded limits (128 total
   connections, with a 64-connection SSE sub-limit), with a 30 s per-phase
-  I/O stall limit and a 330 s handler execution ceiling (above the 300 s
-  fetch deadline). Agents doing parallel work should still keep calls small
+  I/O stall limit and a 420 s handler execution ceiling (above the 360 s
+  worst-case sequential remote probe and fetch budget). Agents doing parallel work should still keep calls small
   and avoid tight poll loops.
 - The endpoint binds the address and port configured in the Settings Agent
   API section (loopback `127.0.0.1:9888` by default); nothing is reachable

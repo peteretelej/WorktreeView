@@ -700,8 +700,8 @@ fn beside_git(program: &str) -> Option<String> {
 // read without tripping the phase-5 latency gate threshold (8 s); the
 // bounded content read inherits the local content budget exactly (30 s),
 // and the remote fetch matches the local fetch budget.
-const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
-const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn run_remote_git_budgeted(

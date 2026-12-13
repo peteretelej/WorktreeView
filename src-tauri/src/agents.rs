@@ -207,6 +207,20 @@ pub(crate) async fn authenticate_token_in_pool(pool: &SqlitePool, secret: &str) 
     Some(AgentIdentity { token_id, name })
 }
 
+// Read-only liveness check used after body receipt so a token revoked or
+// deleted mid-request fails closed without recording a second last_used_at write.
+pub(crate) async fn is_agent_token_live_in_pool(pool: &SqlitePool, token_id: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM agent_tokens WHERE id = ? AND revoked_at IS NULL",
+    )
+    .bind(token_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 // The listener's start provisioning: deletes the previous default (plus
 // any revoked rows left by older builds) and inserts a fresh one in one
 // transaction, so the table never accumulates dead defaults. The returned
