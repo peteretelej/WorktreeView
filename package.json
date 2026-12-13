@@ -46,6 +46,7 @@
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.7.2",
     "@tauri-apps/plugin-notification": "^2.4.0",
+    "dompurify": "^3.4.16",
     "lucide-react": "^0.575.0",
     "mermaid": "^12.1.0",
     "react": "^19.1.0",

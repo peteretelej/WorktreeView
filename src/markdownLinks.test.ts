@@ -25,6 +25,8 @@ test("isExternalHref classifies non-deep-link scheme links as external", () => {
 test("isExternalHref keeps repo-relative and empty hrefs internal", () => {
   assert.equal(isExternalHref("src/auth.rs"), false);
   assert.equal(isExternalHref("./src/auth.rs"), false);
+  assert.equal(isExternalHref("Cargo.toml:12"), false);
+  assert.equal(isExternalHref("auth.rs:18-25"), false);
   assert.equal(isExternalHref("#L12"), false);
   assert.equal(isExternalHref(""), false);
   assert.equal(isExternalHref("  "), false);
@@ -37,6 +39,8 @@ test("parseHrefCodeRef resolves bare repo paths to the first line", () => {
 
 test("parseHrefCodeRef resolves line and range forms", () => {
   assert.deepEqual(parseHrefCodeRef("src/auth.rs:18"), { path: "src/auth.rs", start: 18, end: null, sha: null });
+  assert.deepEqual(parseHrefCodeRef("Cargo.toml:12"), { path: "Cargo.toml", start: 12, end: null, sha: null });
+  assert.deepEqual(parseHrefCodeRef("auth.rs:18"), { path: "auth.rs", start: 18, end: null, sha: null });
   assert.deepEqual(parseHrefCodeRef("src/auth.rs:18-25"), { path: "src/auth.rs", start: 18, end: 25, sha: null });
   assert.deepEqual(parseHrefCodeRef("src/auth.rs#L12"), { path: "src/auth.rs", start: 12, end: null, sha: null });
   assert.deepEqual(parseHrefCodeRef("src/auth.rs#L12-L20"), { path: "src/auth.rs", start: 12, end: 20, sha: null });

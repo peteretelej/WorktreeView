@@ -96,6 +96,32 @@ export function resolvePendingCommentJump(
   }
   return resolvePatchAnchorJump(null, externalJump, selectedFilePath);
 }
+
+export function reviewKeyId(key: ReviewKey | null, sourceKey?: string): string {
+  if (!key) return "";
+  return sourceKey !== undefined
+    ? `${sourceKey}\0${key.repoPath}\0${key.baseSha}\0${key.targetKey}\0${key.targetKind}`
+    : `${key.repoPath}\0${key.baseSha}\0${key.targetKey}\0${key.targetKind}`;
+}
+
+export function commentFocusKey(reviewScopeKey: string, focusedCommentId: number | null): string | null {
+  return focusedCommentId === null ? null : `${reviewScopeKey}\0${focusedCommentId}`;
+}
+
+// A pending cross-file comment anchor is canceled if the active review changes
+// or the user navigates to a different file after the anchor was armed.
+export function shouldClearPendingComment(
+  pending: PendingCommentAnchor | null,
+  previousReviewKey: string,
+  currentReviewKey: string,
+  previousFilePath: string | null,
+  currentFilePath: string | null,
+): boolean {
+  if (!pending) return false;
+  if (previousReviewKey !== currentReviewKey) return true;
+  if (previousFilePath !== currentFilePath && currentFilePath !== pending.comment.file_path) return true;
+  return false;
+}
 export type AnchorState = "current" | "moved" | "outdated";
 export type AnchorStatus = { comment_id: number; state: AnchorState; moved_line: number | null };
 // Marker-free patch line with logical line numbers, as match_comment_anchors

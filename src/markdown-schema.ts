@@ -71,6 +71,7 @@ export function buildMermaidConfig(theme: "dark" | "default") {
   return {
     startOnLoad: false,
     securityLevel: "strict" as const,
+    suppressErrorRendering: true,
     theme,
     htmlLabels: false,
     flowchart: { htmlLabels: false },
@@ -83,7 +84,7 @@ export type MermaidLinkAction =
   | { kind: "external"; href: string }
   | { kind: "codeRef"; ref: CodeRef; raw: string };
 
-const MERMAID_EXTERNAL_SCHEME = /^(?:https?:|mailto:)/i;
+const MERMAID_EXTERNAL_SCHEME = /^(?:https?:\/\/|mailto:)/i;
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 
 export function classifyMermaidHref(rawHref: string): MermaidLinkAction | null {
@@ -91,11 +92,53 @@ export function classifyMermaidHref(rawHref: string): MermaidLinkAction | null {
   if (!trimmed) return null;
   if (isDeepLinkHref(trimmed)) return { kind: "deepLink", href: trimmed };
   if (isExternalHref(trimmed) && MERMAID_EXTERNAL_SCHEME.test(trimmed)) {
-    return { kind: "external", href: trimmed };
+    const href = trimmed.replace(MERMAID_EXTERNAL_SCHEME, (prefix) => prefix.toLowerCase());
+    return { kind: "external", href };
   }
   const ref = parseHrefCodeRef(trimmed);
   if (ref) return { kind: "codeRef", ref, raw: trimmed };
   return null;
+}
+
+export type MermaidPurifyAttrHookEvent = {
+  attrName: string;
+  attrValue: string;
+  forceKeepAttr?: boolean | undefined;
+};
+
+export type MermaidPurifyHookHost = {
+  addHook?(entryPoint: "uponSanitizeAttribute", hookFunction: (currentNode: Element, data: MermaidPurifyAttrHookEvent) => void): void;
+  removeHook?(entryPoint: "uponSanitizeAttribute", hookFunction?: (currentNode: Element, data: MermaidPurifyAttrHookEvent) => void): unknown;
+};
+
+// Mermaid's strict sanitizer runs DOMPurify with default IS_ALLOWED_URI, which
+// strips custom `worktreeview://` links and root-level `file.ext:line` refs
+// before scrubMermaidSvgElements inspects the SVG. Preserve only those
+// allowlisted anchor hrefs during mermaid.render(); scrubMermaidSvgElements
+// immediately moves them to data-mermaid-href and removes href/xlink:href.
+export function preserveMermaidAllowlistedHref(
+  currentNode: { localName?: string | null },
+  data: MermaidPurifyAttrHookEvent,
+): void {
+  if (currentNode.localName?.toLowerCase() !== "a") return;
+  const attrName = data.attrName.toLowerCase();
+  if (attrName !== "href" && attrName !== "xlink:href") return;
+  const action = classifyMermaidHref(data.attrValue);
+  if (action && (action.kind === "deepLink" || action.kind === "codeRef")) {
+    data.forceKeepAttr = true;
+  }
+}
+
+export async function withMermaidPurifyHook<T>(
+  purify: MermaidPurifyHookHost,
+  run: () => Promise<T>,
+): Promise<T> {
+  purify.addHook?.("uponSanitizeAttribute", preserveMermaidAllowlistedHref);
+  try {
+    return await run();
+  } finally {
+    purify.removeHook?.("uponSanitizeAttribute", preserveMermaidAllowlistedHref);
+  }
 }
 
 export type MermaidSvgElement = {

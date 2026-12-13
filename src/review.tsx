@@ -21,7 +21,7 @@ import { unwrapLoad, type RemoteLoad } from "./remoteLoads";
 import { CopyButton, Empty, Pager, useLivePaneWidths, usePaneWidth } from "./ui";
 import { capPaneWidths } from "./panes.ts";
 import type { AnchorJump, CommentSelection, DisplaySide, ExternalAnchorJump, PendingCommentAnchor, ReviewComment, ReviewKey } from "./comments";
-import { canonicalBaseSha, nextCommentAnchorNonce, resolvePendingCommentJump } from "./comments";
+import { canonicalBaseSha, commentFocusKey, nextCommentAnchorNonce, resolvePendingCommentJump, reviewKeyId, shouldClearPendingComment } from "./comments";
 export type { AnchorJump };
 
 export const BRANCH_PAGE_SIZE = 50;
@@ -40,11 +40,23 @@ export function useAnchorJump(reversed: boolean, selectedFile: ChangedFile | nul
   const externalNonce = externalJump?.nonce ?? null;
   const externalNonceRef = useRef<number | null>(externalNonce);
   externalNonceRef.current = externalNonce;
+  const reviewScopeKey = comments.identityKey ?? reviewKeyId(comments.key);
+  const selectedFilePath = selectedFile?.path ?? null;
+  const prevScopeRef = useRef({ reviewScopeKey, selectedFilePath });
   useEffect(() => {
     if (externalNonce !== null) {
       setPendingComment((current) => (current && current.externalNonce !== externalNonce ? null : current));
     }
   }, [externalNonce]);
+  useEffect(() => {
+    const prev = prevScopeRef.current;
+    prevScopeRef.current = { reviewScopeKey, selectedFilePath };
+    setPendingComment((current) =>
+      shouldClearPendingComment(current, prev.reviewScopeKey, reviewScopeKey, prev.selectedFilePath, selectedFilePath)
+        ? null
+        : current,
+    );
+  }, [reviewScopeKey, selectedFilePath]);
   function openCommentAnchor(comment: ReviewComment) {
     if (comment.file_path === null) return;
     if (selectedFile?.path !== comment.file_path) {
@@ -623,7 +635,13 @@ export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target
   // A thread opened from the portal scrolls into view in the comments
   // stream and highlights once; retries ride visibility and thread updates.
   // An anchored thread also opens its file and lands the diff on the anchored row.
-  const focusConsumedRef = useRef<number | null>(null);
+  const reviewFocusScope = comments.identityKey
+    || (comments.key
+      ? reviewKeyId(comments.key, sourceKeyOf(resolveSource(repoPath)))
+      : `${sourceKeyOf(resolveSource(repoPath))}\0${repoPath}\0${base}\0${targetName}`);
+  const focusKey = commentFocusKey(reviewFocusScope, focusedCommentId);
+  const focusConsumedRef = useRef<string | null>(null);
+  const lastFocusKeyRef = useRef<string | null>(null);
   const focusHighlightRef = useRef<{ card: Element; timer: number } | null>(null);
   useEffect(() => () => {
     const active = focusHighlightRef.current;
@@ -633,14 +651,20 @@ export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target
     focusHighlightRef.current = null;
   }, []);
   useEffect(() => {
-    if (focusedCommentId === null) {
+    if (lastFocusKeyRef.current !== focusKey) {
+      lastFocusKeyRef.current = focusKey;
+      if (focusConsumedRef.current !== focusKey) {
+        focusConsumedRef.current = null;
+      }
+    }
+    if (focusKey === null || focusedCommentId === null) {
       focusConsumedRef.current = null;
       return;
     }
-    if (focusConsumedRef.current === focusedCommentId) return;
+    if (focusConsumedRef.current === focusKey) return;
     const card = document.querySelector(`.comment-stream-body .comment-thread[data-comment-id="${focusedCommentId}"]`);
     if (!card) return;
-    focusConsumedRef.current = focusedCommentId;
+    focusConsumedRef.current = focusKey;
     const prior = focusHighlightRef.current;
     if (prior) {
       window.clearTimeout(prior.timer);
@@ -656,7 +680,7 @@ export function ReviewView({ repoPath, repoName, liveWorktree, worktrees, target
     focusHighlightRef.current = { card, timer };
     const thread = comments.threads.find((item) => item.comment.id === focusedCommentId);
     if (thread) openCommentAnchor(thread.comment);
-  }, [focusedCommentId, comments.visibleThreads, panes.comments, paneTab]);
+  }, [focusKey, focusedCommentId, comments.visibleThreads, panes.comments, paneTab]);
   useEffect(() => {
     if (!compareOpen) return;
     function onOutside(event: MouseEvent) {

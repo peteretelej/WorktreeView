@@ -12,6 +12,7 @@ import {
   rehypeNormalizeDeepLinkScheme,
   scrubMermaidSvgElements,
   setBoundedCacheEntry,
+  withMermaidPurifyHook,
 } from "./markdown-schema.ts";
 import { parseCodeRef, type CodeRef } from "./comments.ts";
 import { openExternalLink } from "./external.ts";
@@ -154,9 +155,15 @@ function MermaidBlock({ code }: { code: string }) {
           // awaits. buildMermaidConfig locks htmlLabels off even against
           // %%{init}%% directives, and scrubMermaidSvgElements strips
           // foreignObject and native SVG link navigation before DOM insertion.
-          const mermaid = (await import("mermaid")).default;
+          const [{ default: mermaid }, { default: DOMPurify }] = await Promise.all([
+            import("mermaid"),
+            import("dompurify"),
+          ]);
           mermaid.initialize(buildMermaidConfig(theme));
-          const { svg: rendered } = await mermaid.render(figureId, code);
+          const { svg: rendered } = await withMermaidPurifyHook(
+            DOMPurify,
+            () => mermaid.render(figureId, code),
+          );
           const doc = new DOMParser().parseFromString(rendered, "text/html");
           const svgEl = doc.body.firstElementChild;
           if (doc.body.children.length !== 1 || !svgEl || svgEl.localName.toLowerCase() !== "svg") {

@@ -5,6 +5,7 @@ import type { ReviewIdentity } from "./navigation.ts";
 import {
   anchorLabel,
   canonicalBaseSha,
+  commentFocusKey,
   commentJumpTarget,
   commentThreads,
   degradedReviewKey,
@@ -20,8 +21,10 @@ import {
   quoteExcerpt,
   resolvePatchAnchorJump,
   resolvePendingCommentJump,
+  reviewKeyId,
   reviewKeyOf,
   runCommentAction,
+  shouldClearPendingComment,
   toPatchLines,
   type ReviewComment,
 } from "./comments.ts";
@@ -443,6 +446,39 @@ test("resolvePendingCommentJump never replays superseded external jumps while wa
     view: "file",
     nonce: 1002,
   });
+});
+
+test("shouldClearPendingComment cancels pending anchors on review switches and manual navigation away", () => {
+  const pending = {
+    comment: comment({ id: 20, parent_id: null, file_path: "src/b.ts", side: "RIGHT", start_line: 12 }),
+    nonce: -1,
+    externalNonce: null,
+  };
+  const keyA = reviewKeyId({ repoPath: "/repo", baseSha: "aaa", targetKey: "/wt-a", targetKind: "worktree" }, "local");
+  const keyB = reviewKeyId({ repoPath: "/repo", baseSha: "bbb", targetKey: "/wt-b", targetKind: "worktree" }, "local");
+
+  // Switching to the pending anchor's target file keeps the jump armed.
+  assert.equal(shouldClearPendingComment(pending, keyA, keyA, "src/a.ts", "src/b.ts"), false);
+  // Staying on the same file and review keeps the jump armed.
+  assert.equal(shouldClearPendingComment(pending, keyA, keyA, "src/b.ts", "src/b.ts"), false);
+  // Manually selecting another file cancels the pending jump so it never replays later.
+  assert.equal(shouldClearPendingComment(pending, keyA, keyA, "src/b.ts", "src/c.ts"), true);
+  assert.equal(shouldClearPendingComment(pending, keyA, keyA, "src/a.ts", "src/c.ts"), true);
+  assert.equal(shouldClearPendingComment(pending, keyA, keyA, "src/b.ts", null), true);
+  // Switching reviews cancels any pending jump even if the file path matches.
+  assert.equal(shouldClearPendingComment(pending, keyA, keyB, "src/b.ts", "src/b.ts"), true);
+  assert.equal(shouldClearPendingComment(null, keyA, keyB, "src/a.ts", "src/c.ts"), false);
+});
+
+test("commentFocusKey isolates identical numeric focusedCommentId values across reviews and sources", () => {
+  const localReview = reviewKeyId({ repoPath: "/repo", baseSha: "aaa", targetKey: "/wt", targetKind: "worktree" }, "local");
+  const remoteReview = reviewKeyId({ repoPath: "/repo", baseSha: "aaa", targetKey: "/wt", targetKind: "worktree" }, "remote:1");
+  const otherBranch = reviewKeyId({ repoPath: "/repo", baseSha: "bbb", targetKey: "/wt-2", targetKind: "worktree" }, "local");
+
+  assert.equal(commentFocusKey(localReview, null), null);
+  assert.notEqual(commentFocusKey(localReview, 5), commentFocusKey(remoteReview, 5));
+  assert.notEqual(commentFocusKey(localReview, 5), commentFocusKey(otherBranch, 5));
+  assert.equal(commentFocusKey(localReview, 5), commentFocusKey(localReview, 5));
 });
 
 test("draftFromSelection returns null when a selection no longer matches a changed or reversed patch", () => {
