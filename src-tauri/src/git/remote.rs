@@ -1,4 +1,6 @@
-use super::exec::{git_execution_error, is_not_a_repository_diagnostic, read_bounded};
+use super::exec::{
+    git_execution_error, is_not_a_repository_diagnostic, read_bounded, AbortOnDrop,
+};
 use super::parse::{parse_framed_output, FragmentOutput};
 use super::validate::validate_file;
 use crate::CommandError;
@@ -293,16 +295,19 @@ fn allowlisted(args: &[String]) -> Result<(), CommandError> {
         ),
         "diff" => {
             // ext-diff and textconv execute repository-defined converters;
-            // both neutralizations are required, not optional. `--no-index`
-            // serves the untracked patch, diffing `/dev/null` against the one
-            // substituted file operand with its cwd outside the repository.
-            if !rest.iter().any(|arg| arg == "--no-ext-diff")
-                || !rest.iter().any(|arg| arg == "--no-textconv")
+            // both neutralizations are required before `--`, not as path
+            // operands. `--no-index` serves the untracked patch, diffing
+            // `/dev/null` against the one substituted file operand with its
+            // cwd outside the repository.
+            let options_end = rest.iter().position(|arg| arg == "--").unwrap_or(rest.len());
+            let options = &rest[..options_end];
+            if !options.iter().any(|arg| arg == "--no-ext-diff")
+                || !options.iter().any(|arg| arg == "--no-textconv")
             {
                 return Err(refused("diff requires --no-ext-diff and --no-textconv."));
             }
             flags(
-                rest,
+                options,
                 &[
                     "--no-index",
                     "--no-ext-diff",
@@ -313,7 +318,6 @@ fn allowlisted(args: &[String]) -> Result<(), CommandError> {
                     "-z",
                     "-R",
                     "-U3",
-                    "--",
                 ],
                 &[],
             )
@@ -350,11 +354,18 @@ fn allowlisted(args: &[String]) -> Result<(), CommandError> {
         "ls-files" => flags(rest, &["--others", "--exclude-standard", "-z", "--"], &[]),
         "remote" if rest.is_empty() => Ok(()),
         // config without a read subcommand writes (`config user.name x`);
-        // only the two read forms pass.
-        "config" => match rest.first().map(String::as_str) {
-            Some("--get") | Some("--get-regexp") => operands(&rest[1..]),
-            _ => Err(refused("config only reads with --get/--get-regexp.")),
-        },
+        // only the two read forms pass, with optional leading `--null`.
+        "config" => {
+            let rest = if rest.first().map(String::as_str) == Some("--null") {
+                &rest[1..]
+            } else {
+                rest
+            };
+            match rest.first().map(String::as_str) {
+                Some("--get") | Some("--get-regexp") => operands(&rest[1..]),
+                _ => Err(refused("config only reads with --get/--get-regexp.")),
+            }
+        }
         "hash-object" => {
             if rest != ["-t", "tree", "--stdin"] {
                 return Err(refused("hash-object only computes the empty tree."));
@@ -422,20 +433,23 @@ fn neutralized_config(value: &str) -> bool {
     let Some((key, set)) = value.split_once('=') else {
         return false;
     };
-    let Some(name) = key.strip_prefix("filter.") else {
+    let Some(rest) = key.strip_prefix("filter.") else {
         return false;
     };
-    let safe_name = !name.is_empty()
-        && name
+    let filter_name = match set {
+        "cat" => rest
+            .strip_suffix(".clean")
+            .or_else(|| rest.strip_suffix(".process")),
+        "false" => rest.strip_suffix(".required"),
+        _ => None,
+    };
+    let Some(filter_name) = filter_name else {
+        return false;
+    };
+    !filter_name.is_empty()
+        && filter_name
             .chars()
-            .all(|character| !character.is_whitespace() && !character.is_control());
-    match set {
-        "cat" => {
-            safe_name && (name.ends_with(".clean") || name.ends_with(".process"))
-        }
-        "false" => safe_name && name.ends_with(".required"),
-        _ => false,
-    }
+            .all(|character| character != '=' && !character.is_whitespace() && !character.is_control())
 }
 
 // Every option-shaped element must be exactly listed (or match a listed
@@ -703,9 +717,10 @@ async fn run_remote_git_budgeted(
 }
 
 async fn join_read(
-    task: tokio::task::JoinHandle<Result<Vec<u8>, CommandError>>,
+    task: AbortOnDrop<Result<Vec<u8>, CommandError>>,
 ) -> Result<Vec<u8>, CommandError> {
-    task.await
+    task.join()
+        .await
         .map_err(|_| CommandError::new("remote_execution", "The remote output could not be read."))?
 }
 
@@ -718,16 +733,19 @@ async fn run_child(
     mut child: BoxChild,
     budget: Duration,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), CommandError> {
-    let stdout_task = tokio::spawn(read_bounded(child.stdout()));
-    let stderr_task = tokio::spawn(read_bounded(child.stderr()));
+    let stdout_task = AbortOnDrop::new(tokio::spawn(read_bounded(child.stdout())));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(read_bounded(child.stderr())));
     let result = timeout(budget, async {
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| CommandError::new("remote_execution", "The remote command did not finish."))?;
-        let stdout = join_read(stdout_task).await?;
-        let stderr = join_read(stderr_task).await?;
-        Ok::<_, CommandError>((status, stdout, stderr))
+        tokio::try_join!(
+            async {
+                child
+                    .wait()
+                    .await
+                    .map_err(|_| CommandError::new("remote_execution", "The remote command did not finish."))
+            },
+            join_read(stdout_task),
+            join_read(stderr_task),
+        )
     })
     .await;
     match result {
@@ -1994,5 +2012,123 @@ pub(crate) fn batch_fake_spawner(
         .await
         .unwrap_err();
         assert_eq!(error.code, "remote_framing");
+    }
+
+    #[test]
+    fn allowlist_requires_diff_safety_flags_before_double_dash_and_null_config() {
+        for argv in [
+            &[
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^filter\..*\.(clean|process)$",
+            ][..],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--numstat",
+                "-z",
+                "HEAD",
+                "--",
+                ":(literal)src/app.rs",
+            ][..],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                "-weird-name.txt",
+            ][..],
+        ] {
+            assert!(
+                allowlisted(&args_of(argv)).is_ok(),
+                "expected allowlisted: {argv:?}"
+            );
+        }
+
+        for argv in [
+            &["config", "--null", "user.name", "x"][..],
+            &[
+                "-c",
+                "filter..clean=cat",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+            ][..],
+            &["diff", "--", "--no-ext-diff", "--no-textconv"][..],
+            &["diff", "--no-ext-diff", "--", "--no-textconv"][..],
+        ] {
+            let error = allowlisted(&args_of(argv)).unwrap_err();
+            assert_eq!(error.code, "remote_command_refused", "{argv:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_child_fast_fails_oversized_output_kills_child_and_aborts_stderr_reader() {
+        struct PendingReader {
+            _drop_tx: tokio::sync::oneshot::Sender<()>,
+        }
+        impl AsyncRead for PendingReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        struct OversizedStallingChild {
+            stdout: Option<BoxReader>,
+            stderr: Option<BoxReader>,
+            killed: Arc<AtomicBool>,
+        }
+        impl RemoteChild for OversizedStallingChild {
+            fn stdout(&mut self) -> BoxReader {
+                self.stdout.take().unwrap()
+            }
+            fn stderr(&mut self) -> BoxReader {
+                self.stderr.take().unwrap()
+            }
+            fn wait(&mut self) -> BoxWait<'_> {
+                let killed = self.killed.clone();
+                Box::pin(async move {
+                    if killed.load(Ordering::SeqCst) {
+                        Ok(exit_status(1))
+                    } else {
+                        std::future::pending().await
+                    }
+                })
+            }
+            fn kill(&mut self) -> BoxKill<'_> {
+                self.killed.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let killed = Arc::new(AtomicBool::new(false));
+        let child: BoxChild = Box::new(OversizedStallingChild {
+            stdout: Some(Box::new(std::io::Cursor::new(vec![
+                b'a';
+                super::super::MAX_OUTPUT + 1
+            ]))),
+            stderr: Some(Box::new(PendingReader { _drop_tx: drop_tx })),
+            killed: killed.clone(),
+        });
+
+        let started = std::time::Instant::now();
+        let error = run_child(child, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(error.code, "git_output_too_large");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected fast-fail in <1s, took {:?}",
+            started.elapsed()
+        );
+        assert!(killed.load(Ordering::SeqCst), "expected child.kill() to run");
+        let drop_outcome = tokio::time::timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("stderr reader task should be aborted promptly");
+        assert!(drop_outcome.is_err(), "expected drop sentinel sender to be dropped");
     }
 }

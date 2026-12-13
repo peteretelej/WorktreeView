@@ -12,20 +12,29 @@ pub(crate) fn unsupported_filter_error() -> CommandError {
 pub(crate) async fn configured_filter_names(path: &Path) -> Result<Vec<String>, CommandError> {
     let (exit_code, stdout, stderr) = run_git(
         path,
-        &["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+        &["config", "--null", "--get-regexp", r"^filter\..*\.(clean|process)$"],
     )
     .await?;
     match exit_code {
         1 => Ok(Vec::new()),
-        0 => Ok(parse_configured_filter_names(&stdout)),
+        0 => parse_configured_filter_names(&stdout),
         _ => Err(git_execution_error(&stderr)),
     }
 }
 
-pub(crate) fn parse_configured_filter_names(output: &[u8]) -> Vec<String> {    let mut names: Vec<String> = Vec::new();
-    for line in output.split(|byte| *byte == b'\n') {
-        let line = std::str::from_utf8(line).unwrap_or("");
-        let key = line.split(' ').next().unwrap_or("");
+pub(crate) fn parse_configured_filter_names(output: &[u8]) -> Result<Vec<String>, CommandError> {
+    let mut names: Vec<String> = Vec::new();
+    for record in output.split(|byte| *byte == b'\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let key_bytes = record.split(|byte| *byte == b'\n').next().unwrap_or(b"");
+        if !(key_bytes.starts_with(b"filter.")
+            && (key_bytes.ends_with(b".clean") || key_bytes.ends_with(b".process")))
+        {
+            continue;
+        }
+        let key = std::str::from_utf8(key_bytes).map_err(|_| unsupported_filter_error())?;
         let Some(name) = key
             .strip_prefix("filter.")
             .and_then(|rest| {
@@ -40,12 +49,19 @@ pub(crate) fn parse_configured_filter_names(output: &[u8]) -> Vec<String> {    l
             names.push(name.to_string());
         }
     }
-    names
+    Ok(names)
 }
 
-pub(crate) fn filter_override_args(names: &[String]) -> Vec<String> {
+pub(crate) fn filter_override_args(names: &[String]) -> Result<Vec<String>, CommandError> {
     let mut args = Vec::with_capacity(names.len() * 6);
     for name in names {
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|c| c == '=' || c.is_whitespace() || c.is_control())
+        {
+            return Err(unsupported_filter_error());
+        }
         // `cat` keeps worktree content byte-identical: an identity clean filter
         // means the inventory diff compares raw worktree bytes with no conversion
         // and no repository-defined code. The process protocol rejects `cat`
@@ -58,7 +74,7 @@ pub(crate) fn filter_override_args(names: &[String]) -> Vec<String> {
         args.push("-c".into());
         args.push(format!("filter.{name}.required=false"));
     }
-    args
+    Ok(args)
 }
 
 pub(crate) async fn reject_applicable_filters(
@@ -75,7 +91,7 @@ pub(crate) async fn reject_applicable_filters(
         input.push(0);
     }
     let (exit_code, stdout, stderr) = run_git_with_stdin(
-        repo_stdin_git_command(root, &["check-attr", "-z", "--stdin", "filter"]),
+        repo_stdin_git_command(root, &["check-attr", "-z", "--stdin", "filter"])?,
         input,
     )
     .await?;
@@ -129,19 +145,34 @@ mod tests {
     fn parses_configured_filter_names() {
         assert_eq!(
             parse_configured_filter_names(
-                b"filter.lfs.clean git-lfs clean -- %f\nfilter.lfs.process git-lfs filter-process\nfilter.lfs.process git-lfs filter-process\nother.key value\n"
-            ),
+                b"filter.lfs.clean\ngit-lfs clean -- %f\0filter.lfs.process\ngit-lfs filter-process\0filter.lfs.process\ngit-lfs filter-process\0other.key\nvalue\0"
+            )
+            .unwrap(),
             ["lfs"]
         );
-        assert!(parse_configured_filter_names(b"filter..clean x\n").is_empty());
-        assert!(parse_configured_filter_names(b"filter.lfs.smudge x\n").is_empty());
-        assert!(parse_configured_filter_names(b"").is_empty());
+        assert_eq!(
+            parse_configured_filter_names(
+                b"filter.a b.clean\ncmd\0filter.a=b.clean\ncmd\0filter.v.clean\0"
+            )
+            .unwrap(),
+            ["a b", "a=b", "v"]
+        );
+        assert!(parse_configured_filter_names(b"filter..clean\nx\0")
+            .unwrap()
+            .is_empty());
+        assert!(parse_configured_filter_names(b"filter.lfs.smudge\nx\0")
+            .unwrap()
+            .is_empty());
+        assert!(parse_configured_filter_names(b"").unwrap().is_empty());
+        let non_utf8 = parse_configured_filter_names(b"filter.bad\xffname.clean\ncmd\0")
+            .unwrap_err();
+        assert_eq!(non_utf8.code, "git_filter_unsupported");
     }
     #[test]
     fn builds_filter_override_arguments() {
-        assert_eq!(filter_override_args(&[]), Vec::<String>::new());
+        assert_eq!(filter_override_args(&[]).unwrap(), Vec::<String>::new());
         assert_eq!(
-            filter_override_args(&["lfs".into()]),
+            filter_override_args(&["lfs".into()]).unwrap(),
             [
                 "-c",
                 "filter.lfs.clean=cat",
@@ -151,6 +182,10 @@ mod tests {
                 "filter.lfs.required=false"
             ]
         );
+        for bad in ["", "a=b", "a b", "a\tb", "a\nb", "a\x00b"] {
+            let error = filter_override_args(&[bad.into()]).unwrap_err();
+            assert_eq!(error.code, "git_filter_unsupported", "{bad:?}");
+        }
     }
     #[test]
     fn parses_applicable_filter_paths() {
@@ -470,5 +505,29 @@ repo.to_str().unwrap().into(),
         assert!(!marker.exists());
 
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_changes_fails_closed_for_unsupported_filter_names() {
+        for filter_key in ["filter.a=b.clean", "filter.a b.clean"] {
+            let repo = test_repo("unsupported-filter-name");
+            test_git(&repo, &["config", filter_key, "cat"]);
+            std::fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+
+            let pool = test_pool().await;
+            let error = review_changes(
+                &pool,
+                repo.to_str().unwrap(),
+                repo.to_str().unwrap().into(),
+                "HEAD".into(),
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "git_filter_unsupported", "{filter_key}");
+            std::fs::remove_dir_all(repo).unwrap();
+        }
     }
 }

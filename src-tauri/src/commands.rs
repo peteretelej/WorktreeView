@@ -349,6 +349,7 @@ async fn list_worktree_status_remote_with(
                     &worktree.path,
                     vec![
                         "config".into(),
+                        "--null".into(),
                         "--get-regexp".into(),
                         r"^filter\..*\.(clean|process)$".into(),
                     ],
@@ -365,8 +366,21 @@ async fn list_worktree_status_remote_with(
     for (index, worktree) in worktrees.iter().enumerate() {
         let filters = match config_batch.code(index) {
             1 => Vec::new(),
-            0 => parse_configured_filter_names(&config_batch.fragments[index].stdout),
+            0 => match parse_configured_filter_names(&config_batch.fragments[index].stdout) {
+                Ok(filters) => filters,
+                Err(_) => {
+                    probe_slots.push(None);
+                    continue;
+                }
+            },
             _ => {
+                probe_slots.push(None);
+                continue;
+            }
+        };
+        let overrides = match filter_override_args(&filters) {
+            Ok(overrides) => overrides,
+            Err(_) => {
                 probe_slots.push(None);
                 continue;
             }
@@ -374,7 +388,7 @@ async fn list_worktree_status_remote_with(
         probe_slots.push(Some(probes.len()));
         probes.push(crate::git::batch_fragment_at(
             &worktree.path,
-            change_count_args(&filter_override_args(&filters)),
+            change_count_args(&overrides),
         ));
     }
     let probed = if probes.is_empty() {
@@ -429,7 +443,8 @@ async fn worktree_change_count(worktree_path: &Path) -> Result<u32, CommandError
     // --no-optional-locks keeps the file stat-dirty, so the neutralized
     // filters are what keep repository-defined code out of the probe.
     let filters = configured_filter_names(worktree_path).await?;
-    let args = change_count_args(&filter_override_args(&filters));
+    let overrides = filter_override_args(&filters)?;
+    let args = change_count_args(&overrides);
     let args = git_args(&args);
     let (exit_code, stdout, stderr) = run_git(worktree_path, &args).await?;
     if exit_code != 0 {
@@ -2106,7 +2121,7 @@ mod tests {
                 b"worktree /srv/main\nHEAD a\nbranch refs/heads/main\n\nworktree /srv/fe ature\nHEAD b\ndetached\n\n".to_vec(),
             )],
             vec![
-                (0, b"filter.lfs.clean git-lfs clean -- %f\n".to_vec()),
+                (0, b"filter.lfs.clean\ngit-lfs clean -- %f\0".to_vec()),
                 (0, Vec::new()),
             ],
             vec![(0, Vec::new()), (0, Vec::new())],
@@ -2153,6 +2168,48 @@ mod tests {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].path, "/srv/main");
         assert_eq!(statuses[0].changes, None);
+    }
+
+    #[tokio::test]
+    async fn worktree_change_count_fails_closed_for_unsupported_filter_names() {
+        for filter_key in ["filter.a=b.clean", "filter.a b.clean"] {
+            let repo = test_repo("status-unsupported-filter");
+            test_git(&repo, &["config", filter_key, "cat"]);
+            let error = worktree_change_count(&repo).await.unwrap_err();
+            assert_eq!(error.code, "git_filter_unsupported", "{filter_key}");
+            std::fs::remove_dir_all(repo).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_worktree_status_degrades_only_unsupported_filter_worktree() {
+        let (spawner, scripts) = batch_fake_spawner(vec![
+            vec![(
+                0,
+                b"worktree /srv/bad\nHEAD a\nbranch refs/heads/main\n\nworktree /srv/good\nHEAD b\ndetached\n\n"
+                    .to_vec(),
+            )],
+            vec![
+                (0, b"filter.a=b.clean\ncmd\0".to_vec()),
+                (1, Vec::new()),
+            ],
+            vec![(0, Vec::new())],
+        ]);
+        let target =
+            RemoteTarget::from_parts(Some("dev"), "host.example", None, "/srv/repo").unwrap();
+        let statuses = list_worktree_status_remote_with(&spawner, &target)
+            .await
+            .unwrap();
+        assert_eq!(scripts.lock().unwrap().len(), 3);
+        let probes = scripts.lock().unwrap()[2].clone();
+        assert_eq!(probes.matches("-begin").count(), 1);
+        assert!(probes.contains("'/srv/good'"));
+        assert!(!probes.contains("'/srv/bad'"));
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].path, "/srv/bad");
+        assert_eq!(statuses[0].changes, None);
+        assert_eq!(statuses[1].path, "/srv/good");
+        assert_eq!(statuses[1].changes, Some(0));
     }
 
     // The backend-owned taxonomy: connection-level failures carry the

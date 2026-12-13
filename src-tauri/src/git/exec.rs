@@ -213,7 +213,8 @@ fn dir_git_command(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_COMMON_DIR");
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_ATTR_SOURCE");
     for (name, value) in env {
         command.env(name, value);
     }
@@ -284,6 +285,24 @@ pub(crate) async fn fetch_remote_branch(path: &Path, remote: &str, branch: &str)
     Ok(())
 }
 
+pub(super) struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    pub(super) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(handle)
+    }
+
+    pub(super) async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_bounded(
     mut command: Command,
     budget: Duration,
@@ -301,20 +320,29 @@ async fn run_bounded(
         .stderr
         .take()
         .ok_or_else(|| CommandError::new("git_execution", "Git stderr was unavailable."))?;
-    let stdout_task = tokio::spawn(read_bounded(stdout));
-    let stderr_task = tokio::spawn(read_bounded(stderr));
+    let stdout_task = AbortOnDrop::new(tokio::spawn(read_bounded(stdout)));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(read_bounded(stderr)));
     let result = timeout(budget, async {
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git did not finish."))?;
-        let stdout = stdout_task
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git stdout failed."))??;
-        let stderr = stderr_task
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git stderr failed."))??;
-        Ok::<_, CommandError>((status, stdout, stderr))
+        tokio::try_join!(
+            async {
+                child
+                    .wait()
+                    .await
+                    .map_err(|_| CommandError::new("git_execution", "Git did not finish."))
+            },
+            async {
+                stdout_task
+                    .join()
+                    .await
+                    .map_err(|_| CommandError::new("git_execution", "Git stdout failed."))?
+            },
+            async {
+                stderr_task
+                    .join()
+                    .await
+                    .map_err(|_| CommandError::new("git_execution", "Git stderr failed."))?
+            },
+        )
     })
     .await;
     match result {
@@ -353,6 +381,7 @@ pub(crate) fn stdin_git_command(args: &[&str]) -> Command {
         .args(["-c", "core.fsmonitor=false", "-c", "core.attributesFile="])
         .args(args)
         .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env_remove("GIT_ATTR_SOURCE")
         // Spawn outside the launcher's directory: Git discovers repositories from
@@ -388,37 +417,59 @@ pub(crate) async fn run_git_with_stdin(
         .stderr
         .take()
         .ok_or_else(|| CommandError::new("git_execution", "Git stderr was unavailable."))?;
-    let mut stdin_task = tokio::spawn(async move {
-        stdin
-            .write_all(&input)
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git stdin could not be written."))?;
-        stdin
-            .shutdown()
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git stdin could not be closed."))
-    });
-    let mut stdout_task = tokio::spawn(read_bounded(stdout));
-    let mut stderr_task = tokio::spawn(read_bounded(stderr));
+    let stdin_task = AbortOnDrop::new(tokio::spawn(async move {
+        if let Err(error) = stdin.write_all(&input).await {
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(CommandError::new(
+                    "git_execution",
+                    "Git stdin could not be written.",
+                ));
+            }
+            return Ok(());
+        }
+        if let Err(error) = stdin.shutdown().await {
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(CommandError::new(
+                    "git_execution",
+                    "Git stdin could not be closed.",
+                ));
+            }
+        }
+        Ok(())
+    }));
+    let stdout_task = AbortOnDrop::new(tokio::spawn(read_bounded(stdout)));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(read_bounded(stderr)));
     let result = timeout(GIT_TIMEOUT, async {
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git did not finish."))?;
-        (&mut stdin_task)
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git stdin failed."))??;
-        let stdout = (&mut stdout_task)
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git stdout failed."))??;
-        let stderr = (&mut stderr_task)
-            .await
-            .map_err(|_| CommandError::new("git_execution", "Git stderr failed."))??;
-        Ok::<_, CommandError>((status, stdout, stderr))
+        tokio::try_join!(
+            async {
+                child
+                    .wait()
+                    .await
+                    .map_err(|_| CommandError::new("git_execution", "Git did not finish."))
+            },
+            async {
+                stdin_task
+                    .join()
+                    .await
+                    .map_err(|_| CommandError::new("git_execution", "Git stdin failed."))?
+            },
+            async {
+                stdout_task
+                    .join()
+                    .await
+                    .map_err(|_| CommandError::new("git_execution", "Git stdout failed."))?
+            },
+            async {
+                stderr_task
+                    .join()
+                    .await
+                    .map_err(|_| CommandError::new("git_execution", "Git stderr failed."))?
+            },
+        )
     })
     .await;
     match result {
-        Ok(Ok((status, stdout, stderr))) => {
+        Ok(Ok((status, (), stdout, stderr))) => {
             if !status.success() {
                 log::warn!(
                     "git failed ({}): {} | stderr: {}",
@@ -430,22 +481,10 @@ pub(crate) async fn run_git_with_stdin(
             Ok((status.code().unwrap_or(-1), stdout, stderr))
         }
         Ok(Err(error)) => {
-            stdin_task.abort();
-            stdout_task.abort();
-            stderr_task.abort();
-            let _ = stdin_task.await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
             reap_after_kill(&mut child).await;
             Err(error)
         }
         Err(_) => {
-            stdin_task.abort();
-            stdout_task.abort();
-            stderr_task.abort();
-            let _ = stdin_task.await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
             reap_after_kill(&mut child).await;
             log::warn!(
                 "git timed out after {GIT_TIMEOUT:?}: {}",
@@ -467,26 +506,22 @@ pub(crate) fn git_args<'a>(args: &'a [String]) -> Vec<&'a str> {
     args.iter().map(String::as_str).collect()
 }
 
-pub(crate) fn repo_stdin_git_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    hide_console(&mut command);
-    command
+pub(crate) fn repo_stdin_git_command(
+    root: &Path,
+    args: &[&str],
+) -> Result<Command, CommandError> {
+    let mut command = dir_git_command(root, args, &[])?;
+    command.stdin(Stdio::piped());
+    Ok(command)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::test_repo;
     use std::ffi::OsStr;
     #[cfg(unix)]
-    use crate::testutil::{test_git, test_pool, test_repo};
+    use crate::testutil::{test_git, test_pool};
     #[cfg(unix)]
     use crate::review::review_changes;
     #[cfg(unix)]
@@ -678,6 +713,75 @@ mod tests {
         assert!(patch.text.contains("changed"));
         assert!(!marker.exists());
 
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn dir_and_stdin_commands_strip_ambient_attr_source_and_work_tree() {
+        let dir = std::env::temp_dir();
+        let dir_command = dir_git_command(&dir, &["status"], &[]).unwrap();
+        let dir_envs = dir_command.as_std().get_envs().collect::<Vec<_>>();
+        assert!(dir_envs
+            .iter()
+            .any(|(name, value)| *name == OsStr::new("GIT_ATTR_SOURCE") && value.is_none()));
+
+        let stdin_command = stdin_git_command(&["diff", "--no-index", "--", "/dev/null", "-"]);
+        let stdin_envs = stdin_command.as_std().get_envs().collect::<Vec<_>>();
+        assert!(stdin_envs
+            .iter()
+            .any(|(name, value)| *name == OsStr::new("GIT_WORK_TREE") && value.is_none()));
+
+        let missing = dir.join("worktreeview-missing-repo-stdin-probe");
+        let missing_err = repo_stdin_git_command(&missing, &["check-attr", "-z", "--stdin", "filter"])
+            .unwrap_err();
+        assert_eq!(missing_err.code, "project_missing");
+
+        let repo_stdin =
+            repo_stdin_git_command(&dir, &["check-attr", "-z", "--stdin", "filter"]).unwrap();
+        let repo_envs = repo_stdin.as_std().get_envs().collect::<Vec<_>>();
+        for stripped in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_COMMON_DIR",
+            "GIT_ATTR_SOURCE",
+        ] {
+            assert!(
+                repo_envs
+                    .iter()
+                    .any(|(name, value)| *name == OsStr::new(stripped) && value.is_none()),
+                "expected {stripped} to be stripped"
+            );
+        }
+        assert_eq!(
+            repo_envs
+                .iter()
+                .find(|(name, _)| *name == OsStr::new("GIT_NO_LAZY_FETCH"))
+                .and_then(|(_, value)| *value),
+            Some(OsStr::new("1"))
+        );
+        let repo_args: Vec<&OsStr> = repo_stdin.as_std().get_args().collect();
+        assert!(repo_args.windows(2).any(|w| w == [OsStr::new("-c"), OsStr::new("core.fsmonitor=false")]));
+        assert!(repo_args.windows(2).any(|w| w == [OsStr::new("-c"), OsStr::new("diff.autoRefreshIndex=false")]));
+    }
+
+    #[tokio::test]
+    async fn run_git_with_stdin_tolerates_broken_pipe_on_early_exit() {
+        let repo = test_repo("stdin-broken-pipe");
+        let mut command = repo_stdin_git_command(
+            &repo,
+            &["rev-parse", "--verify", "refs/heads/nonexistent-pipe-probe"],
+        )
+        .unwrap();
+        command.env("LC_ALL", "C").env("LANG", "C");
+        let input = vec![b'x'; 512 * 1024];
+        let (exit_code, _stdout, stderr) = run_git_with_stdin(command, input).await.unwrap();
+        assert_ne!(exit_code, 0);
+        assert!(
+            !stderr.is_empty(),
+            "expected git stderr diagnostic when child exits early"
+        );
         std::fs::remove_dir_all(repo).unwrap();
     }
 }
