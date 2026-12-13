@@ -857,6 +857,7 @@ mod tests {
     use super::*;
     use crate::agents::{create_agent_token_in_pool, AgentIdentity};
     use crate::identity::{create_first_admin_in_pool, verify_user_token_in_pool};
+    use crate::store::open_repo_path;
     use crate::testutil::{seed_repo, test_pool, test_repo};
     use crate::transport::{
         ArrivalSink, CommentChange, CommentSink, ListenerStatus, McpStatusHandle, RefreshSink,
