@@ -6,6 +6,7 @@ import {
   connectEventStream,
   connectionLabel,
   connectionSources,
+  fallbackActiveRepo,
   mergeAttention,
   mergePortalActivity,
   mergePortalReviews,
@@ -127,6 +128,13 @@ test("connectionSources lists local first, then one per connection", () => {
   assert.deepEqual(sources[0], { kind: "local" });
   assert.equal(sources[1].kind, "server");
   assert.equal(sources[2].kind, "server");
+});
+
+test("fallbackActiveRepo prefers local repos, then first server project, then empty", () => {
+  assert.deepEqual(fallbackActiveRepo(["/local/a", "/local/b"], connections), { path: "/local/a", connectionId: null });
+  const emptyConn: ServerConnectionRow = { ...lab, id: 1, projects: [] };
+  assert.deepEqual(fallbackActiveRepo([], [emptyConn, home]), { path: "/srv/demo", connectionId: 3 });
+  assert.deepEqual(fallbackActiveRepo([], [emptyConn]), { path: "", connectionId: null });
 });
 
 test("connectionLabel prefers the label and falls back to the host", () => {
@@ -470,6 +478,42 @@ test("connectEventStream closer aborts in-flight fetch and active stream without
 
       assert.equal(abortedStream, true);
       assert.equal(streamCancelled, true);
+      assert.equal(errors.length, 0);
+      assert.equal(timers.pending.length, 0);
+    },
+  );
+});
+
+test("connectEventStream cancels response body without reading when closed right after fetch resolves", async () => {
+  const errors: Array<{ code: string; message: string }> = [];
+  let resolveFetch!: (response: Response) => void;
+  let bodyCancelled = false;
+  let readerAcquired = false;
+
+  const fakeBody = {
+    cancel() {
+      bodyCancelled = true;
+      return Promise.resolve();
+    },
+    getReader() {
+      readerAcquired = true;
+      throw new Error("should not acquire reader after close");
+    },
+  } as unknown as ReadableStream<Uint8Array>;
+
+  await withMockSseEnv(
+    () => new Promise<Response>((resolve) => { resolveFetch = resolve; }),
+    async (timers) => {
+      const close = connectEventStream("http://host:9887", "tok-1", {
+        onEvent() { assert.fail("unexpected event on closed stream"); },
+        onUnestablished(error) { errors.push(error); },
+      });
+      resolveFetch({ ok: true, status: 200, body: fakeBody } as Response);
+      close();
+      await flushAsync();
+
+      assert.equal(bodyCancelled, true);
+      assert.equal(readerAcquired, false);
       assert.equal(errors.length, 0);
       assert.equal(timers.pending.length, 0);
     },
