@@ -97,6 +97,7 @@ async function githubFetch(url, token, accept) {
       "user-agent": "WorktreeView-Release",
       "x-github-api-version": "2022-11-28",
     },
+    signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
     const body = await response.text().catch(() => "");

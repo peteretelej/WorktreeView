@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -147,6 +151,34 @@ jobs:
         timeout-minutes: 5
         run: npm ci
 
+      - name: Prepare WiX version override for prerelease
+        id: wix-config
+        if: matrix.platform == 'windows-latest' && needs.prepare-release.outputs.is_prerelease == 'true'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          base_version="${version%%-*}"
+          if [[ ! "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid base version for WiX override: $base_version" >&2
+            exit 1
+          fi
+          config_path="$(node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            if (!process.env.RUNNER_TEMP) {
+              throw new Error("RUNNER_TEMP is required");
+            }
+            const out = path.join(process.env.RUNNER_TEMP, "tauri-wix-version.json");
+            const config = { bundle: { windows: { wix: { version: process.argv[1] } } } };
+            fs.writeFileSync(out, JSON.stringify(config) + "\n");
+            process.stdout.write(out.replaceAll("\\", "/"));
+          ' "$base_version")"
+          echo "config_path=${config_path}" >> "$GITHUB_OUTPUT"
+
       - name: Build app and upload to draft release
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         timeout-minutes: 50
@@ -158,7 +190,7 @@ jobs:
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
           uploadUpdaterJson: false
           uploadUpdaterSignatures: true
-          args: ${{ matrix.args }}
+          args: ${{ steps.wix-config.outputs.config_path != '' && format('{0} --config "{1}"', matrix.args, steps.wix-config.outputs.config_path) || matrix.args }}
 
       - name: Build server binary
         # a plain cargo build keeps the bundling run feature-free, so the
