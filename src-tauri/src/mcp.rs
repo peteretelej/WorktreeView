@@ -18,7 +18,7 @@ use crate::reviews::{
     MAX_AGENT_MODEL_CHARS,
     review_identity_of_comment, set_comment_resolved_in_pool, Actor,
 };
-use crate::store::{list_repo_rows_in_pool, now_millis, open_repo_path};
+use crate::store::{list_repo_rows_in_pool, now_millis, open_repo_path_as};
 use crate::transport::{
     rpc_error, CommentChange, TransportState, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
     PARSE_ERROR,
@@ -755,7 +755,7 @@ async fn handle_tools_call(
     let outcome: ToolOutcome = match name {
         "add_repo" => {
             let args = tool_args(id, &arguments)?;
-            add_repo(state, args).await
+            add_repo(state, args, &identity).await
         }
         "list_repos" => list_repos(state).await,
         "list_review_targets" => {
@@ -855,10 +855,19 @@ async fn ensure_repo_open(state: &TransportState, repo_path: &str) -> Result<(),
 // same read-only-over-Git open the UI's folder dialog runs, and the
 // project-refreshed announce keeps the open app's sidebar current. Removal
 // stays a human action in the UI.
-async fn add_repo(state: &TransportState, args: AddRepoArgs) -> ToolOutcome {
-    let repo = open_repo_path(&args.path, &state.pool)
-        .await
-        .map_err(|error| error.message)?;
+async fn add_repo(
+    state: &TransportState,
+    args: AddRepoArgs,
+    identity: &AgentIdentity,
+) -> ToolOutcome {
+    let repo = open_repo_path_as(
+        &args.path,
+        &state.pool,
+        crate::events::ACTOR_AGENT,
+        &identity.name,
+    )
+    .await
+    .map_err(|error| error.message)?;
     (state.refreshes)(repo.path());
     payload(repo)
 }
@@ -1045,9 +1054,8 @@ async fn list_review_requests(state: &TransportState, args: ListReviewRequestsAr
 }
 
 // The cross-repo thread sweep: the portal's grouped listing with the
-// tool's own state vocabulary (omitted state answers open threads), then
-// the since and participant filters narrow the grouped rows. Reads stay
-// find-only.
+// tool's own state vocabulary (omitted state answers open threads) and
+// SQL-side since/participant filters. Reads stay find-only.
 async fn list_threads(state: &TransportState, args: ListThreadsArgs) -> ToolOutcome {
     if let Some(state_filter) = args.state.as_deref() {
         if state_filter != THREAD_STATE_OPEN && state_filter != THREAD_STATE_RESOLVED {
@@ -1065,19 +1073,12 @@ async fn list_threads(state: &TransportState, args: ListThreadsArgs) -> ToolOutc
         state: Some(args.state.unwrap_or_else(|| THREAD_STATE_OPEN.to_string())),
         voice: None,
         text: None,
+        since: args.since,
+        participant: args.participant,
     };
-    let mut groups = list_portal_threads_in_pool(&state.pool, &query)
+    let groups = list_portal_threads_in_pool(&state.pool, &query)
         .await
         .map_err(|error| error.message)?;
-    for group in &mut groups {
-        group.threads.retain(|thread| {
-            args.since.map_or(true, |since| thread.last_activity_at >= since)
-                && args.participant.as_deref().map_or(true, |name| {
-                    thread.participants.iter().any(|known| known.author_name == name)
-                })
-        });
-    }
-    groups.retain(|group| !group.threads.is_empty());
     if !state.emit_deep_links {
         return payload(groups);
     }
@@ -4022,5 +4023,112 @@ mod tests {
             .await,
         );
         assert!(server_approve.get("url").is_none());
+    }
+
+    #[tokio::test]
+    async fn add_repo_attributes_repo_added_event_to_calling_agent() {
+        let pool = test_pool().await;
+        let (state, secret) = test_state(pool.clone()).await;
+        let repo_dir = test_repo("mcp-add-repo-actor");
+
+        let created = call_tool_raw(
+            &state,
+            &secret,
+            "add_repo",
+            json!({ "path": repo_dir.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(created["result"]["isError"], false);
+        let repo_path = result_text(&created)["path"].as_str().unwrap().to_string();
+
+        let (actor_kind, actor_name): (String, String) = sqlx::query_as(
+            "SELECT actor_kind, actor_name FROM events WHERE repo_path = ? AND kind = 'repo_added'",
+        )
+        .bind(&repo_path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(actor_kind, "agent");
+        assert_eq!(actor_name, "mcp-agent");
+        std::fs::remove_dir_all(repo_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_threads_filters_since_and_participant_in_sql_past_500_threads() {
+        let pool = test_pool().await;
+        seed_repo(&pool, "/demo").await;
+        let (state, secret) = test_state(pool.clone()).await;
+
+        sqlx::query(
+            "INSERT INTO reviews (repo_path, base_sha, target_key, target_kind, created_at) \
+             VALUES ('/demo', 'base', '/demo', 'worktree', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let review_id: i64 = sqlx::query_scalar("SELECT id FROM reviews WHERE repo_path = '/demo'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        // Older thread authored by dana with a reply by needle-bot (reply-only participant).
+        sqlx::query(
+            "INSERT INTO comments (review_id, parent_id, author_kind, author_name, body, created_at) \
+             VALUES (?, NULL, 'human', 'dana', 'older root', 100)",
+        )
+        .bind(review_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let target_root: i64 = sqlx::query_scalar("SELECT MAX(id) FROM comments")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO comments (review_id, parent_id, author_kind, author_name, body, created_at) \
+             VALUES (?, ?, 'agent', 'needle-bot', 'reply by needle-bot', 500)",
+        )
+        .bind(review_id)
+        .bind(target_root)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 505 newer threads by another participant that would crowd out target_root under post-LIMIT filtering.
+        for index in 0..505 {
+            sqlx::query(
+                "INSERT INTO comments (review_id, parent_id, author_kind, author_name, body, created_at) \
+                 VALUES (?, NULL, 'agent', 'other-bot', 'newer thread', ?)",
+            )
+            .bind(review_id)
+            .bind(1_000 + index as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let matched = call_tool_raw(
+            &state,
+            &secret,
+            "list_threads",
+            json!({ "since": 400, "participant": "needle-bot" }),
+        )
+        .await;
+        assert_eq!(matched["result"]["isError"], false);
+        let groups = result_text(&matched);
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["open_count"], 1);
+        assert_eq!(groups[0]["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["threads"][0]["root_comment_id"], target_root);
+
+        let excluded = call_tool_raw(
+            &state,
+            &secret,
+            "list_threads",
+            json!({ "since": 600, "participant": "needle-bot" }),
+        )
+        .await;
+        assert_eq!(excluded["result"]["isError"], false);
+        assert_eq!(result_text(&excluded), json!([]));
     }
 }

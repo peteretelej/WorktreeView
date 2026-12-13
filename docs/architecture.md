@@ -96,10 +96,10 @@ normalized domain data through narrow, typed Tauri commands.
   carrying a display name (`Human(name)` for the human IPC commands and
   the command API's authenticated user, `Agent(identity)` at the
   endpoint), and ownership is enforced exactly here in one site: any human
-  may edit or delete any human-authored comment (the team's
-  all-members-equal decision), an agent edits or deletes only comments
-  carrying its own `author_token_id`, and agent-owned comments are never
-  human-mutable; replies and resolve toggles are open to any actor. It
+  may edit or delete any comment (human-authored or agent-authored; the
+  team's all-members-equal decision), while an agent edits or deletes only
+  comments carrying its own `author_token_id`; replies and resolve toggles
+  are open to any actor. It
   also owns the submission
   ingest: one `ingest_submission_in_pool` validates schema, vocabulary,
   and size caps against the [client contract](agent-submissions.md),
@@ -161,25 +161,31 @@ normalized domain data through narrow, typed Tauri commands.
   responses on the current Windows host (upstream-report candidate). It
   owns transport concerns only: bearer auth, JSON-RPC 2.0 framing with
   the documented error-code matrix, the command API's route gate
-  (dispatching in `dispatch.rs`), and a coarse 3 MiB pre-parse body
-  guard. Connections are served concurrently, one task each on the
-  listener's runtime, so an open event stream never gates other
-  connections; heads are capped at 64 KiB and 64 headers, and a stalled
-  request is dropped after 30 s. On the server (`server.rs`), `GET
-  /events` answers under the same bearer evaluation with the push
-  events as server-sent events, fanned out through a broadcast channel
-  the injected sinks feed; an event stream trades the whole-connection
-  stall limit for an idle deadline that every write (keepalive comments
-  included) resets, and the desktop listener, whose sinks feed the
-  webview instead, keeps its generic answer for the path. The methods
-  `post_review` and `refresh_repo` delegate to the shared implementations
-  (`ingest_submission_in_pool`, `refresh_repo`) with the authenticated
-  actor; after a successful ingest the endpoint pushes a
-  `submission-received` event, after a successful refresh (including
-  the no-remote no-op, which the shared path announces) a
-  `project-refreshed` event, and after each successful agent comment
-  mutation on the MCP face a `comment-changed` event, all via injected
-  sinks so the handler matrix is testable without an app; the webview
+  (dispatching in `dispatch.rs`), bearer authentication before reading
+  request bodies, bounded `Transfer-Encoding: chunked` framing, and a
+  coarse 3 MiB pre-parse body guard. Connections are served concurrently,
+  one task each on the listener's runtime, capped at 128 total connections
+  (with a 64-connection sub-limit for SSE streams so long-lived subscribers
+  cannot starve RPC or command-API traffic); heads are capped at 64 KiB and
+  64 headers, each I/O phase carries a 30 s stall limit, and handler
+  execution carries a 330 s ceiling (above the 300 s fetch timeout). On
+  the server (`server.rs`), `GET /events` answers under the same bearer
+  evaluation (with reflected CORS headers on 401 responses for webview
+  origins) with the push events as server-sent events, fanned out through
+  a broadcast channel the injected sinks feed; each SSE write carries a
+  bounded 30 s write timeout with 15 s keepalive comments so stalled
+  subscribers are cut cleanly, and the desktop listener, whose sinks feed
+  the webview instead, keeps its generic answer for the path. The methods
+  `post_review`, `refresh_repo`, and `announce_review` delegate to the
+  shared implementations (`ingest_submission_in_pool`, `refresh_repo`,
+  `announce_review_in_pool`) with the authenticated actor; after a
+  successful ingest the endpoint pushes a `submission-received` event,
+  after a successful refresh (including the no-remote no-op, which the
+  shared path announces) or repository open (`add_repo` on MCP or
+  `open_repo` on `dispatch.rs`) a `project-refreshed` event, and after each
+  successful comment mutation on either the MCP face or the human command
+  API (`dispatch.rs`) a `comment-changed` event, all via injected sinks so
+  the handler matrix is testable without an app; the webview
   never listens on a socket. On a successful bind the startup path
   provisions the default token and writes the config file;
   exit shutdown is best-effort and removes the file only when still
@@ -321,8 +327,10 @@ comment ownership; `0003` adds review requests; `0004` adds the `events`
 table; `0005` rebuilds it with an extended kind vocabulary; `0006` marks
 remote project rows; `0007` adds the `users` and `user_tokens` tables;
 `0008` adds the desktop's `server_connections` and `server_projects`
-tables); migration divergence handling is described at the end of this
-section.
+tables; `0009` adds `comments.kind` for canvas document slugs; `0010`
+adds `repo_default_base` for per-project base branch overrides; `0011`
+adds a partial unique index on live `agent_tokens.name`); migration
+divergence handling is described at the end of this section.
 
 The `events` table is the append-only activity log: every review-relevant
 mutation (request lifecycle, submission delivery, comment posts and

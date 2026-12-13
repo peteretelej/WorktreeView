@@ -176,9 +176,9 @@ Canonical routes when composing links directly:
 - The comment body, anchor, severity, and `author_model` (max 200 chars)
   are validated by the same rules the human app enforces. A request note
   is capped at 2000 characters; round budgets are 1-3 (default 2).
-- Connections are served one request at a time with bounded body sizes
-  (3 MiB); tolerate queuing and keep calls small. This is why request
-  discovery polls on a sparse cadence.
+- Connections are served concurrently up to bounded connection limits
+  with a 3 MiB body cap; keep calls small and poll request discovery on
+  a sparse cadence.
 - The token authenticates; `author_model` is self-reported display
   metadata. Do not spoof another agent's name via tokens - mint your own.
 - Review flows never mutate Git state. `refresh_repo` runs the app's

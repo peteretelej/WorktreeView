@@ -496,6 +496,7 @@ pub(crate) async fn open_repo_path_as(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn open_repo_path(path: &str, pool: &SqlitePool) -> Result<Repo, CommandError> {
     open_repo_path_as(path, pool, events::ACTOR_HUMAN, "you").await
 }

@@ -918,6 +918,8 @@ pub(crate) async fn list_portal_threads(
             state: state_filter,
             voice,
             text,
+            since: None,
+            participant: None,
         },
     )
     .await

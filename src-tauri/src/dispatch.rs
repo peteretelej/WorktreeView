@@ -92,10 +92,10 @@ use crate::requests::{list_attention_in_pool, list_requests_in_pool};
 use crate::reviews::{
     create_comment_in_pool, delete_comment_in_pool, edit_comment_in_pool, list_comments_in_pool,
     list_submissions_in_pool, match_comment_anchors_in_pool, reply_comment_in_pool,
-    set_comment_resolved_in_pool, Actor, CommentDraft, PatchLine,
+    review_identity_of_comment, set_comment_resolved_in_pool, Actor, CommentDraft, PatchLine,
 };
-use crate::store::{load_repos, open_repo_path, remove_repo_in_pool};
-use crate::transport::TransportState;
+use crate::store::{load_repos, open_repo_path_as, remove_repo_in_pool};
+use crate::transport::{CommentChange, TransportState};
 use crate::CommandError;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -158,6 +158,25 @@ fn require_admin(user: &User) -> Result<(), Response> {
     }
 }
 
+async fn announce_comment_change(
+    state: &TransportState,
+    comment_id: i64,
+    action: &'static str,
+    actor_name: &str,
+) {
+    if let Ok(Some(review)) = review_identity_of_comment(&state.pool, comment_id).await {
+        (state.comment_changes)(CommentChange {
+            repo_path: review.repo_path,
+            base_sha: crate::git::canonical_base_sha(&review.base_sha).to_string(),
+            target_key: review.target_key,
+            target_kind: review.target_kind,
+            comment_id,
+            action,
+            agent_name: actor_name.to_string(),
+        });
+    }
+}
+
 pub(crate) async fn serve(state: &TransportState, user: &User, command: &str, body: &[u8]) -> Response {
     match route(state, user, command, body).await {
         Ok(response) | Err(response) => response,
@@ -174,7 +193,17 @@ async fn route(
         // Straight dispatch: the human review domain, any member.
         "open_repo" => {
             let args: PathArgs = parse_args(body)?;
-            json_result(open_repo_path(&args.path, &state.pool).await)
+            let result = open_repo_path_as(
+                &args.path,
+                &state.pool,
+                crate::events::ACTOR_HUMAN,
+                &user.name,
+            )
+            .await;
+            if let Ok(repo) = &result {
+                (state.refreshes)(repo.path());
+            }
+            json_result(result)
         }
         "list_repos" => {
             let _: NoArgs = parse_args(body)?;
@@ -277,6 +306,8 @@ async fn route(
                         state: args.state_filter,
                         voice: args.voice,
                         text: args.text,
+                        since: None,
+                        participant: None,
                     },
                 )
                 .await,
@@ -413,19 +444,29 @@ async fn route(
         }
         "create_comment" => {
             let args: CreateCommentArgs = parse_args(body)?;
-            json_result(
-                create_comment_in_pool(
-                    &state.pool,
-                    &args.repo_path,
-                    &args.base_sha,
-                    &args.target_key,
-                    &args.target_kind,
-                    &args.draft,
-                    &Actor::Human(user.name.clone()),
-                    None,
-                )
-                .await,
+            let result = create_comment_in_pool(
+                &state.pool,
+                &args.repo_path,
+                &args.base_sha,
+                &args.target_key,
+                &args.target_kind,
+                &args.draft,
+                &Actor::Human(user.name.clone()),
+                None,
             )
+            .await;
+            if let Ok(comment) = &result {
+                (state.comment_changes)(CommentChange {
+                    repo_path: args.repo_path,
+                    base_sha: crate::git::canonical_base_sha(&args.base_sha).to_string(),
+                    target_key: args.target_key,
+                    target_kind: args.target_kind,
+                    comment_id: comment.id(),
+                    action: "created",
+                    agent_name: user.name.clone(),
+                });
+            }
+            json_result(result)
         }
         "list_comments" => {
             let args: ReviewIdentityArgs = parse_args(body)?;
@@ -455,52 +496,77 @@ async fn route(
         }
         "reply_comment" => {
             let args: ReplyArgs = parse_args(body)?;
-            json_result(
-                reply_comment_in_pool(
-                    &state.pool,
-                    args.parent_id,
-                    &args.body,
-                    args.severity,
-                    &Actor::Human(user.name.clone()),
-                    None,
-                )
-                .await,
+            let result = reply_comment_in_pool(
+                &state.pool,
+                args.parent_id,
+                &args.body,
+                args.severity,
+                &Actor::Human(user.name.clone()),
+                None,
             )
+            .await;
+            if let Ok(comment) = &result {
+                announce_comment_change(state, comment.id(), "replied", &user.name).await;
+            }
+            json_result(result)
         }
         "set_comment_resolved" => {
             let args: ResolveArgs = parse_args(body)?;
-            json_result(
-                set_comment_resolved_in_pool(
-                    &state.pool,
-                    args.comment_id,
-                    args.resolved,
-                    &Actor::Human(user.name.clone()),
-                )
-                .await,
+            let result = set_comment_resolved_in_pool(
+                &state.pool,
+                args.comment_id,
+                args.resolved,
+                &Actor::Human(user.name.clone()),
             )
+            .await;
+            if let Ok(comment) = &result {
+                let action = if args.resolved { "resolved" } else { "unresolved" };
+                announce_comment_change(state, comment.id(), action, &user.name).await;
+            }
+            json_result(result)
         }
         "edit_comment" => {
             let args: EditArgs = parse_args(body)?;
-            json_result(
-                edit_comment_in_pool(
-                    &state.pool,
-                    args.comment_id,
-                    &args.body,
-                    &Actor::Human(user.name.clone()),
-                )
-                .await,
+            let result = edit_comment_in_pool(
+                &state.pool,
+                args.comment_id,
+                &args.body,
+                &Actor::Human(user.name.clone()),
             )
+            .await;
+            if let Ok(comment) = &result {
+                announce_comment_change(state, comment.id(), "edited", &user.name).await;
+            }
+            json_result(result)
         }
         "delete_comment" => {
             let args: CommentArgs = parse_args(body)?;
-            json_result(
-                delete_comment_in_pool(
-                    &state.pool,
-                    args.comment_id,
-                    &Actor::Human(user.name.clone()),
-                )
-                .await,
+            // The row is gone after the delete, so capture its review identity first
+            // and emit only when the delete succeeds.
+            let review = review_identity_of_comment(&state.pool, args.comment_id)
+                .await
+                .ok()
+                .flatten();
+            let result = delete_comment_in_pool(
+                &state.pool,
+                args.comment_id,
+                &Actor::Human(user.name.clone()),
             )
+            .await;
+            if result.is_ok() {
+                if let Some(review) = review {
+                    (state.comment_changes)(CommentChange {
+                        repo_path: review.repo_path,
+                        base_sha: crate::git::canonical_base_sha(&review.base_sha).to_string(),
+                        target_key: review.target_key,
+                        target_kind: review.target_kind,
+                        comment_id: args.comment_id,
+                        action: "deleted",
+                        agent_name: user.name.clone(),
+                    });
+                }
+            }
+            json_result(result)
         }
         "match_comment_anchors" => {
             let args: AnchorsArgs = parse_args(body)?;
@@ -791,9 +857,10 @@ mod tests {
     use super::*;
     use crate::agents::{create_agent_token_in_pool, AgentIdentity};
     use crate::identity::{create_first_admin_in_pool, verify_user_token_in_pool};
-    use crate::testutil::{seed_repo, test_pool};
+    use crate::testutil::{seed_repo, test_pool, test_repo};
     use crate::transport::{
-        CommentSink, ListenerStatus, McpStatusHandle, ArrivalSink, RefreshSink, RequestChangeSink,
+        ArrivalSink, CommentChange, CommentSink, ListenerStatus, McpStatusHandle, RefreshSink,
+        RequestChangeSink,
     };
     use std::sync::{Arc, Mutex};
 
@@ -1154,5 +1221,105 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&worktree);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn open_repo_and_comment_routes_emit_sse_and_attribute_actor() {
+        let pool = test_pool().await;
+        let (admin, _) = admin_and_member(&pool).await;
+        let refreshes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let refreshes_sink = Arc::clone(&refreshes);
+        let comment_changes: Arc<Mutex<Vec<CommentChange>>> = Arc::new(Mutex::new(Vec::new()));
+        let comment_sink = Arc::clone(&comment_changes);
+        let state = TransportState {
+            pool: pool.clone(),
+            arrivals: noop_arrivals(),
+            refreshes: Arc::new(move |repo_path: &str| {
+                refreshes_sink.lock().unwrap().push(repo_path.to_string());
+            }),
+            comment_changes: Arc::new(move |change| {
+                comment_sink.lock().unwrap().push(change);
+            }),
+            request_changes: noop_request_changes(),
+            status: status_handle(),
+            events: None,
+            emit_deep_links: false,
+        };
+
+        let repo_dir = test_repo("dispatch-sse-actor");
+        let open_args = serde_json::json!({ "path": repo_dir.to_string_lossy() });
+        let response = serve(&state, &admin, "open_repo", open_args.to_string().as_bytes()).await;
+        let (status, opened) = body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let repo_path = opened["path"].as_str().unwrap().to_string();
+        assert_eq!(*refreshes.lock().unwrap(), vec![repo_path.clone()]);
+
+        let (actor_kind, actor_name): (String, String) = sqlx::query_as(
+            "SELECT actor_kind, actor_name FROM events WHERE repo_path = ? AND kind = 'repo_added'",
+        )
+        .bind(&repo_path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(actor_kind, "human");
+        assert_eq!(actor_name, "ops");
+
+        let empty_tree_sha = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let create_args = serde_json::json!({
+            "repoPath": repo_path,
+            "baseSha": empty_tree_sha,
+            "targetKey": repo_path,
+            "targetKind": "worktree",
+            "draft": { "body": "initial note", "lines": [] },
+        });
+        let response = serve(&state, &admin, "create_comment", create_args.to_string().as_bytes()).await;
+        let (status, created) = body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let root_id = created["id"].as_i64().unwrap();
+
+        let reply_args = serde_json::json!({ "parentId": root_id, "body": "follow up" });
+        let response = serve(&state, &admin, "reply_comment", reply_args.to_string().as_bytes()).await;
+        let (status, replied) = body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let reply_id = replied["id"].as_i64().unwrap();
+
+        let resolve_args = serde_json::json!({ "commentId": root_id, "resolved": true });
+        let response = serve(&state, &admin, "set_comment_resolved", resolve_args.to_string().as_bytes()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let unresolve_args = serde_json::json!({ "commentId": root_id, "resolved": false });
+        let response = serve(&state, &admin, "set_comment_resolved", unresolve_args.to_string().as_bytes()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let edit_args = serde_json::json!({ "commentId": root_id, "body": "edited note" });
+        let response = serve(&state, &admin, "edit_comment", edit_args.to_string().as_bytes()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let delete_args = serde_json::json!({ "commentId": root_id });
+        let response = serve(&state, &admin, "delete_comment", delete_args.to_string().as_bytes()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let recorded = comment_changes.lock().unwrap();
+        let summary: Vec<(&str, i64, &str, &str)> = recorded
+            .iter()
+            .map(|c| (c.action, c.comment_id, c.base_sha.as_str(), c.agent_name.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("created", root_id, "empty-tree", "ops"),
+                ("replied", reply_id, "empty-tree", "ops"),
+                ("resolved", root_id, "empty-tree", "ops"),
+                ("unresolved", root_id, "empty-tree", "ops"),
+                ("edited", root_id, "empty-tree", "ops"),
+                ("deleted", root_id, "empty-tree", "ops"),
+            ]
+        );
+        for change in recorded.iter() {
+            assert_eq!(change.repo_path, repo_path);
+            assert_eq!(change.target_key, repo_path);
+            assert_eq!(change.target_kind, "worktree");
+        }
+        std::fs::remove_dir_all(repo_dir).unwrap();
     }
 }

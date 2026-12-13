@@ -34,10 +34,13 @@ worktreeview-server serve [--home <dir>] [--bind <addr:port>]
 ```
 
 `--bind` defaults to `127.0.0.1:9890`, one port above the desktop's
-9888, so a desktop app and a server coexist on one host. A bind failure
+9888, so a desktop app and a server coexist on one host; bracketed IPv6
+literals such as `--bind [::1]:9890` are also accepted. A bind failure
 is fatal for the server: the reason lands on stderr and the process
 exits nonzero, with no config file and no default token left behind for
-a dead endpoint. On a successful bind the server provisions the default
+a dead endpoint. An unexpected listener exit after startup likewise logs
+to stderr and exits nonzero so systemd (`Restart=on-failure`) or Docker
+restart policies restart the process. On a successful bind the server provisions the default
 agent token and writes `config.json` `{port, token}` into the server
 home; the file is rewritten at every start, and agents discover the
 server exactly as [connect-an-agent.md](connect-an-agent.md) describes,
@@ -135,7 +138,9 @@ The default bind is loopback because the bearer token, not the
 network, is the authentication boundary (see
 [safety-model.md](safety-model.md)). To serve other hosts, terminate
 TLS at a reverse proxy and forward to the loopback listener, so the
-bearer tokens never cross the network in clear text:
+bearer tokens never cross the network in clear text. The server accepts
+bounded `Transfer-Encoding: chunked` POST bodies (up to the 3 MiB
+transport guard) from HTTP/1.1 reverse proxies:
 
 ```
 server {

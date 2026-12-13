@@ -520,6 +520,8 @@ pub(crate) struct PortalThreadQuery {
     pub(crate) state: Option<String>,
     pub(crate) voice: Option<String>,
     pub(crate) text: Option<String>,
+    pub(crate) since: Option<i64>,
+    pub(crate) participant: Option<String>,
 }
 
 // The text needle becomes a bounded LIKE pattern: `%` and `_` in the needle
@@ -600,11 +602,68 @@ async fn reply_participants_for_roots(
     Ok(participants)
 }
 
+// Shared filter predicates pushed onto both the main thread listing query
+// and the batched open_count query so displayed rows and open_count chips
+// never diverge.
+fn push_thread_filters(
+    builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    voice_kind: Option<&'static str>,
+    needle: Option<&str>,
+    since: Option<i64>,
+    participant: Option<&str>,
+) {
+    if let Some(kind) = voice_kind {
+        builder
+            .push(" AND (c.author_kind = ")
+            .push_bind(kind)
+            .push(
+                " OR EXISTS(SELECT 1 FROM comments AS r \
+                 WHERE r.parent_id = c.id AND r.author_kind = ",
+            )
+            .push_bind(kind)
+            .push("))");
+    }
+    if let Some(text) = needle {
+        // push_bind emits the placeholder itself: the LIKE patterns ride as
+        // binds between the pushed SQL fragments, never inline `?` marks.
+        builder
+            .push(" AND (c.body LIKE ")
+            .push_bind(like_pattern(text))
+            .push(
+                " ESCAPE '\\' OR EXISTS(SELECT 1 FROM comments AS r \
+                 WHERE r.parent_id = c.id AND r.body LIKE ",
+            )
+            .push_bind(like_pattern(text))
+            .push(" ESCAPE '\\'))");
+    }
+    if let Some(since) = since {
+        builder
+            .push(
+                " AND MAX(c.created_at, COALESCE(\
+                 (SELECT MAX(r.created_at) FROM comments AS r WHERE r.parent_id = c.id), \
+                 c.created_at)) >= ",
+            )
+            .push_bind(since);
+    }
+    if let Some(name) = participant {
+        builder
+            .push(" AND (c.author_name = ")
+            .push_bind(name.to_string())
+            .push(
+                " OR EXISTS(SELECT 1 FROM comments AS r \
+                 WHERE r.parent_id = c.id AND r.author_name = ",
+            )
+            .push_bind(name.to_string())
+            .push("))");
+    }
+}
+
 // The threads tab's listing: every root comment grouped by change, newest
 // activity first, optionally narrowed by exact repo, state, participant
-// voice, and a LIKE needle over root and reply bodies. Open counts count
-// each group's open threads regardless of the state filter so the chips
-// keep their meaning, and the state filter only narrows the rows.
+// voice, text needle, activity timestamp, and participant name before
+// LIMIT 500. Open counts come from one batched SQL query using the same
+// non-state filters so open_count chips stay exact even under state filters
+// or when a repo exceeds the row cap.
 pub(crate) async fn list_portal_threads_in_pool(
     pool: &SqlitePool,
     query: &PortalThreadQuery,
@@ -622,39 +681,39 @@ pub(crate) async fn list_portal_threads_in_pool(
         )));
     }
 
-    // The dynamic pieces come from a fixed vocabulary and every value rides
-    // as a bound parameter, so QueryBuilder carries the composed query.
-    let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(THREAD_ROOTS_QUERY);
-    if let Some(repo) = &query.repo_path {
-        builder.push(" AND rv.repo_path = ").push_bind(repo.clone());
-    }
     // The voice id is plural ("agents"); the stored author_kind is singular.
     let voice_kind = match voice {
         THREAD_VOICE_HUMAN => Some("human"),
         THREAD_VOICE_AGENTS => Some("agent"),
         _ => None,
     };
-    if let Some(kind) = voice_kind {
-        builder.push(&format!(
-            " AND (c.author_kind = '{kind}' OR EXISTS(SELECT 1 FROM comments AS r \
-             WHERE r.parent_id = c.id AND r.author_kind = '{kind}'))"
-        ));
-    }
     let needle = query
         .text
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    if let Some(text) = needle {
-        // push_bind emits the placeholder itself: the LIKE patterns ride as
-        // binds between the pushed SQL fragments, never inline `?` marks.
-        builder
-            .push(" AND (c.body LIKE ")
-            .push_bind(like_pattern(text))
-            .push(" ESCAPE '\\' OR EXISTS(SELECT 1 FROM comments AS r \
-                   WHERE r.parent_id = c.id AND r.body LIKE ")
-            .push_bind(like_pattern(text))
-            .push(" ESCAPE '\\'))");
+
+    // The dynamic pieces come from a fixed vocabulary and every value rides
+    // as a bound parameter, so QueryBuilder carries the composed query.
+    let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(THREAD_ROOTS_QUERY);
+    if let Some(repo) = &query.repo_path {
+        builder.push(" AND rv.repo_path = ").push_bind(repo.clone());
+    }
+    push_thread_filters(
+        &mut builder,
+        voice_kind,
+        needle,
+        query.since,
+        query.participant.as_deref(),
+    );
+    match state {
+        THREAD_STATE_OPEN => {
+            builder.push(" AND c.resolved_at IS NULL");
+        }
+        THREAD_STATE_RESOLVED => {
+            builder.push(" AND c.resolved_at IS NOT NULL");
+        }
+        _ => {}
     }
     builder
         .push(THREAD_ROOTS_ORDER)
@@ -715,10 +774,8 @@ pub(crate) async fn list_portal_threads_in_pool(
     let root_ids: Vec<i64> = roots.iter().map(|(root, _)| root.root_comment_id).collect();
     let mut reply_participants = reply_participants_for_roots(pool, &root_ids).await?;
 
-    // Group before the state filter so a group's open count covers all of
-    // its threads no matter which state chip is active. Group order follows
-    // the rows' newest-first activity: a group enters when its newest
-    // thread is seen.
+    // Group order follows the rows' newest-first activity: a group enters
+    // when its newest matching thread is seen.
     let mut groups: Vec<PortalThreadGroup> = Vec::new();
     let mut group_index: std::collections::HashMap<(String, String, String), usize> =
         std::collections::HashMap::new();
@@ -772,17 +829,60 @@ pub(crate) async fn list_portal_threads_in_pool(
                 groups.len() - 1
             }
         };
-        if row.resolved_at.is_none() {
-            groups[index].open_count += 1;
+        groups[index].threads.push(row);
+    }
+
+    if !groups.is_empty() {
+        let mut seen_repos = std::collections::HashSet::new();
+        let distinct_repos: Vec<&str> = groups
+            .iter()
+            .filter_map(|group| {
+                seen_repos
+                    .insert(group.repo_path.as_str())
+                    .then_some(group.repo_path.as_str())
+            })
+            .collect();
+        let mut count_builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT rv.repo_path, rv.target_key, rv.target_kind, COUNT(*) AS open_count \
+             FROM comments AS c \
+             JOIN reviews AS rv ON rv.id = c.review_id \
+             WHERE c.parent_id IS NULL AND c.resolved_at IS NULL AND rv.repo_path IN (",
+        );
+        for (index, repo) in distinct_repos.iter().enumerate() {
+            if index > 0 {
+                count_builder.push(",");
+            }
+            count_builder.push_bind((*repo).to_string());
         }
-        let matches_state = state == STATE_ALL
-            || (state == THREAD_STATE_OPEN && row.resolved_at.is_none())
-            || (state == THREAD_STATE_RESOLVED && row.resolved_at.is_some());
-        if matches_state {
-            groups[index].threads.push(row);
+        count_builder.push(")");
+        push_thread_filters(
+            &mut count_builder,
+            voice_kind,
+            needle,
+            query.since,
+            query.participant.as_deref(),
+        );
+        count_builder.push(" GROUP BY rv.repo_path, rv.target_key, rv.target_kind");
+
+        let mut open_counts: std::collections::HashMap<(String, String, String), i64> =
+            std::collections::HashMap::new();
+        for row in count_builder.build().fetch_all(pool).await? {
+            let key = (
+                row.try_get::<String, _>("repo_path")?,
+                row.try_get::<String, _>("target_key")?,
+                row.try_get::<String, _>("target_kind")?,
+            );
+            open_counts.insert(key, row.try_get("open_count")?);
+        }
+        for group in &mut groups {
+            let key = (
+                group.repo_path.clone(),
+                group.target_key.clone(),
+                group.target_kind.clone(),
+            );
+            group.open_count = open_counts.get(&key).copied().unwrap_or(0);
         }
     }
-    groups.retain(|group| !group.threads.is_empty());
     Ok(groups)
 }
 
@@ -1981,5 +2081,63 @@ mod tests {
         }
         let matches = search_portal_in_pool(&pool, "needle").await.unwrap();
         assert_eq!(matches.comments.len(), SEARCH_SCOPE_LIMIT, "each scope caps at its constant");
+    }
+
+    #[tokio::test]
+    async fn sql_state_filtering_finds_older_open_thread_past_500_resolved_threads() {
+        let pool = test_pool().await;
+        seed_repo(&pool, REPO).await;
+        let older_open = seed_thread(
+            &pool,
+            REPO,
+            "base-open",
+            "/wt-shared",
+            ("human", "dana"),
+            "still open",
+            100,
+            None,
+        )
+        .await;
+        for index in 0..505 {
+            let resolved_id = seed_thread(
+                &pool,
+                REPO,
+                "base-open",
+                "/wt-shared",
+                ("human", "dana"),
+                "already resolved",
+                1_000 + index as i64,
+                None,
+            )
+            .await;
+            resolve_root(&pool, resolved_id, 2_000 + index as i64).await;
+        }
+
+        let open_groups = threads(
+            &pool,
+            &PortalThreadQuery {
+                repo_path: Some(REPO.into()),
+                state: Some(THREAD_STATE_OPEN.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(open_groups.len(), 1);
+        assert_eq!(open_groups[0].open_count, 1);
+        assert_eq!(open_groups[0].threads.len(), 1);
+        assert_eq!(open_groups[0].threads[0].root_comment_id, older_open);
+
+        let resolved_groups = threads(
+            &pool,
+            &PortalThreadQuery {
+                repo_path: Some(REPO.into()),
+                state: Some(THREAD_STATE_RESOLVED.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(resolved_groups.len(), 1);
+        assert_eq!(resolved_groups[0].threads.len(), THREAD_ROW_LIMIT);
+        assert_eq!(resolved_groups[0].open_count, 1);
     }
 }

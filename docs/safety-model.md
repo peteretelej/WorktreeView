@@ -66,10 +66,10 @@ for every caller on every face.
   routes, enforced server-side from the authenticated identity; no client
   claim is trusted. Deleting the last admin is refused by the server.
 - Comments and threads are shared with one recorded ownership decision:
-  any member may edit or delete any human-authored comment, and an agent
-  may edit or delete only comments carrying its own token's ownership;
-  agent-owned comments are never human-editable. Replies and resolve
-  toggles are open to every actor.
+  any human member may edit or delete any comment (human-authored or
+  agent-authored), while an agent may edit or delete only comments
+  carrying its own token's ownership. Replies and resolve toggles are open
+  to every actor.
 - Every mutation attributes to its actor: human actions record the
   authenticated account's name in events and comment authorship exactly as
   agent actions record the token's identity. Deleted accounts and tokens
@@ -214,7 +214,8 @@ for every caller on every face.
   the app (or server) process. On the desktop it binds the address and
   port configured in Settings (loopback `127.0.0.1:9888` by default; a
   bind failure is shown in Settings and never blocks startup) and serves
-  the raw JSON-RPC methods `post_review` and `refresh_repo` plus the
+  the raw JSON-RPC methods `post_review`, `refresh_repo`, and
+  `announce_review` plus the
   stateless MCP face at `POST /mcp`; the server binds its configured
   address with a loopback default, and a failed bind is fatal because a
   headless server has nothing else to do. Bearer authentication is
@@ -227,10 +228,12 @@ for every caller on every face.
   current boot's default agent token. Beyond loopback the token is the
   real authentication boundary, now for humans as much as for agents;
   locally it still guards accidents.
-- Transport limits apply to every face alike: bounded heads and bodies, a
-  stall deadline per request, concurrent connection tasks, and identical
-  refusals for missing, wrong, and revoked tokens so callers cannot probe
-  which tokens exist.
+- Transport limits apply to every face alike: bearer authentication runs
+  before reading request bodies, total concurrency is capped (128
+  connections, 64 SSE streams), heads and bodies are bounded, each I/O
+  phase carries a 30 s stall limit alongside a 330 s handler execution
+  ceiling, and refusals are identical for missing, wrong, and revoked
+  tokens so callers cannot probe which tokens exist.
 - The desktop client is also an outbound network client of user-configured
   servers. Connecting a WorktreeView server in Settings stores its URL and
   the account's bearer token in the local store, plaintext, at the same

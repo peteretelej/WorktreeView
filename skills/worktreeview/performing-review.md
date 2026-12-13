@@ -9,8 +9,9 @@ that makes several reviewers work.
 
 Discovery is poll-based - the API has no subscriptions - so check the
 queue on a sparse cadence: once at task start, then every few minutes
-while idle. The listener serves connections serially, so a tight poll
-loop only queues behind itself.
+while idle. The listener handles bounded concurrent connections, so a
+tight poll loop only wastes connection capacity and repeats the same
+read.
 
 Call `list_review_requests` with **no filters**: it answers the cross-repo
 open queue, each row carrying the identity, `status`, `note`, `lenses`,
