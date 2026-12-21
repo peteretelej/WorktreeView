@@ -1,21 +1,26 @@
-import { useMemo, useRef, type MouseEvent } from "react";
+import { useMemo, useRef, useState, type MouseEvent } from "react";
 import { ChevronsLeft, ChevronsRight, GitBranch, Maximize2, MessageSquare, Minimize2, MoreHorizontal, Pin, Search, X } from "lucide-react";
 import { copyText } from "./clipboard";
 import { changesLabel, isDefaultRow, isMainBranchRow, relativeTime, shortToken, STALE_AFTER_SECONDS } from "./format";
 import type { BranchInventory, ReviewScope, SurfaceListing, Worktree } from "./navigation";
 import { workingChangesBase } from "./reviewPresets";
-import { inventoryRows, type InventoryRow, type InventorySource } from "./surfaces";
+import { inventoryRows, matchInventory, scopeInventory, searchOverview, type InventoryRow, type Overview } from "./surfaces";
 import { CopyButton, Pager, UpdatedStamp } from "./ui";
 
 const tabs = [
-  { id: "worktrees", label: "Worktrees", filter: "Filter worktrees", pager: "Worktree pages" },
-  { id: "branches", label: "Branches", filter: "Filter branches", pager: "Branch pages" },
-  { id: "remote", label: "Remote", filter: "Filter remote branches", pager: "Remote branch pages" },
-  { id: "archived", label: "Archived", filter: "Filter archived", pager: "Archived pages" },
+  { id: "worktrees", label: "Worktrees", pager: "Worktree pages" },
+  { id: "branches", label: "Branches", pager: "Branch pages" },
+  { id: "remote", label: "Remote", pager: "Remote branch pages" },
+  { id: "archived", label: "Archived", pager: "Archived pages" },
 ] as const;
+const results = { id: "results", label: "Results", pager: "Result pages" } as const;
+const sources = { worktrees: "Worktree", branches: "Local", remote: "Remote", archived: "Archived" };
 
-export const initialOverview = { tab: "worktrees" as InventorySource, query: "", page: 0, pinned: false, expanded: false };
-type Overview = typeof initialOverview;
+function highlight(text: string, needle: string) {
+  const at = needle ? text.toLowerCase().indexOf(needle) : -1;
+  if (at < 0) return text;
+  return <>{text.slice(0, at)}<mark>{text.slice(at, at + needle.length)}</mark>{text.slice(at + needle.length)}</>;
+}
 type Props = {
   state: Overview;
   onChange: (next: Overview) => void;
@@ -37,11 +42,14 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
   const { tab, query, expanded } = state;
   const rows = useMemo(() => inventoryRows(worktrees, inventory, listing), [worktrees, inventory, listing]);
   const needle = query.trim().toLowerCase();
-  const matches = rows.filter(row => !needle || [row.name, row.identity, row.head, row.worktree?.branch, row.branch?.subject, row.branch?.author, row.gone?.label, row.gone?.detail].some(value => value?.toLowerCase().includes(needle)));
+  const matches = useMemo(() => matchInventory(rows, needle), [rows, needle]);
   const pinned = state.pinned && tab !== "archived" && !!onPin;
-  const scoped = pinned ? matches.filter(row => row.pinned) : matches;
-  const items = scoped.filter(row => row.source === tab);
-  const active = tabs.find(t => t.id === tab)!;
+  const { items, counts } = useMemo(() => scopeInventory(matches, { ...state, pinned }), [matches, tab, pinned, state.includeArchived]);
+  const activeTabs = needle ? [results, ...tabs] : tabs;
+  const active = activeTabs.find(t => t.id === tab)!;
+  const filter = tab === "archived" ? "Filter archived" : "Search branches and worktrees";
+  const [cursor, setCursor] = useState(-1);
+  const input = useRef<HTMLInputElement>(null);
   const size = tab === "worktrees" ? 100 : 50;
   const pages = Math.max(1, Math.ceil(items.length / size));
   const page = Math.min(state.page, pages - 1);
@@ -50,15 +58,20 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
   const pinDrop = useRef<HTMLButtonElement>(null);
   const drag = useRef<{ x: number; y: number; id: number } | null>(null);
   const update = (patch: Partial<Overview>) => {
+    setCursor(-1);
     onChange({ ...state, page: 0, ...patch });
     list.current?.scrollTo(0, 0);
   };
-  const branchPending = !inventory && (tab === "branches" || tab === "remote");
+  const branchPending = !inventory && (tab === "results" || tab === "branches" || tab === "remote");
   const emptyLabel = tab === "archived" ? "archived surfaces" : tab === "remote" ? "remote branches" : tab;
   const defaultBranch = inventory?.default_branch;
   const open = (row: InventoryRow) => row.gone ? onHistory(row) : onReview(row);
 
-  function renderRow(row: InventoryRow) {
+  function changeQuery(value: string) {
+    update(searchOverview(state, value));
+  }
+
+  function renderRow(row: InventoryRow, index: number) {
     const { branch, worktree, gone, identity, name, head } = row;
     const kind = gone?.kind ?? (worktree ? "worktree" : "branch");
     const ref = worktree?.branch ?? branch?.ref_name ?? "";
@@ -70,7 +83,7 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
     const date = gone ? gone.last_seen_at / 1000 : branch?.commit_date;
     const pinLabel = `${row.pinned ? "Unpin" : "Pin"} ${kind}`;
     const closeMenu = (event: MouseEvent) => event.currentTarget.closest("details")?.removeAttribute("open");
-    return <div key={`${row.source}:${kind}:${identity}`} className={`worktree-row ${worktree && identity === selected ? "selected" : ""}`} title={identity}
+    return <div id={`inventory-row-${index}`} key={`${row.source}:${kind}:${identity}`} className={`worktree-row ${(needle ? cursor === index : worktree && identity === selected) ? "selected" : ""}`} title={identity}
       onClick={event => { if (!(event.target as Element).closest("button, details")) open(row); }}
       onPointerDown={event => {
         if (!onPin || row.pinned || !pinDrop.current || event.button || event.pointerType !== "mouse" || (event.target as Element).closest("button:not(.branch-title button), details")) return;
@@ -90,16 +103,17 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
       }}
       onLostPointerCapture={() => { drag.current = null; }}>
       {onPin && <button className={`inventory-pin ${row.pinned ? "pinned" : ""}`} type="button" aria-label={`${pinLabel} ${name}`} title={pinLabel} onClick={() => onPin(row)}><Pin size={13} fill={row.pinned ? "currentColor" : "none"} /></button>}
+      {tab === "results" && <span className="inventory-source">{sources[row.source]}</span>}
       <div className="worktree-cell">
         <div className="branch-title">
-          <button type="button" onClick={() => open(row)}><GitBranch size={13} /><strong><BranchName name={name} /></strong></button>
+          <button type="button" onClick={() => open(row)}><GitBranch size={13} /><strong><BranchName name={name} needle={needle} /></strong></button>
           {isMainBranchRow(ref, defaultBranch) && <span className="main-badge">main</span>}
           {detached && <span className="detached-badge">detached</span>}
           {worktree && branch && Date.now() / 1000 - branch.commit_date > STALE_AFTER_SECONDS && <span className="stale-badge">stale</span>}
           {(row.checkedOut || gone?.kind === "worktree") && <span className="in-worktree-badge">worktree</span>}
           {gone && <span className="gone-badge">gone</span>}
         </div>
-        <div className="worktree-path"><span className="path-text">{gone?.detail ?? identity}</span><CopyButton ghost value={identity} label={kind === "worktree" ? "Copy worktree path" : "Copy branch ref"} /></div>
+        <div className="worktree-path"><span className="path-text">{highlight(gone?.detail ?? identity, needle)}</span><CopyButton ghost value={identity} label={kind === "worktree" ? "Copy worktree path" : "Copy branch ref"} /></div>
       </div>
       <div className="status-cell">
         {branch?.merged && !isDefaultRow(ref, defaultBranch) && <span className="status-chip merged" title={`Every commit is already in ${shortToken(defaultBranch ?? "")}`}>Merged</span>}
@@ -107,8 +121,8 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
         {base && (ahead > 0 || behind > 0) && <button className="status-chip sync" type="button" title={`Review committed changes vs ${shortToken(base)}`} onClick={() => onReview(row, base, "committed")}>{ahead > 0 ? `↑${ahead}` : ""}{ahead > 0 && behind > 0 ? " " : ""}{behind > 0 ? `↓${behind}` : ""}</button>}
       </div>
       <div className="last-commit-cell">
-        {branch && <button className="row-commit-subject" title={branch.subject} type="button" onClick={() => onHistory(row)}>{branch.subject}</button>}
-        <div className="row-commit-age">{head && <span className="commit-hash"><code title={head}>{detached && "HEAD "}{shortToken(head)}</code><CopyButton ghost value={head} label={`Copy commit hash ${shortToken(head)}`} /></span>}{branch?.author}</div>
+        {branch && <button className="row-commit-subject" title={branch.subject} type="button" onClick={() => onHistory(row)}>{highlight(branch.subject, needle)}</button>}
+        <div className="row-commit-age">{head && <span className="commit-hash"><code title={head}>{detached && "HEAD "}{shortToken(head)}</code><CopyButton ghost value={head} label={`Copy commit hash ${shortToken(head)}`} /></span>}{highlight(branch?.author ?? "", needle)}</div>
       </div>
       <span className="inventory-age">{date ? relativeTime(date) : ""}</span>
       <details className="inventory-menu" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }} onKeyDown={e => { if (e.key === "Escape") { e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
@@ -125,28 +139,44 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
     </div>;
   }
   return <>
-    <div className="overview-tabs" role="tablist" aria-label="Project inventory">{tabs.map(t =>
-      <button key={t.id} role="tab" type="button" aria-selected={tab === t.id} className={`overview-tab ${tab === t.id ? "active" : ""}`} onClick={() => update({ tab: t.id, pinned: t.id !== "archived" && pinned })}>{t.label}<span className="tab-count">{!inventory && (t.id === "branches" || t.id === "remote") ? "…" : scoped.filter(row => row.source === t.id).length}</span></button>)}</div>
+    <div className="overview-tabs" role="tablist" aria-label="Project inventory">{activeTabs.map(t =>
+      <button key={t.id} role="tab" type="button" aria-selected={tab === t.id} className={`overview-tab ${tab === t.id ? "active" : ""}`} onClick={() => { update({ tab: t.id, pinned: t.id !== "archived" && pinned }); if (needle) input.current?.focus(); }}>{t.label}<span className="tab-count">{!inventory && (t.id === "branches" || t.id === "remote") ? "…" : counts[t.id]}</span></button>)}</div>
     <div className="overview-filter">
       <label className="overview-filter-input"><Search size={14} />
-        <input type="text" aria-label={active.filter} placeholder={active.filter} value={query} onChange={event => update({ query: event.currentTarget.value })} />
-        {query && <button type="button" aria-label="Clear filter" onClick={() => update({ query: "" })}><X size={14} /></button>}
+        <input ref={input} type="text" aria-label={filter} placeholder={filter} value={query}
+          aria-activedescendant={visible[cursor] && needle ? `inventory-row-${cursor}` : undefined}
+          onChange={event => changeQuery(event.currentTarget.value)}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing || !needle) return;
+            if (event.key === "Escape") { event.preventDefault(); changeQuery(""); }
+            if (!visible.length) return;
+            if (event.key === "Enter") { event.preventDefault(); open(visible[cursor] ?? visible[0]); }
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              const next = event.key === "ArrowDown" ? Math.min(cursor + 1, visible.length - 1) : Math.max(cursor - 1, 0);
+              setCursor(next);
+              document.getElementById(`inventory-row-${next}`)?.scrollIntoView({ block: "nearest" });
+            }
+          }} />
+        {query && <button type="button" aria-label="Clear search" onClick={() => { changeQuery(""); input.current?.focus(); }}><X size={14} /></button>}
       </label>
       {onPin && tab !== "archived" && <div className="inventory-scope">
         <button type="button" aria-pressed={!pinned} onClick={() => update({ pinned: false })}>All</button>
         <button ref={pinDrop} type="button" aria-pressed={pinned} title="Show pins or drop a row here to pin it" onClick={() => update({ pinned: true })}><Pin size={12} />Pinned</button>
       </div>}
+      {tab === "results" && !pinned && (counts.archived > 0 || state.includeArchived) && <label className="include-archived"><input type="checkbox" checked={state.includeArchived} onChange={event => update({ includeArchived: event.currentTarget.checked })} />Include archived ({counts.archived})</label>}
       <button className="inventory-threads" type="button" onClick={onThreads}><MessageSquare size={13} />Threads</button>
       <button className="icon-button" type="button" aria-label={expanded ? "Restore sidebar" : "Expand list"} title={expanded ? "Restore sidebar" : "Expand list"} onClick={() => onChange({ ...state, expanded: !expanded })}>{expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
     </div>
-    <div className="inventory-scroll" ref={list}>
-      <div className="table-header" aria-hidden="true"><span>{tab === "archived" ? "Archived surface" : tab === "worktrees" ? "Worktree" : "Branch"}</span><span>{tab === "archived" ? "" : "Status"}</span><span>{tab === "archived" ? "Commit" : "Last commit"}</span><span>{tab === "archived" ? "Last seen" : "Age"}</span></div>
+    {branchPending && items.length > 0 && <div className="inventory-notice" role="status">{inventory === null ? "Branch inventory unavailable. Showing available matches." : "Loading branches..."}</div>}
+    <div className={`inventory-scroll ${tab === "results" ? "combined" : ""}`} ref={list}>
+      <div className="table-header" aria-hidden="true">{tab === "results" && <span className="inventory-source">Source</span>}<span>{tab === "archived" ? "Archived surface" : tab === "worktrees" ? "Worktree" : tab === "results" ? "Name" : "Branch"}</span><span>{tab === "archived" ? "" : "Status"}</span><span>{tab === "archived" ? "Commit" : "Last commit"}</span><span>{tab === "archived" ? "Last seen" : "Age"}</span></div>
       <div className="worktree-list">{visible.map(renderRow)}
         {!items.length && <div className="filter-empty">{branchPending ? inventory === null ? "Branch inventory unavailable" : "Loading branch inventory..." : pinned ? <button className="link-button" type="button" onClick={() => update({ pinned: false })}>Show unpinned {emptyLabel}</button> : needle ? `No ${emptyLabel} match "${query}"` : tab === "remote" ? <>No remote branches yet. <button className="link-button" type="button" disabled={fetching} onClick={onFetch}>Fetch remote</button></> : `No ${emptyLabel}`}</div>}
       </div>
     </div>
     <footer className="inventory-footer">
-      <span>{items.length} {emptyLabel}</span><UpdatedStamp at={updated} />
+      <span role="status">{branchPending && !items.length ? "…" : items.length} {emptyLabel}</span><UpdatedStamp at={updated} />
       {pages > 1 && <div className="inventory-pages">
         <button type="button" className="icon-button" disabled={!page} aria-label="First page" onClick={() => update({ page: 0 })}><ChevronsLeft size={14} /></button>
         <Pager label={active.pager} page={page} pages={pages} total={items.length} size={size} onPage={page => update({ page })} />
@@ -156,7 +186,8 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
   </>;
 }
 
-export function BranchName({ name }: { name: string }) {
+export function BranchName({ name, needle = "" }: { name: string; needle?: string }) {
   const split = name.lastIndexOf("/") + 1;
-  return <span className="branch-name"><span>{name.slice(0, split)}</span><b>{name.slice(split)}</b></span>;
+  if (needle && name.toLowerCase().includes(needle) && needle.includes("/")) return <span>{highlight(name, needle)}</span>;
+  return <span className="branch-name"><span>{highlight(name.slice(0, split), needle)}</span><b>{highlight(name.slice(split), needle)}</b></span>;
 }

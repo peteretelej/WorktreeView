@@ -1,4 +1,4 @@
-import { shortToken } from "./format.ts";
+import { bareBranchName, shortToken } from "./format.ts";
 import type { BranchInventory, BranchSummary, SurfaceListing, ChangedFile, GoneSurface, ReviewTarget, SurfacePinRef, Worktree } from "./navigation";
 
 // One sidebar child row the pin/archive logic operates on. Live rows come
@@ -142,6 +142,57 @@ export function inventoryRows(worktrees: Worktree[], inventory?: BranchInventory
     rows.push({ source: "archived", gone, name: goneSurfaceLabel(gone), identity: gone.identity_key, head: gone.head_sha, pinned: false });
   }
   return rows;
+}
+
+type InventoryScope = InventorySource | "results";
+type BrowseState = { tab: InventorySource; page: number; pinned: boolean };
+export type Overview = {
+  tab: InventoryScope;
+  query: string;
+  page: number;
+  pinned: boolean;
+  expanded: boolean;
+  includeArchived: boolean;
+  origin?: BrowseState;
+};
+
+export const initialOverview: Overview = { tab: "worktrees", query: "", page: 0, pinned: false, expanded: false, includeArchived: false };
+
+export function searchOverview(state: Overview, query: string): Overview {
+  if (!query.trim()) return { ...state, ...state.origin, query, origin: undefined, includeArchived: false };
+  if (state.tab === "results" || state.origin) return { ...state, query, page: 0 };
+  const { tab, page, pinned } = state;
+  return { ...state, query, page: 0, origin: { tab, page, pinned }, tab: tab === "archived" ? tab : "results" };
+}
+
+export function matchInventory(rows: InventoryRow[], query: string) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return rows;
+  const hits: { row: InventoryRow; rank: number; sortName: string }[] = [];
+  for (const row of rows) {
+    const name = row.name.toLowerCase();
+    const sortName = row.source === "remote" ? bareBranchName(row.identity).toLowerCase() : name;
+    let rank: number;
+    if (name === needle || sortName === needle) rank = 0;
+    else if (name.endsWith("/" + needle)) rank = 1;
+    else if (name.includes(needle)) rank = 2;
+    else if ([row.identity, row.head, row.worktree?.branch, row.branch?.subject, row.branch?.author, row.gone?.label, row.gone?.detail].some(value => value?.toLowerCase().includes(needle))) rank = 3;
+    else continue;
+    hits.push({ row, rank, sortName });
+  }
+  return hits.sort((a, b) => a.rank - b.rank || a.sortName.localeCompare(b.sortName)).map(hit => hit.row);
+}
+
+export function scopeInventory(matches: InventoryRow[], { tab, pinned, includeArchived }: Overview) {
+  const counts = { worktrees: 0, branches: 0, remote: 0, archived: 0, results: 0 };
+  const items = matches.filter(row => {
+    if (pinned && !row.pinned && row.source !== "archived") return false;
+    counts[row.source]++;
+    const included = row.source !== "archived" || (includeArchived && !pinned);
+    if (included) counts.results++;
+    return tab === "results" ? included : tab === row.source;
+  });
+  return { items, counts };
 }
 
 // Archived search: case-insensitive substring match on label and detail.

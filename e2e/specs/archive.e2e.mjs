@@ -121,6 +121,16 @@ describe("bundled desktop surface pins and archived surfaces", () => {
     const goneRow = await $('//button[contains(@class, "sidebar-branch-row")][.//span[normalize-space()="e2e-gone"]][.//span[normalize-space()="gone"]]');
     await expect(goneRow).toBeDisplayed();
 
+    const globalSearch = await $('input[aria-label="Search branches and worktrees"]');
+    await globalSearch.setValue("e2e-archive");
+    const include = await $(".include-archived input");
+    await expect(include).toBeDisplayed();
+    await expect(include).not.toBeSelected();
+    assert.equal(await inventoryRow("e2e-archive").isExisting(), false);
+    await include.click();
+    await expect(inventoryRow("e2e-archive")).toBeDisplayed();
+    await $('button[aria-label="Clear search"]').click();
+
     await openInventoryTab("Archived");
     await expect(inventoryRow("e2e-archive")).toBeDisplayed();
 

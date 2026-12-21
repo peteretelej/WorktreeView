@@ -73,6 +73,17 @@ show every row again. Click a commit subject to open history, or use
 the row menu to copy details. **Expand list** hides the sidebar until
 you restore it or leave the overview.
 
+Start typing in **Search branches and worktrees** from any live tab.
+**Results** shows matching worktrees, local branches, and remote-tracking
+branches together, including separate rows when names match. Choose a
+tab to narrow the results or **Results** to widen them. The search uses
+the project's loaded data. Use **Fetch** to update remote-tracking refs.
+Use the arrow keys and Enter to open a result on the current page.
+Escape clears the search and restores the previous tab, page, and pin filter.
+
+Archived entries stay out of Results unless you select **Include archived**
+when there are matches. Searching from **Archived** starts in that tab.
+
 ![Project overview with worktree inventory](images/guide-overview.webp)
 
 Each worktree row shows its checked-out branch, its path, and its last

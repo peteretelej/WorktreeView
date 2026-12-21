@@ -1,3 +1,15 @@
+.include-archived, .inventory-notice { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; }
+.inventory-notice { margin: 0 16px 10px; }
+.include-archived input { accent-color: var(--primary); }
+.inventory-scroll mark { background: var(--warn-soft); color: var(--warn); }
+.inventory-scroll .worktree-row { scroll-margin-top: 32px; }
+.inventory-scroll .worktree-row .inventory-source { color: var(--muted); font-size: 11px; }
+.inventory-scroll.combined :is(.table-header, .worktree-row) { grid-template-columns: 65px minmax(0, 35fr) minmax(110px, 20fr) minmax(0, 33fr) 60px 26px; }
+@container (max-width: 669px) {
+  .inventory-scroll.combined :is(.table-header, .worktree-row) { grid-template-columns: 54px minmax(0, 1fr) 100px 54px 26px; }
+  .inventory-scroll.combined .table-header span:nth-child(3) { display: block; }
+  .inventory-scroll.combined .table-header span:nth-child(4) { display: none; }
+}
 .app-shell.inventory-expanded { grid-template-columns: minmax(0, 1fr); }
 .inventory-expanded .sidebar { display: none; }
 .app-shell.inventory-expanded .workspace { grid-column: 1; }
