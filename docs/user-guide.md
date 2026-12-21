@@ -432,6 +432,14 @@ Resolved, All) and by voice (All, Human, Agents, reading any
 participant), the project select narrows to one repository, and the
 search box matches thread and reply text as you type.
 
+Use **Threads** on a project overview to see both open and resolved
+threads for that project. The project picker distinguishes local and
+server copies of the same repository. WorktreeView applies the project
+filter before loading the latest 500 threads. Selecting **All projects**
+clears that filter. A Pulse link that specifies a server keeps all tabs
+on that server. Choose **Show all sources** above the tabs to clear the
+server and project filters while keeping your search and other filters.
+
 ![The Pulse Threads tab grouped by change, with participants and severities](images/guide-pulse-threads.webp)
 
 Clicking a thread row opens the review it lives on, scrolled to that

@@ -6,6 +6,7 @@
 // payload.
 
 import type { ReviewComment } from "./comments.ts";
+import type { AppLocation, ThreadProject } from "./navigation.ts";
 import { attentionAge, requestStatusLabel } from "./requests.ts";
 
 export type PortalReviewState = "open" | "settled" | "stale" | "no_request";
@@ -188,8 +189,39 @@ export const THREADS_VOICE_FILTERS: Array<{ id: ThreadsVoiceFilter; label: strin
   { id: "docs", label: "Docs" },
 ];
 
-// The threads text needle narrows server-side like the reviews search;
-// only trimming happens here.
+export function threadListScope(location: AppLocation) {
+  if (location.kind !== "portal" && location.kind !== "thread") return null;
+  const filters = location.kind === "portal" ? location.filters : null;
+  const project = filters?.threadsProject;
+  const repoPath = project?.path ?? null;
+  // Undefined fans out across sources. Null explicitly selects local storage.
+  const connectionId = project ? project.connectionId
+    : location.kind === "thread" ? location.connectionId ?? null : location.connectionId ?? undefined;
+  const text = normalizeThreadsText(filters?.threadsText ?? "");
+  const scopeKey = JSON.stringify([connectionId === undefined ? "all" : connectionId, repoPath, text]);
+  return { connectionId, repoPath, text, scopeKey };
+}
+
+export function threadProjectKey(project: ThreadProject) {
+  return JSON.stringify([project.connectionId, project.path]);
+}
+
+export function threadProjectOptions(
+  repos: { path: string; connectionId?: number | null }[],
+  groups: PortalThreadGroup[],
+  selected: ThreadProject | null,
+  serverId?: number | null,
+) {
+  const projects = new Map<string, ThreadProject>();
+  function add(project: ThreadProject) {
+    if (serverId == null || project.connectionId === serverId) projects.set(threadProjectKey(project), project);
+  }
+  for (const repo of repos) add({ path: repo.path, connectionId: repo.connectionId ?? null });
+  for (const group of groups) add({ path: group.repo_path, connectionId: group.connection_id ?? null });
+  if (selected) add(selected);
+  return [...projects.values()].sort((a, b) => a.path.localeCompare(b.path));
+}
+
 export function normalizeThreadsText(raw: string): string {
   return raw.trim();
 }

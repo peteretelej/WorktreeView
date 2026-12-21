@@ -17,12 +17,12 @@ import { imageMimeForPath } from "./stream";
 import { initialOverview, searchOverview, pinnedSurfaces, surfaceRows, worktreeKey, type SurfaceRow } from "./surfaces";
 import { BranchName, ProjectInventory } from "./inventory";
 import { ATTENTION_TABS, attentionAge, attentionPreview, attentionRows, attentionStatus, attentionTabCounts, groupedChangeLabel, isNarrowAttention, requestStatusLabel, reviewsBackLabel, rowsForAttentionTab, type AttentionCategory, type AttentionQueue, type AttentionRow, type RequestChange, type ReviewRequestRow } from "./requests.ts";
-import { normalizeReviewsSearch, normalizeThreadsText, threadIdentityRef, type PortalActivityEvent, type PortalReviewRow, type PortalSearchMatches, type PortalThreadDetail as PortalThreadRecord, type PortalThreadGroup, type ReviewIdentityRef } from "./portal.ts";
+import { normalizeReviewsSearch, threadListScope, threadIdentityRef, type PortalActivityEvent, type PortalReviewRow, type PortalSearchMatches, type PortalThreadDetail as PortalThreadRecord, type PortalThreadGroup, type ReviewIdentityRef } from "./portal.ts";
 import { PortalActivityTab, PortalReviewsTab, PortalThreadDetail, PortalThreadsTab, useNow, usePaneWidth, type PortalActivityPayload, type PortalReviewsPayload, type PortalThreadPayload, type PortalThreadsPayload } from "./portal.tsx";
 import { useReviewComments, canvasDocMatches, canvasDocTitle, type CanvasDocRow, type CanvasPaneContext, type PaneTab } from "./comments.tsx";
 import { canonicalBaseSha } from "./comments.ts";
 import { DeepLinkProvider, type CodeRef } from "./markdown.tsx";
-import { buildReviewDeepLink, portalFiltersFromDeepLink, qualifyRemoteWorktreePath, serverQueryValue, shouldProcessDeepLinkEvent, type DeepLinkEvent, type ResolvedDeepLink } from "./deepLink.ts";
+import { buildReviewDeepLink, portalLocationFromDeepLink, qualifyRemoteWorktreePath, serverQueryValue, shouldProcessDeepLinkEvent, type DeepLinkEvent, type ResolvedDeepLink } from "./deepLink.ts";
 import { copyText } from "./clipboard";
 import { BrandMark, CopyButton, Empty, Pager, TopBar } from "./ui";
 import { BaseBranchSelect, parseHunks, patchIdentityOf, sameReview, DiffToggles, ReviewView, type DiffPreferences, type FileContent, type FilePatch, type ReviewIndex } from "./review";
@@ -383,6 +383,7 @@ function App() {
   const historyLocation = location.kind === "commit-history" ? location : null;
   const portalLocation = location.kind === "portal" ? location : null;
   const threadLocation = location.kind === "thread" ? location : null;
+  const threadScope = threadListScope(location);
   const settingsLocation = location.kind === "settings" ? location : null;
   const reviewTarget = reviewLocation?.identity.target ?? null;
   const base = reviewLocation?.identity.base ?? "";
@@ -957,29 +958,20 @@ function App() {
     }, search ? 250 : 0);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [portalLocation?.tab, portalLocation?.connectionId, portalLocation?.filters.reviewsSearch, attention, connections]);
-  // The Threads tab's listing (and the detail view's other-threads column)
-  // loads while the portal is open so the tab strip's count stays live: the
-  // text needle narrows server-side; the discrete filters stay client-side
-  // over the same payload so chip counts keep their meaning. A refreshed
-  // attention payload re-runs it so comment-driven activity keeps the tab
-  // live; failures keep the last payload only for the same scope.
+  // Apply the project predicate before the backend's result limit. The
+  // state and voice chips still operate over the same project payload.
   useEffect(() => {
-    if (!portalLocation && !threadLocation) return;
-    const text = normalizeThreadsText(portalLocation?.filters.threadsText ?? "");
-    const isLocalThread = portalLocation ? portalLocation.connectionId === null && !!portalLocation.filters.threadsProject : threadLocation !== null && threadLocation.connectionId == null;
-    const scopeConnId = portalLocation ? (portalLocation.connectionId ?? null) : (threadLocation?.connectionId ?? null);
-    const scopeKey = scopeConnId != null ? `server:${scopeConnId}` : isLocalThread ? "local" : "all";
-    const sources = scopeConnId != null
-      ? [sourceForConnection(scopeConnId, connections)]
-      : isLocalThread
-        ? [{ kind: "local" as const }]
-        : connectionSources(connections);
+    if (!threadScope) return;
+    const { repoPath, connectionId, text, scopeKey } = threadScope;
+    const sources = connectionId === undefined
+      ? connectionSources(connections)
+      : [sourceForConnection(connectionId, connections)];
     setPortalThreads((current) => (current?.scopeKey === scopeKey ? current : null));
     let cancelled = false;
     const timer = setTimeout(() => {
       void (async () => {
         try {
-          const pages = await Promise.all(sources.map((source) => call<PortalThreadGroup[]>("list_portal_threads", { repoPath: null, stateFilter: "all", voice: "all", text: text || null }, source).catch(() => null)));
+          const pages = await Promise.all(sources.map((source) => call<PortalThreadGroup[]>("list_portal_threads", { repoPath, stateFilter: "all", voice: "all", text: text || null }, source).catch(() => null)));
           if (pages.every((page) => page === null)) throw new Error("The threads listing could not be read.");
           if (!cancelled) setPortalThreads({ scopeKey, groups: mergePortalThreadGroups(pages.map((page, index) => tagGroups(page ?? [], sources[index]))), loading: false, error: "" });
         } catch (error) {
@@ -988,7 +980,7 @@ function App() {
       })();
     }, text ? 250 : 0);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [portalLocation?.tab, portalLocation?.connectionId, portalLocation?.filters.threadsProject, portalLocation?.filters.threadsText, threadLocation?.commentId, threadLocation?.connectionId, attention, threadsNonce, connections]);
+  }, [threadScope?.scopeKey, attention, threadsNonce, connections]);
   // The thread detail follows the thread location: one store read per open
   // thread; mutations refetch through the nonce below.
   useEffect(() => {
@@ -2465,7 +2457,7 @@ function App() {
         return;
       }
       case "open_portal":
-        nav.push({ kind: "portal", tab: result.tab, filters: portalFiltersFromDeepLink(result.tab, result.repo, result.state), connectionId: result.connection_id });
+        nav.push(portalLocationFromDeepLink(result, localPathsRef.current, connectionsRef.current));
         return;
       case "needs_repo_confirmation":
         updatePendingDeepLinkConfirm({ id: nextDeepLinkNonce(), path: result.path, rawUrl: result.raw_url, targetSummary: result.target_summary, busy: false });
@@ -2792,10 +2784,8 @@ function App() {
   // The portal tab strip's counts: each tab's payload total, null until
   // that payload's first load for the active scope lands.
   const portalScopeKey = portalLocation?.connectionId != null ? `server:${portalLocation.connectionId}` : "all";
-  const threadScopeKey = threadLocation?.connectionId != null ? `server:${threadLocation.connectionId}` : "local";
   const scopedPortalReviews = portalReviews && portalReviews.scopeKey === portalScopeKey ? portalReviews : null;
-  const localThreads = portalLocation?.connectionId === null && !!portalLocation.filters.threadsProject;
-  const scopedPortalThreads = portalThreads && portalThreads.scopeKey === (localThreads ? "local" : portalLocation ? portalScopeKey : threadScopeKey) ? portalThreads : null;
+  const scopedPortalThreads = portalThreads?.scopeKey === threadScope?.scopeKey ? portalThreads : null;
   const scopedPortalActivity = portalActivity && portalActivity.scopeKey === portalScopeKey ? portalActivity : null;
   const portalThreadsCount = scopedPortalThreads ? scopedPortalThreads.groups.reduce((total, group) => total + group.threads.length, 0) : null;
   const portalReviewsCount = scopedPortalReviews?.rows.length ?? null;
@@ -2941,6 +2931,13 @@ function App() {
       <div className="portal-view">
         <header className="portal-head">
           <h1>Pulse</h1>
+          {portalLocation.connectionId != null && <p className="portal-sub">
+            Server {serverQueryValue(connections.find(connection => connection.id === portalLocation.connectionId), connections) ?? "unavailable"} ·{" "}
+            <button type="button" className="link-button" onClick={() => openPortal({
+              ...portalLocation, connectionId: undefined,
+              filters: { ...portalLocation.filters, threadsProject: null, reviewsProject: "", activityProject: "" },
+            })}>Show all sources</button>
+          </p>}
           <p className="portal-sub">Everything moving across your projects: what needs you, what is being said, what was decided, what happened.</p>
         </header>
         <div className="overview-tabs portal-tabs" role="tablist" aria-label="Pulse tabs">
@@ -2951,7 +2948,7 @@ function App() {
         </div>
         {portalLocation.tab === "reviews" ?
       <PortalReviewsTab payload={scopedPortalReviews} repoNames={repoNames} reviewsState={portalLocation.filters.reviewsState} reviewsProject={portalLocation.filters.reviewsProject} reviewsSearch={portalLocation.filters.reviewsSearch} onState={(state: ReviewsStateFilter) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, reviewsState: state } })} onProject={(project) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, reviewsProject: project } })} onSearch={(search) => nav.replace({ ...portalLocation, filters: { ...portalLocation.filters, reviewsSearch: search } })} onOpenRow={openReviewIdentity} />
-      : portalLocation.tab === "threads" ? <PortalThreadsTab payload={scopedPortalThreads} repoNames={repoNames} threadsState={portalLocation.filters.threadsState} threadsVoice={portalLocation.filters.threadsVoice} threadsProject={portalLocation.filters.threadsProject} threadsText={portalLocation.filters.threadsText} onState={(state: ThreadsStateFilter) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, threadsState: state } })} onVoice={(voice: ThreadsVoiceFilter) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, threadsVoice: voice } })} onProject={(project) => openPortal({ ...portalLocation, connectionId: project ? portalLocation.connectionId : undefined, filters: { ...portalLocation.filters, threadsProject: project } })} onText={(text) => nav.replace({ ...portalLocation, filters: { ...portalLocation.filters, threadsText: text } })} onOpenThread={(thread) => openThreadInReview(threadIdentityRef(thread), thread.root_comment_id)} />
+      : portalLocation.tab === "threads" ? <PortalThreadsTab payload={scopedPortalThreads} repoNames={repoNames} repos={allRepos} connections={connections} serverId={portalLocation.connectionId} threadsState={portalLocation.filters.threadsState} threadsVoice={portalLocation.filters.threadsVoice} threadsProject={portalLocation.filters.threadsProject} threadsText={portalLocation.filters.threadsText} onState={(state: ThreadsStateFilter) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, threadsState: state } })} onVoice={(voice: ThreadsVoiceFilter) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, threadsVoice: voice } })} onProject={(project) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, threadsProject: project } })} onText={(text) => nav.replace({ ...portalLocation, filters: { ...portalLocation.filters, threadsText: text } })} onOpenThread={(thread) => openThreadInReview(threadIdentityRef(thread), thread.root_comment_id)} />
       : portalLocation.tab === "activity" ? <PortalActivityTab payload={scopedPortalActivity} repoNames={repoNames} activityProject={portalLocation.filters.activityProject} onProject={(project) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, activityProject: project } })} onMarkSeen={portalLocation.connectionId == null ? () => void markActivitySeen() : undefined} marking={markingSeen} />
       : <AttentionQueueView queue={portalAttention} endpointEnabled={settings.mcp_enabled} tab={portalLocation.filters.category} onTab={(category) => openPortal({ ...portalLocation, filters: { ...portalLocation.filters, category } })} onOpenRow={openAttentionRow} />}
       </div>
@@ -3008,7 +3005,7 @@ function App() {
     void openReview(target, activeRepoPath, { connectionId: activeRepoEffectiveConnectionId, ...(base && { base, scope, reversed: false }) });
   }}
   onHistory={row => openHistoryEntry({ repoPath: activeRepoPath, startPointLabel: row.name, worktreePath: row.worktree?.path, startRef: row.worktree ? undefined : row.gone?.head_sha ?? row.identity, connectionId: activeRepoEffectiveConnectionId })}
-  onThreads={() => openPortal({ kind: "portal", tab: "threads", filters: { ...DEFAULT_PORTAL_FILTERS, threadsProject: activeRepoPath, threadsState: "all" }, connectionId: activeRepoEffectiveConnectionId })}
+  onThreads={() => openPortal({ kind: "portal", tab: "threads", filters: { ...DEFAULT_PORTAL_FILTERS, threadsProject: { path: activeRepoPath, connectionId: activeRepoEffectiveConnectionId }, threadsState: "all" } })}
   onFetch={() => void refreshProject()} fetching={Boolean(fetchingRepos[activeRepoKey])} />
 </>}</section>}</main>{settingsLocation && <SettingsPage settings={settings} settingsLoadState={settingsLoadState} saveError={settingsSaveError} skillTargets={skillTargets} onInstallSkillTarget={installSkillTargetAt} onBack={() => navigate(-1)} onChange={(patch) => void updateSettingsPatch(patch)} onConnectionsChanged={() => void reloadConnections()} />}</section>{latestArrival && <div className="arrival-cue" role="status" aria-label="Review arrivals"><button className="arrival-open" type="button" onClick={openLatestArrival}><Inbox size={13} /><span><strong>{latestArrival.actor}</strong> {arrivalSentenceBody(latestArrival.moment, arrivalChangeLabel(latestArrival.target_kind, latestArrival.target_key), arrivalProjectLabel(allRepos, latestArrival.repo_path, latestArrival.connectionId ?? null))}{olderArrivalsSuffix(arrivals.length - 1)}</span></button><button className="arrival-dismiss" type="button" aria-label="Dismiss review arrivals" title="Dismiss" onClick={dismissArrivals}><X size={12} /></button></div>}{(skillPrompt.visible || skillInstallError) && !loading && <div className="skill-cue" role="status" aria-label="Agent skill install"><Blocks size={14} className="skill-cue-icon" /><span className="skill-cue-copy"><strong>{skillPrompt.mode === "update" ? "The agent skill changed in this update" : "Install the agent skill?"}</strong><span>{skillInstallError ? "Some folders could not be updated; try again, or manage them in Settings' Agent API." : skillPrompt.mode === "update" ? "Copies in your agents' skills folders no longer match the bundled skill." : `One click installs it into ${skillTargets.length === 1 ? "your detected skills folder" : `all ${skillTargets.length} detected skills folders`}.`}</span></span><button className="settings-select settings-button" type="button" aria-label="Install agent skill" disabled={skillInstalling} onClick={() => void installSkillCopies()}>{skillInstalling ? "Installing..." : skillPrompt.mode === "update" ? "Update copies" : "Install"}</button><button className="arrival-dismiss" type="button" aria-label="Dismiss skill install prompt" title="Dismiss" onClick={() => void dismissSkillCue()}><X size={12} /></button></div>}{paletteOpen && <dialog className="palette-backdrop" ref={paletteRef} aria-label="Find repositories, worktrees, and conversations" onClose={handlePaletteClosed} onKeyDown={handlePaletteKeyDown} onMouseDown={(event) => { if (event.target === event.currentTarget) closePalette(); }}><div className="palette" onMouseDown={(event) => event.stopPropagation()}><div className="palette-input-row"><Search size={17} /><input autoFocus value={query} onChange={(event) => { setQuery(event.currentTarget.value); setSearchPage(0); }} placeholder="Find repositories, worktrees, and conversations" /><button type="button" aria-label="Close search" onClick={closePalette}><X size={16} /></button></div><div className="palette-results">{visiblePaletteRows.map((row, index) => {
           const header = index === 0 || visiblePaletteRows[index - 1].section !== row.section;
