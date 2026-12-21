@@ -172,6 +172,22 @@ function App() {
   }
   const [loading, setLoading] = useState(true); const [opening, setOpening] = useState(false); const [loadError, setLoadError] = useState(""); const [operationError, setOperationError] = useState(""); const [repoErrors, setRepoErrors] = useState<Record<string, RepoError>>({}); const [hydratingRepos, setHydratingRepos] = useState<Record<string, number>>({});
   const [collapsed, setCollapsed] = useState(false); const [paletteOpen, setPaletteOpen] = useState(false); const [query, setQuery] = useState(""); const [searchPage, setSearchPage] = useState(0);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const narrowNav = useMemo(() => window.matchMedia("(max-width: 960px)"), []);
+  function toggleNavigator() {
+    if (narrowNav.matches) setDrawerOpen((value) => !value);
+    else setCollapsed((value) => !value);
+  }
+  useEffect(() => {
+    function close() { setDrawerOpen(false); }
+    function escape(event: KeyboardEvent) { if (event.key === "Escape") close(); }
+    narrowNav.addEventListener("change", close);
+    window.addEventListener("keydown", escape);
+    return () => {
+      narrowNav.removeEventListener("change", close);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [narrowNav]);
   const [refs, setRefs] = useState<RefInventory>({ heads: [], remotes: [], tags: [], default_base: null }); const [reviewIndex, setReviewIndex] = useState<ReviewIndex | null>(null); const [reviewLoading, setReviewLoading] = useState(false); const [patch, setPatch] = useState<FilePatch | null>(null); const [patchError, setPatchError] = useState(""); const [patchLoading, setPatchLoading] = useState(false); const [fetchingBranchObjects, setFetchingBranchObjects] = useState(false);
   const [fileContent, setFileContent] = useState<FileContent | null>(null); const [fileContentError, setFileContentError] = useState(""); const [fileContentLoading, setFileContentLoading] = useState(false); const [fileImageSrc, setFileImageSrc] = useState<string | null>(null); const [fileImageError, setFileImageError] = useState(""); const [fileImageLoading, setFileImageLoading] = useState(false);
   const fileImageSrcRef = useRef<string | null>(null);
@@ -365,6 +381,7 @@ function App() {
   const imageInFlightRef = useRef(false);
   const [nav] = useState(createNavigationHistory);
   const location = useSyncExternalStore(nav.subscribe, nav.current);
+  useEffect(() => { setDrawerOpen(false); }, [location, activeRepoPath, activeRepoConnectionId]);
   const reviewLocation = location.kind === "review" ? location : null;
   const historyLocation = location.kind === "commit-history" ? location : null;
   const portalLocation = location.kind === "portal" ? location : null;
@@ -1052,7 +1069,7 @@ function App() {
     // project navigator on the overview; the settings overlay has none.
     const kind = nav.current().kind;
     if (kind === "review" || kind === "commit-history") void updateSettingsPatch({ files_pane_visible: !settingsRef.current.files_pane_visible });
-    else if (kind === "inbox") setCollapsed((value) => !value);
+    else if (kind === "inbox") toggleNavigator();
   }; });
   // Agent comment changes arrive through the same endpoint; when one names
   // the loaded review, the comment layer refetches so the stream and inline
@@ -1698,7 +1715,12 @@ function App() {
   }
 
   // The inbox pane is the project overview: activating a repository lands there.
-  function activateRepo(repo: Repo) { invalidateDeepLinkDispatch(); selectActiveRepo(repo.path, repo.connectionId ?? null); goInbox(); }
+  function activateRepo(repo: Repo) {
+    setDrawerOpen(false);
+    selectActiveRepo(repo.path, repo.connectionId ?? null);
+    setExpandedRepos((current) => ({ ...current, [repoStateKey(repo.path, repo.connectionId)]: true }));
+    goInbox();
+  }
   // Worktree review presets pick a view, not just a scope: working changes
   // pin the base to the checked-out branch tip, the other two restore the
   // review's default base when the working preset replaced it and keep a
@@ -2876,11 +2898,13 @@ function App() {
     });
   })();
 
-  return <DeepLinkProvider value={onMarkdownDeepLink}><div className={`app-shell ${collapsed ? "nav-collapsed" : ""}`} aria-busy={loading || opening || hydrating}>
+  return <DeepLinkProvider value={onMarkdownDeepLink}><div className={`app-shell ${drawerOpen ? "nav-drawer" : collapsed ? "nav-collapsed" : ""}`} aria-busy={loading || opening || hydrating}>
+{drawerOpen && <button className="nav-scrim" aria-label="Close projects" onClick={toggleNavigator} />}
 <aside className="sidebar">
 <div className="brand-row">
 <BrandMark />
 <span className="brand-name">WorktreeView</span>
+<button className="icon-button nav-toggle" type="button" title="Toggle project navigator (Ctrl B)" aria-label="Toggle project navigator" onClick={toggleNavigator}><ChevronsLeft size={16} /></button>
 </div>
 <button className="open-repository-button" type="button" aria-label="Open repository" title={collapsed ? undefined : "Open repository"} data-tip="Open repository..." onClick={() => void openRepository()} disabled={opening}>
 <FolderGit2 size={14} />
@@ -2901,11 +2925,11 @@ function App() {
 </div>
 <button className="search-trigger" type="button" aria-label="Find repositories and worktrees" data-tip="Find repositories and worktrees (Ctrl K)" onClick={(event) => openPalette(event.currentTarget)}>
 <Search size={14} />
-<span>Find repositories and worktrees</span>
+<span>Find projects and worktrees</span>
 <kbd>Ctrl K</kbd>
 </button>
 <nav className="project-list" aria-label="Repositories">
-<div className="nav-section-label">Pinned</div>{pinnedRepos.length === 0 && <div className="sidebar-empty">No pinned repositories</div>}{pinnedRepos.map((repo) => <RepoNavGroup key={repo.path} repo={repo} active={repo.path === activeRepoPath && activeRepoEffectiveConnectionId === null} expanded={Boolean(expandedRepos[repo.path])} collapsed={collapsed} onToggle={() => { activateRepo(repo); void toggleRepo(repo); }} onPin={() => void togglePin(repo)} rows={sidebarRows(repo)} health={remoteHealth[repo.path] ?? null} />)}<div className="nav-section-label">Recent</div>{recentRepos.length === 0 && <div className="sidebar-empty">No recent repositories</div>}{recentRepos.map((repo) => <RepoNavGroup key={repo.path} repo={repo} active={repo.path === activeRepoPath && activeRepoEffectiveConnectionId === null} expanded={Boolean(expandedRepos[repo.path])} collapsed={collapsed} onToggle={() => { activateRepo(repo); void toggleRepo(repo); }} onPin={() => void togglePin(repo)} rows={sidebarRows(repo)} health={remoteHealth[repo.path] ?? null} />)}{connections.length > 0 && <div className="nav-section-label">Servers</div>}{connections.map((connection) => {
+<div className="nav-section-label">Pinned <span>{pinnedRepos.length}</span></div>{pinnedRepos.length === 0 && <div className="sidebar-empty">No pinned repositories</div>}{pinnedRepos.map((repo) => <RepoNavGroup key={repo.path} repo={repo} active={repo.path === activeRepoPath && activeRepoEffectiveConnectionId === null} expanded={Boolean(expandedRepos[repo.path])} collapsed={collapsed} onOpen={() => activateRepo(repo)} onToggle={() => void toggleRepo(repo)} onPin={() => void togglePin(repo)} rows={sidebarRows(repo)} health={remoteHealth[repo.path] ?? null} />)}<div className="nav-section-label">Recent <span>{recentRepos.length}</span></div>{recentRepos.length === 0 && <div className="sidebar-empty">No recent repositories</div>}{recentRepos.map((repo) => <RepoNavGroup key={repo.path} repo={repo} active={repo.path === activeRepoPath && activeRepoEffectiveConnectionId === null} expanded={Boolean(expandedRepos[repo.path])} collapsed={collapsed} onOpen={() => activateRepo(repo)} onToggle={() => void toggleRepo(repo)} onPin={() => void togglePin(repo)} rows={sidebarRows(repo)} health={remoteHealth[repo.path] ?? null} />)}{connections.length > 0 && <div className="nav-section-label">Servers <span>{connections.length}</span></div>}{connections.map((connection) => {
   const groupKey = `connection-${connection.id}`;
   const groupExpanded = Boolean(expandedRepos[groupKey]);
   return <div className="project-group" key={groupKey}>
@@ -2926,9 +2950,9 @@ function App() {
         const isActive = repo.path === activeRepoPath && activeRepoEffectiveConnectionId === connection.id;
         return <div className="project-group" key={stateKey}>
           <div className="project-row-wrap">
-            <button className={`project-row ${isActive ? "active" : ""}`} type="button" title={collapsed ? undefined : repo.path} data-tip={repo.name} aria-current={isActive ? "true" : undefined} onClick={() => { activateRepo(repo); void toggleRepo(repo); }}>
-              {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              <span className="project-avatar">{repo.name.slice(0, 2)}</span>
+            <ProjectDisclosure name={repo.name} expanded={expanded} onToggle={() => void toggleRepo(repo)} />
+            <button className={`project-row ${isActive ? "active" : ""}`} type="button" title={collapsed ? undefined : repo.path} data-tip={repo.name} aria-current={isActive ? "true" : undefined} onClick={() => activateRepo(repo)}>
+              <ProjectAvatar name={repo.name} />
               <span className="project-copy"><strong>{repo.name}</strong></span>
             </button>
             <button className="pin-button" type="button" aria-label={project.pinned ? "Unpin project" : "Pin project"} title={project.pinned ? "Unpin project" : "Pin project"} onClick={() => void togglePin(repo)}>{project.pinned ? <PinOff size={12} /> : <Pin size={12} />}</button>
@@ -2946,7 +2970,7 @@ function App() {
   </div>;
 })}</nav>{showCommitsBar && history && <section className="commits-bar" aria-label="Commit history">
 <div className="commits-bar-heading">
-<strong>{history.startPointLabel}</strong>
+<strong title={history.startPointLabel}><GitBranch size={13} /><BranchName name={history.startPointLabel} /></strong>
 <span className="commits-bar-actions">
 <button className={`icon-button ${fetchingRepos[repoStateKey(history.repoPath, history.connectionId)] ? "spinning" : ""}`} type="button" aria-label="Fetch remote updates" title="Fetch from remotes, then reload history" disabled={Boolean(fetchingRepos[repoStateKey(history.repoPath, history.connectionId)])} onClick={() => { if (history) void refreshCommits({ repoPath: history.repoPath, startPointLabel: history.startPointLabel, worktreePath: history.worktreePath ?? undefined, startRef: history.startRef ?? undefined, connectionId: history.connectionId ?? null }); }}>
 {fetchingRepos[repoStateKey(history.repoPath, history.connectionId)] ? <LoaderCircle size={12} /> : <Download size={12} />}
@@ -2967,7 +2991,6 @@ function App() {
 <button className="icon-button footer-button" type="button" aria-label="Open settings" title={collapsed ? undefined : "Settings"} data-tip="Settings" onClick={openSettings}>
 <SettingsIcon size={15} />
 </button>
-<button className="icon-button footer-button" type="button" aria-label={collapsed ? "Expand project navigator" : "Collapse project navigator"} title={collapsed ? undefined : "Collapse project navigator"} data-tip={collapsed ? "Expand project navigator (Ctrl B)" : "Collapse project navigator (Ctrl B)"} onClick={() => setCollapsed((value) => !value)}>{collapsed ? <ChevronRight size={15} /> : <ChevronsLeft size={15} />}</button>
 <span className="footer-note">
 <HardDrive size={13} />read-only / local</span>
 </div>
@@ -3073,8 +3096,23 @@ function App() {
 </form></dialog>}</div></DeepLinkProvider>;
 }
 
-function RepoNavGroup({ repo, active, expanded, collapsed, onToggle, onPin, rows, health }: { repo: Repo; active: boolean; expanded: boolean; collapsed: boolean; onToggle: () => void; onPin: () => void; rows: React.ReactNode; health: RemoteHealth | null }) {
-  return <div className="project-group"><div className="project-row-wrap"><button className={`project-row ${active ? "active" : ""}`} type="button" title={collapsed ? undefined : repo.path} data-tip={repo.name} aria-current={active ? "true" : undefined} onClick={onToggle}>{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<span className="project-avatar">{repo.name.slice(0, 2)}</span><span className="project-copy"><strong>{repo.name}</strong>{health && <span className="remote-badge" title={`Remote project ${repo.path}`}>remote</span>}{health && health.state !== "live" && <span className={`remote-state-badge ${health.state}`} title={health.message ?? undefined}>{health.state}</span>}</span></button><button className="pin-button" type="button" aria-label={repo.pinned_at === null ? "Pin repository" : "Unpin repository"} title={repo.pinned_at === null ? "Pin repository" : "Unpin repository"} onClick={onPin}>{repo.pinned_at === null ? <Pin size={12} /> : <PinOff size={12} />}</button></div>{expanded && <div className="sidebar-children">{rows}</div>}</div>;
+function ProjectDisclosure({ name, expanded, onToggle }: { name: string; expanded: boolean; onToggle: () => void }) {
+  return <button type="button" className="icon-button project-disclosure" aria-expanded={expanded} aria-label={`Show worktrees for ${name}`} onClick={onToggle}>{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</button>;
+}
+
+function ProjectAvatar({ name }: { name: string }) {
+  const colors = ["var(--primary)", "var(--ok)", "var(--info)", "var(--warn)"];
+  const color = colors[Array.from(name).reduce((sum, c) => sum + c.charCodeAt(0), 0) % colors.length];
+  return <span className="project-avatar" style={{ color, borderColor: "color-mix(in oklab, currentColor 25%, var(--border))", background: "color-mix(in oklab, currentColor 8%, var(--background))" }}>{name.slice(0, 2)}</span>;
+}
+
+function BranchName({ name }: { name: string }) {
+  const split = name.lastIndexOf("/") + 1;
+  return <span className="branch-name"><span>{name.slice(0, split)}</span><b>{name.slice(split)}</b></span>;
+}
+
+function RepoNavGroup({ repo, active, expanded, collapsed, onOpen, onToggle, onPin, rows, health }: { repo: Repo; active: boolean; expanded: boolean; collapsed: boolean; onOpen: () => void; onToggle: () => void; onPin: () => void; rows: React.ReactNode; health: RemoteHealth | null }) {
+  return <div className="project-group"><div className="project-row-wrap"><ProjectDisclosure name={repo.name} expanded={expanded} onToggle={onToggle} /><button className={`project-row ${active ? "active" : ""}`} type="button" title={collapsed ? undefined : repo.path} data-tip={repo.name} aria-current={active ? "true" : undefined} onClick={onOpen}><ProjectAvatar name={repo.name} /><span className="project-copy"><strong>{repo.name}</strong>{health && <span className="remote-badge" title={`Remote project ${repo.path}`}>remote</span>}{health && health.state !== "live" && <span className={`remote-state-badge ${health.state}`} title={health.message ?? undefined}>{health.state}</span>}</span></button><button className="pin-button" type="button" aria-label={repo.pinned_at === null ? "Pin repository" : "Unpin repository"} title={repo.pinned_at === null ? "Pin repository" : "Unpin repository"} onClick={onPin}>{repo.pinned_at === null ? <Pin size={12} /> : <PinOff size={12} />}</button></div>{expanded && <div className="sidebar-children">{rows}</div>}</div>;
 }
 
 

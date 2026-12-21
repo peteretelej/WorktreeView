@@ -57,6 +57,11 @@ buttons that cannot succeed.
 
 ## Read the project overview
 
+Select a project name to open its overview. Use the arrow beside the name
+to expand or collapse its pinned items without leaving the current project.
+The button beside the app name collapses the navigator to icons. In narrow
+windows it opens the navigator over the current view.
+
 Opening a project lands on its overview. The header names the project
 with copyable chips for the path, the origin remote, and the default
 branch. Tabs split the inventory into Worktrees, Branches, Remote, and
