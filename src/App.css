@@ -395,7 +395,7 @@ kbd {
   text-transform: uppercase;
 }
 
-.project-disclosure { position: absolute; left: 0; top: 3px; width: 22px; z-index: 1; }
+.project-disclosure { position: absolute; left: 2px; top: 3px; width: 22px; z-index: 1; }
 .project-disclosure + .project-row { grid-template-columns: 26px minmax(0, 1fr); padding-left: 24px; }
 .nav-section-label span { margin-left: 4px; font: 11px var(--font-mono); }
 .project-row {

@@ -70,10 +70,14 @@ clone URL**. The Worktrees, Branches, Remote, and Archived tabs show
 counts. **Threads** opens conversations for this project.
 
 Click the pin beside a row or drag the row onto **Pinned** to keep it
-in the sidebar. Choose **Pinned** to narrow the list and **All** to
-show every row again. Click a commit subject to open history, or use
-the row menu to copy details. **Expand list** hides the sidebar until
-you restore it or leave the overview.
+in the sidebar. The active project also shows its selected worktree
+even when unpinned. This starts with the first worktree Git lists,
+often `main`, and stays selected when you change the comparison base.
+Choose **Pinned** to narrow the list and **All** to show every row again.
+
+Click a commit subject to open history, or use the row menu to copy
+details. **Expand list** hides the sidebar until you restore it or
+leave the overview.
 
 Start typing in **Search branches and worktrees** from any live tab.
 **Results** starts with all matching worktrees, local branches and
