@@ -1,10 +1,10 @@
-import { useMemo, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { ChevronsLeft, ChevronsRight, GitBranch, Maximize2, MessageSquare, Minimize2, MoreHorizontal, Pin, Search, X } from "lucide-react";
 import { copyText } from "./clipboard";
 import { changesLabel, isDefaultRow, isMainBranchRow, relativeTime, shortToken, STALE_AFTER_SECONDS } from "./format";
 import type { BranchInventory, ReviewScope, SurfaceListing, Worktree } from "./navigation";
 import { workingChangesBase } from "./reviewPresets";
-import { inventoryRows, matchInventory, scopeInventory, searchOverview, type InventoryRow, type Overview } from "./surfaces";
+import { inventoryRowKey, inventoryRows, matchInventory, scopeInventory, searchOverview, type InventoryRow, type Overview } from "./surfaces";
 import { CopyButton, Pager, UpdatedStamp } from "./ui";
 
 const tabs = [
@@ -48,17 +48,21 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
   const activeTabs = needle ? [results, ...tabs] : tabs;
   const active = activeTabs.find(t => t.id === tab)!;
   const filter = tab === "archived" ? "Filter archived" : "Search branches and worktrees";
-  const [cursor, setCursor] = useState(-1);
+  const [cursorKey, setCursorKey] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const size = tab === "worktrees" ? 100 : 50;
   const pages = Math.max(1, Math.ceil(items.length / size));
   const page = Math.min(state.page, pages - 1);
   const visible = items.slice(page * size, (page + 1) * size);
+  const cursor = !needle || cursorKey === null ? -1 : visible.findIndex(row => inventoryRowKey(row) === cursorKey);
+  useEffect(() => {
+    if (cursor >= 0) document.getElementById(`inventory-row-${cursor}`)?.scrollIntoView({ block: "nearest" });
+  }, [cursor]);
   const list = useRef<HTMLDivElement>(null);
   const pinDrop = useRef<HTMLButtonElement>(null);
   const drag = useRef<{ x: number; y: number; id: number } | null>(null);
   const update = (patch: Partial<Overview>) => {
-    setCursor(-1);
+    setCursorKey(null);
     onChange({ ...state, page: 0, ...patch });
     list.current?.scrollTo(0, 0);
   };
@@ -83,7 +87,7 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
     const date = gone ? gone.last_seen_at / 1000 : branch?.commit_date;
     const pinLabel = `${row.pinned ? "Unpin" : "Pin"} ${kind}`;
     const closeMenu = (event: MouseEvent) => event.currentTarget.closest("details")?.removeAttribute("open");
-    return <div id={`inventory-row-${index}`} key={`${row.source}:${kind}:${identity}`} className={`worktree-row ${(needle ? cursor === index : worktree && identity === selected) ? "selected" : ""}`} title={identity}
+    return <div id={`inventory-row-${index}`} key={inventoryRowKey(row)} className={`worktree-row ${(needle ? cursor === index : worktree && identity === selected) ? "selected" : ""}`} title={identity}
       onClick={event => { if (!(event.target as Element).closest("button, details")) open(row); }}
       onPointerDown={event => {
         if (!onPin || row.pinned || !pinDrop.current || event.button || event.pointerType !== "mouse" || (event.target as Element).closest("button:not(.branch-title button), details")) return;
@@ -122,10 +126,10 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
       </div>
       <div className="last-commit-cell">
         {branch && <button className="row-commit-subject" title={branch.subject} type="button" onClick={() => onHistory(row)}>{highlight(branch.subject, needle)}</button>}
-        <div className="row-commit-age">{head && <span className="commit-hash"><code title={head}>{detached && "HEAD "}{shortToken(head)}</code><CopyButton ghost value={head} label={`Copy commit hash ${shortToken(head)}`} /></span>}{highlight(branch?.author ?? "", needle)}</div>
+        <div className="row-commit-age">{head && <span className="commit-hash"><code title={head}>{detached && "HEAD "}{shortToken(head)}</code><CopyButton ghost value={head} label={`Copy commit hash ${shortToken(head)}`} /></span>}<span className="path-text">{highlight(branch?.author ?? "", needle)}</span></div>
       </div>
       <span className="inventory-age">{date ? relativeTime(date) : ""}</span>
-      <details className="inventory-menu" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }} onKeyDown={e => { if (e.key === "Escape") { e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
+      <details className="inventory-menu" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
         <summary aria-label={`Actions for ${name}`} onClick={e => { e.currentTarget.focus(); e.currentTarget.parentElement?.classList.toggle("above", e.currentTarget.getBoundingClientRect().bottom > window.innerHeight - 220); }}><MoreHorizontal size={15} /></summary>
         <div className="project-menu" onClick={closeMenu}>
           {!gone && <button type="button" className="menu-item" onClick={() => onReview(row)}>Open review</button>}
@@ -148,14 +152,17 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
           onChange={event => changeQuery(event.currentTarget.value)}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing || !needle) return;
-            if (event.key === "Escape") { event.preventDefault(); changeQuery(""); }
             if (!visible.length) return;
-            if (event.key === "Enter") { event.preventDefault(); open(visible[cursor] ?? visible[0]); }
+            if (event.key === "Enter") {
+              event.preventDefault();
+              // A refresh may have removed the chosen target or moved it off this page.
+              if (cursorKey === null) open(visible[0]);
+              else if (cursor >= 0) open(visible[cursor]);
+            }
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const next = event.key === "ArrowDown" ? Math.min(cursor + 1, visible.length - 1) : Math.max(cursor - 1, 0);
-              setCursor(next);
-              document.getElementById(`inventory-row-${next}`)?.scrollIntoView({ block: "nearest" });
+              setCursorKey(inventoryRowKey(visible[next]));
             }
           }} />
         {query && <button type="button" aria-label="Clear search" onClick={() => { changeQuery(""); input.current?.focus(); }}><X size={14} /></button>}
@@ -169,6 +176,7 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
       <button className="icon-button" type="button" aria-label={expanded ? "Restore sidebar" : "Expand list"} title={expanded ? "Restore sidebar" : "Expand list"} onClick={() => onChange({ ...state, expanded: !expanded })}>{expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
     </div>
     {branchPending && items.length > 0 && <div className="inventory-notice" role="status">{inventory === null ? "Branch inventory unavailable. Showing available matches." : "Loading branches..."}</div>}
+    {needle && cursorKey !== null && cursor < 0 && visible.length > 0 && <div className="inventory-notice" role="status">Results changed. Select a row to open it.</div>}
     <div className={`inventory-scroll ${tab === "results" ? "combined" : ""}`} ref={list}>
       <div className="table-header" aria-hidden="true">{tab === "results" && <span className="inventory-source">Source</span>}<span>{tab === "archived" ? "Archived surface" : tab === "worktrees" ? "Worktree" : tab === "results" ? "Name" : "Branch"}</span><span>{tab === "archived" ? "" : "Status"}</span><span>{tab === "archived" ? "Commit" : "Last commit"}</span><span>{tab === "archived" ? "Last seen" : "Age"}</span></div>
       <div className="worktree-list">{visible.map(renderRow)}

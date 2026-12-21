@@ -116,6 +116,10 @@ export type InventoryRow = {
   checkedOut?: boolean;
 };
 
+export function inventoryRowKey(row: InventoryRow): string {
+  return JSON.stringify([row.source, row.gone?.kind, row.identity, row.worktree?.branch]);
+}
+
 export function inventoryRows(worktrees: Worktree[], inventory?: BranchInventory | null, listing?: SurfaceListing): InventoryRow[] {
   const pins = surfacePinIndex(listing?.pinned ?? []);
   const local = new Map(inventory?.branches.map(branch => [branch.ref_name, branch]));
@@ -162,7 +166,7 @@ export function searchOverview(state: Overview, query: string): Overview {
   if (!query.trim()) return { ...state, ...state.origin, query, origin: undefined, includeArchived: false };
   if (state.tab === "results" || state.origin) return { ...state, query, page: 0 };
   const { tab, page, pinned } = state;
-  return { ...state, query, page: 0, origin: { tab, page, pinned }, tab: tab === "archived" ? tab : "results" };
+  return { ...state, query, page: 0, pinned: false, origin: { tab, page, pinned }, tab: tab === "archived" ? tab : "results" };
 }
 
 export function matchInventory(rows: InventoryRow[], query: string) {
@@ -193,13 +197,6 @@ export function scopeInventory(matches: InventoryRow[], { tab, pinned, includeAr
     return tab === "results" ? included : tab === row.source;
   });
   return { items, counts };
-}
-
-// Archived search: case-insensitive substring match on label and detail.
-export function filterGoneSurfaces(surfaces: GoneSurface[], query: string): GoneSurface[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return surfaces;
-  return surfaces.filter((surface) => surface.label.toLowerCase().includes(needle) || surface.detail.toLowerCase().includes(needle));
 }
 
 // Open/reveal only needs a plausible checkout root; the backend re-validates

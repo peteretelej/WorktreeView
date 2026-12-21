@@ -71,9 +71,30 @@ describe("bundled desktop surface pins and archived surfaces", () => {
     git(["branch", "e2e-pin"], repository);
     git(["branch", "e2e-archive"], repository);
     git(["branch", "e2e-gone"], repository);
+    git(["update-ref", "refs/remotes/origin/main", "HEAD"], repository);
     select(repository);
     await openSelectedRepository(repository);
     await expandRepository(repository);
+
+    // A checked-out branch and its checkout keep independent pins and actions.
+    const projectSearch = await $('input[aria-label="Search branches and worktrees"]');
+    await $('.inventory-scope button:last-child').click();
+    await projectSearch.setValue("main");
+    await browser.waitUntil(async () => (await $$(".worktree-row")).length === 3);
+    await expect($('.inventory-scope button:first-child')).toHaveAttribute("aria-pressed", "true");
+    await $('button[aria-label="Pin branch main"]').click();
+    await expect($('button[aria-label="Review branch main"]')).toBeDisplayed();
+    await expect($('button[aria-label="Review worktree main"]')).toBeDisplayed();
+    await openInventoryTab("Remote");
+    await expect($('.worktree-row[title="refs/remotes/origin/main"]')).toBeDisplayed();
+    await expect(projectSearch).toHaveValue("main");
+    await browser.keys("Escape");
+    await expect(projectSearch).toHaveValue("");
+    await expect($('.inventory-scope button:last-child')).toHaveAttribute("aria-pressed", "true");
+    await $('.inventory-scope button:first-child').click();
+    await $('button[aria-label="Unpin branch main"]').click();
+    await browser.waitUntil(async () => !(await $('button[aria-label="Review branch main"]').isExisting()));
+
     // Unpinned branches stay off the sidebar; the overview's Branches tab
     // is their surface.
     await openInventoryTab("Branches");

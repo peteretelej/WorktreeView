@@ -14,7 +14,7 @@ import { skillPromptOf, type SkillTarget } from "./skillTargets";
 import { DEFAULT_ZOOM, snapZoom, stepZoom, zoomShortcut } from "./zoom";
 import { snapTextScale, stepTextScale } from "./textScale";
 import { imageMimeForPath } from "./stream";
-import { initialOverview, pinnedSurfaces, surfaceRows, worktreeKey, type SurfaceRow } from "./surfaces";
+import { initialOverview, searchOverview, pinnedSurfaces, surfaceRows, worktreeKey, type SurfaceRow } from "./surfaces";
 import { BranchName, ProjectInventory } from "./inventory";
 import { ATTENTION_TABS, attentionAge, attentionPreview, attentionRows, attentionStatus, attentionTabCounts, groupedChangeLabel, isNarrowAttention, requestStatusLabel, reviewsBackLabel, rowsForAttentionTab, type AttentionCategory, type AttentionQueue, type AttentionRow, type RequestChange, type ReviewRequestRow } from "./requests.ts";
 import { normalizeReviewsSearch, normalizeThreadsText, threadIdentityRef, type PortalActivityEvent, type PortalReviewRow, type PortalSearchMatches, type PortalThreadDetail as PortalThreadRecord, type PortalThreadGroup, type ReviewIdentityRef } from "./portal.ts";
@@ -164,6 +164,12 @@ function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const narrowNav = useMemo(() => window.matchMedia("(max-width: 960px)"), []);
   function toggleNavigator() {
+    if (overview.expanded) {
+      setOverview(current => ({ ...current, expanded: false }));
+      setCollapsed(false);
+      setDrawerOpen(narrowNav.matches);
+      return;
+    }
     if (narrowNav.matches) setDrawerOpen((value) => !value);
     else setCollapsed((value) => !value);
   }
@@ -842,6 +848,9 @@ function App() {
     };
   }, [activeRepo?.path, activeRepo?.connectionId]);
   useEffect(() => setOverview(initialOverview), [activeRepoPath, activeRepoEffectiveConnectionId]);
+  useEffect(() => {
+    if (location.kind !== "inbox") setOverview(current => current.expanded ? { ...current, expanded: false } : current);
+  }, [location.kind]);
   useEffect(() => {
     if (!menuOpen) return;
     function handleDismiss(event: MouseEvent) {
@@ -2696,12 +2705,8 @@ function App() {
   const stateKey = repoStateKey(repo.path, connId);
   const listing = surfaces[stateKey] ?? { gone: [], pinned: [] };
   const remoteRepo = resolveRepoSourceFor(repo.path, connId).kind !== "local";
-  // Pinned branches ride the inventory's branch lists (local plus remote,
-  // minus branches already rendered as worktree rows) so a pin on a
-  // still-existing branch keeps its sidebar row; unpinned branch rows are
-  // dropped by the cap.
-  const checkedOut = new Set(repo.worktrees.map((worktree) => worktree.branch));
-  const inventoryBranches = [...(inventories[stateKey]?.branches ?? []), ...(inventories[stateKey]?.remote_branches ?? [])].map((branch) => branch.ref_name).filter((ref) => !checkedOut.has(ref));
+  const inventory = inventories[stateKey];
+  const inventoryBranches = [...(inventory?.branches ?? []), ...(inventory?.remote_branches ?? [])].map(branch => branch.ref_name);
   const pinned = pinnedSurfaces(surfaceRows(repo.worktrees, inventoryBranches, listing.gone, listing.pinned));
   const surfaceRow = (row: SurfaceRow) => {
     const worktree = row.worktreePath ? repo.worktrees.find((item) => item.path === row.worktreePath) : undefined;
@@ -2709,13 +2714,10 @@ function App() {
     const main = row.gone
       ? <button className="sidebar-branch-row" type="button" aria-label={`Show commit history for gone surface ${row.label}`} onClick={() => { selectActiveRepo(repo.path, connId); void openHistoryEntry({ repoPath: repo.path, startPointLabel: row.label, startRef: row.startRef ?? undefined, connectionId: connId }); }}><GitBranch size={12} /><span>{row.label}</span>{row.kind === "worktree" && <span className="in-worktree-badge">worktree</span>}<span className="gone-badge">gone</span></button>
       : worktree
-        ? <button className="sidebar-worktree-row" type="button" onClick={() => { selectActiveRepo(repo.path, connId); if (worktree) { setSelectedWorktreePath(worktree.path); void openReview({ kind: "worktree", worktree }, repo.path, { connectionId: connId }); } }}><GitBranch size={12} /><span>{row.label}</span></button>
-        : <button className="sidebar-branch-row" type="button" onClick={() => { selectActiveRepo(repo.path, connId); void openReview({ kind: "ref", name: row.identityKey }, repo.path, { connectionId: connId }); }}><GitBranch size={12} /><span>{row.label}</span></button>;
+        ? <button className="sidebar-worktree-row" type="button" title={worktree.path} aria-label={`Review worktree ${row.label}`} onClick={() => { selectActiveRepo(repo.path, connId); if (worktree) { setSelectedWorktreePath(worktree.path); void openReview({ kind: "worktree", worktree }, repo.path, { connectionId: connId }); } }}><GitBranch size={12} /><span>{row.label}</span></button>
+        : <button className="sidebar-branch-row" type="button" title={row.identityKey} aria-label={`Review branch ${row.label}`} onClick={() => { selectActiveRepo(repo.path, connId); void openReview({ kind: "ref", name: row.identityKey }, repo.path, { connectionId: connId }); }}><GitBranch size={12} /><span>{row.label}</span><span className="in-worktree-badge">branch</span></button>;
     return <div className="project-row-wrap" key={`${row.kind}:${row.identityKey}`}>{main}{!remoteRepo && <button className="pin-button surface-pin" type="button" aria-label={`${action} ${row.kind} ${row.label}`} title={`${action} ${row.kind}`} onClick={() => void toggleSurfacePin(repo.path, row.kind, row.identityKey, row.pinnedAt === null)}>{row.pinnedAt === null ? <Pin size={12} /> : <PinOff size={12} />}</button>}</div>;
   };
-  // Children stay capped: pinned surfaces first, then the most recently
-  // committed worktrees. Unpinned branches and archived surfaces live on
-  // the project overview instead of growing the sidebar without bound.
   const pinnedWorktrees = new Set(listing.pinned.filter((pin) => pin.kind === "worktree").map((pin) => worktreeKey(pin.identity_key)));
   // Children stay quiet: pinned surfaces plus the repository's current
   // checkout; every other branch and worktree lives on the project overview.
@@ -2960,7 +2962,15 @@ function App() {
       <Empty icon={<CircleDot size={24} />} title="Content no longer available" detail="This surface's content is no longer available in the repository." /> : <ReviewView repoPath={reviewLocation.identity.repoPath} repoName={reviewRepo?.name ?? reviewLocation.identity.repoPath} liveWorktree={reviewRepo?.worktrees.find((worktree) => worktree.path === selectedWorktreePath)} worktrees={reviewRepo?.worktrees} resolveSource={sourceResolverFor(reviewLocation.identity.connectionId)} readOnly={reviewRemote} target={reviewLocation.identity.target} refs={refs} base={displayBase} scope={scope} reversed={reversed} index={reviewIndex} loading={reviewLoading} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureReviewContent} canBack={nav.canBack()} canForward={nav.canForward()} onHistoryBack={() => navigate(-1)} onHistoryForward={() => navigate(1)} onBack={handleReviewBack} onTargetChange={(target) => { void openReview(target, reviewLocation.identity.repoPath, { connectionId: reviewLocation.identity.connectionId ?? null }); }} onBaseChange={(value) => changeReviewSetting(value)} onPreset={applyReviewPreset} onReverse={() => changeReviewSetting(base, scope, !reversed)} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}focusedCommentId={reviewLocation.focusedCommentId}reviewRefreshTick={reviewRefreshTick}requestRefreshTick={requestRefreshTick}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={reviewCanvasContext}externalJump={reviewCanvasJump}deepLinkUrl={reviewDeepLinkUrl}onFile={openReviewFile} branchAction={branchFetchAction} osOpenRepoKey={!reviewRemote && remoteHealth[reviewLocation.identity.repoPath] ? reviewLocation.identity.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[reviewLocation.identity.repoPath])} onOsOpenFailure={onReviewOsOpenFailure} />
       : historyLocation ?
       <HistoryView readOnly={historyRemote} resolveSource={sourceResolverFor(historyLocation.connectionId)} history={history ?? { repoPath: historyLocation.repoPath, startPointLabel: historyLocation.startPointLabel, worktreePath: historyLocation.worktreePath ?? undefined, startRef: historyLocation.startRef ?? undefined, connectionId: historyLocation.connectionId ?? null, commits: [], hasMore: false, loading: true, error: "" }} historyRefs={historyRefs} index={reviewIndex} loading={reviewLoading} selectedCommit={historyLocation.selectedCommit} selectedFile={selectedFile} patch={patch} patchError={patchError} patchLoading={patchLoading} fileView={settings.changed_files_view} diffPrefs={diffPrefs} diffToggles={diffToggles} comments={comments} content={fileContent} contentLoading={fileContentLoading} contentError={fileContentError} imageSrc={fileImageSrc} imageError={fileImageError} imageLoading={fileImageLoading} onEnsureContent={ensureHistoryContent} onBack={goInbox} onBasePick={(value) => { const selected = historyLocation.selectedCommit; if (selected) void openReview(commitTargetOf(selected), historyLocation.repoPath, { base: value, connectionId: historyLocation.connectionId ?? null }, historyLocation.startRef ?? undefined); }} onFileView={changeFileView} panes={{ files: settings.files_pane_visible, comments: settings.comments_pane_visible }} onPaneVisibility={changePaneVisibility}paneWidth={paneWidth}onPaneWidthCommit={commitPaneWidth}onPaneReset={resetPaneWidth}filesWidth={filesWidth}onFilesWidthCommit={commitFilesWidth}onFilesReset={resetFilesWidth}paneTab={paneTab}onPaneTab={setPaneTab}readingPaneScale={settings.reading_pane_scale}onReadingPaneScale={changeReadingPaneScale}canvas={historyCanvasContext}externalJump={reviewCanvasJump}onFile={openHistoryFile} branchAction={branchFetchAction} osOpenRepoKey={!historyRemote && remoteHealth[historyLocation.repoPath] ? historyLocation.repoPath : null} osOpenBlocked={Boolean(osOpenUnavailable[historyLocation.repoPath])} onOsOpenFailure={onHistoryOsOpenFailure} />
-      : <section className="inbox-pane project-overview" aria-labelledby="inbox-heading" aria-busy={loading || activeRepoHydrating}>
+      : <section className="inbox-pane project-overview" aria-labelledby="inbox-heading" aria-busy={loading || activeRepoHydrating}
+        onKeyDown={event => {
+          if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented || !overview.query || menuOpen || drawerOpen) return;
+          if ((event.target as Element).closest(".base-select-wrap")) return;
+          event.preventDefault();
+          setOverview(searchOverview(overview, ""));
+          event.currentTarget.querySelector<HTMLInputElement>(".overview-filter-input input")?.focus();
+          event.currentTarget.querySelector(".inventory-scroll")?.scrollTo(0, 0);
+        }}>
 <div className="section-heading">
 <div className="project-heading">
 <div className="project-title"><h1 id="inbox-heading">{activeRepo?.name ?? "Worktrees"}{activeRemoteHealth && <> <span className="remote-badge" title={`Remote project ${activeRepoPath}`}>remote</span>{activeRemoteHealth.state !== "live" && <span className={`remote-state-badge ${activeRemoteHealth.state}`} title={activeRemoteHealth.message ?? undefined}>{activeRemoteHealth.state}</span>}</>}</h1>{activeRepo && <>{!activeRemoteHealth && <span className="project-source">{activeRepoRemote ? "Server" : "Local"}</span>}
@@ -3023,13 +3033,13 @@ function App() {
 }
 
 function ProjectDisclosure({ name, expanded, onToggle }: { name: string; expanded: boolean; onToggle: () => void }) {
-  return <button type="button" className="icon-button project-disclosure" aria-expanded={expanded} aria-label={`Show worktrees for ${name}`} onClick={onToggle}>{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</button>;
+  return <button type="button" className="icon-button project-disclosure" aria-expanded={expanded} aria-label={`${expanded ? "Hide" : "Show"} worktrees for ${name}`} onClick={onToggle}>{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</button>;
 }
 
 function ProjectAvatar({ name }: { name: string }) {
   const colors = ["var(--primary)", "var(--ok)", "var(--info)", "var(--warn)"];
   const color = colors[Array.from(name).reduce((sum, c) => sum + c.charCodeAt(0), 0) % colors.length];
-  return <span className="project-avatar" style={{ color, borderColor: "color-mix(in oklab, currentColor 25%, var(--border))", background: "color-mix(in oklab, currentColor 8%, var(--background))" }}>{name.slice(0, 2)}</span>;
+  return <span className="project-avatar" style={{ color }}>{name.slice(0, 2)}</span>;
 }
 
 

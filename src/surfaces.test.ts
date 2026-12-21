@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { filterGoneSurfaces, inventoryRows, initialOverview, matchInventory, scopeInventory, searchOverview, pinnedSurfaces, reviewFileRoot, surfaceRows, worktreeKey, type SurfaceRow } from "./surfaces.ts";
+import { inventoryRowKey, inventoryRows, initialOverview, matchInventory, scopeInventory, searchOverview, pinnedSurfaces, reviewFileRoot, surfaceRows, worktreeKey, type SurfaceRow } from "./surfaces.ts";
 import type { ChangedFile, GoneSurface, ReviewTarget } from "./navigation.ts";
 
 function goneSurface(overrides: Partial<GoneSurface> & { identity_key: string }): GoneSurface {
@@ -42,6 +42,7 @@ test("search starts across all live tabs, keeps explicit narrowing, then restore
   for (const tab of ["worktrees", "branches", "remote", "archived"] as const) {
     const start = { ...initialOverview, tab, page: 3, pinned: tab !== "archived" };
     const first = searchOverview(start, "dem");
+    assert.equal(first.pinned, false);
     assert.equal(first.tab, tab === "archived" ? tab : "results");
     assert.equal(first.page, 0);
     const next = searchOverview({ ...first, tab: "branches", pinned: false, includeArchived: true }, "demo");
@@ -56,17 +57,32 @@ test("archived search filters gone surfaces by label and detail", () => {
     goneSurface({ identity_key: "refs/heads/fix/auth", label: "fix/auth", detail: "refs/heads/fix/auth" }),
     goneSurface({ kind: "worktree", identity_key: "/tmp/experiment", label: "experiment", detail: "/tmp/experiment" }),
   ];
-  assert.equal(filterGoneSurfaces(surfaces, "").length, 3);
-  assert.equal(filterGoneSurfaces(surfaces, "   ").length, 3);
+  const rows = inventoryRows([], null, { gone: surfaces, pinned: [] });
+  assert.equal(matchInventory(rows, "").length, 3);
+  assert.equal(matchInventory(rows, "   ").length, 3);
   assert.deepEqual(
-    filterGoneSurfaces(surfaces, "FIX").map((surface) => surface.label),
+    matchInventory(rows, "FIX").map((row) => row.name),
     ["fix/auth"],
   );
   assert.deepEqual(
-    filterGoneSurfaces(surfaces, "/TMP/").map((surface) => surface.label),
+    matchInventory(rows, "/TMP/").map((row) => row.name),
     ["experiment"],
   );
-  assert.deepEqual(filterGoneSurfaces(surfaces, "nomatch"), []);
+  assert.deepEqual(matchInventory(rows, "nomatch"), []);
+});
+
+test("a keyboard target survives ranking changes without falling back to another row", () => {
+  const tree = { path: "/checkout", branch: "refs/heads/feature/search", head: "abc" };
+  const original = inventoryRows([tree])[0];
+  const key = inventoryRowKey(original);
+  const refreshed = inventoryRows([{ ...tree, head: "def" }], {
+    default_branch: null, origin_url: null, remote_branch_count: 0, remote_branches: [],
+    branches: [{ ref_name: "refs/heads/search", head: "abc", author: "", subject: "", commit_date: 1, upstream: null, ahead: null, behind: null, merged: false }],
+  });
+  const matches = matchInventory(refreshed, "search");
+  assert.equal(matches.findIndex(row => inventoryRowKey(row) === key), 1);
+  assert.notEqual(inventoryRowKey(matches[0]), key);
+  assert.notEqual(inventoryRowKey(inventoryRows([{ ...tree, branch: "refs/heads/search" }])[0]), key);
 });
 
 test("pinned surfaces sort by pinned_at and unpinned rows stay out", () => {

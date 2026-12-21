@@ -325,7 +325,6 @@ code,
 
 .nav-tab.active {
   border-color: transparent;
-  background: var(--primary-soft);
   color: var(--primary);
 }
 
@@ -450,9 +449,9 @@ kbd {
   height: 26px;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in oklab, currentColor 25%, var(--border));
   border-radius: 5px;
-  background: var(--background);
+  background: color-mix(in oklab, currentColor 8%, var(--background));
   color: var(--primary);
   font-family: var(--font-mono);
   font-size: 10px;
