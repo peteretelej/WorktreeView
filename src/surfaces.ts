@@ -126,7 +126,7 @@ export function inventoryRows(worktrees: Worktree[], inventory?: BranchInventory
   const checkedOut = new Set(worktrees.map(tree => tree.branch));
   const rows: InventoryRow[] = worktrees.map(worktree => ({
     source: "worktrees", worktree, branch: local.get(worktree.branch),
-    name: shortToken(worktree.branch), identity: worktree.path, head: worktree.head,
+    name: shortToken(worktree.branch), identity: worktree.path, head: local.get(worktree.branch)?.head ?? worktree.head,
     pinned: pins.has(`worktree:${worktreeKey(worktree.path)}`),
   }));
   function appendBranches(source: InventorySource, branches: BranchSummary[]) {

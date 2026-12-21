@@ -19,6 +19,15 @@ function row(overrides: Partial<SurfaceRow> & { kind: "worktree" | "branch"; ide
   return { label: overrides.identityKey, startRef: null, worktreePath: null, pinnedAt: null, gone: false, ...overrides };
 }
 
+test("Last commit keeps the subject and hash together when worktree and branch refreshes differ", () => {
+  const tree = { path: "/demo", branch: "refs/heads/main", head: "old" };
+  const branch = { ref_name: tree.branch, head: "new", author: "Ada", subject: "new subject", commit_date: 1, upstream: null, ahead: null, behind: null, merged: false };
+  const [row] = inventoryRows([tree], { branches: [branch], remote_branches: [], remote_branch_count: 0, origin_url: null, default_branch: tree.branch });
+  assert.equal(row.head, branch.head);
+  assert.equal(row.worktree?.head, "old");
+  assert.equal(inventoryRows([tree])[0].head, "old");
+});
+
 test("project search keeps same-named targets distinct and ranks exact names before suffixes and metadata", () => {
   const branch = (ref_name: string) => ({ ref_name, head: "abc", author: "Ada", subject: "fix demo", commit_date: 1, upstream: null, ahead: null, behind: null, merged: false });
   const rows = inventoryRows([{ path: "D:/demo", head: "abc", branch: "refs/heads/demo" }], {

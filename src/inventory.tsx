@@ -55,7 +55,7 @@ type Props = {
   updated?: number;
   onPin?: (row: InventoryRow) => void;
   onReview: (row: InventoryRow, base?: string, scope?: ReviewScope) => void;
-  onHistory: (row: InventoryRow) => void;
+  onHistory: (row: InventoryRow, commit?: string) => void;
   onThreads: () => void;
   onFetch: () => void;
   fetching: boolean;
@@ -176,7 +176,7 @@ export function ProjectInventory({ state, position, onChange, worktrees, invento
         {base && (ahead > 0 || behind > 0) && <button className="status-chip sync" type="button" title={`Review committed changes vs ${shortToken(base)}`} onClick={() => onReview(row, base, "committed")}>{ahead > 0 ? `↑${ahead}` : ""}{ahead > 0 && behind > 0 ? " " : ""}{behind > 0 ? `↓${behind}` : ""}</button>}
       </div>
       <div className="last-commit-cell">
-        {branch && <button className="row-commit-subject" title={branch.subject} type="button" onClick={() => onHistory(row)}>{highlight(branch.subject, needle)}</button>}
+        {branch && <button className="row-commit-subject" title={branch.subject} type="button" onClick={() => onHistory(row, branch.head)}>{highlight(branch.subject, needle)}</button>}
         <div className="row-commit-age">{head && <span className="commit-hash"><code title={head}>{detached && "HEAD "}{shortToken(head)}</code><CopyButton ghost value={head} label={`Copy commit hash ${shortToken(head)}`} /></span>}<span className="path-text">{highlight(branch?.author ?? "", needle)}</span></div>
       </div>
       <span className="inventory-age">{date ? relativeTime(date) : ""}</span>

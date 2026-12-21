@@ -309,6 +309,14 @@ describe("bundled desktop lifecycle", () => {
     createRepository(switchRepository);
     select(repository);
     await openSelectedRepository(repository);
+    const lastCommit = inventoryRow("feature").$(".row-commit-subject");
+    await lastCommit.waitForDisplayed();
+    await lastCommit.click();
+    await expect($('section[aria-label="Commit history"]')).toBeDisplayed();
+    const featureHead = git(["rev-parse", "HEAD"], worktree);
+    await expect($(`.commit-row.selected code[title="${featureHead}"]`)).toBeDisplayed();
+    await expect($(".patch-heading code")).toHaveAttribute("title", "feature.txt");
+    await $(".crumb-link").click();
     const featureRow = await inventoryRow("feature");
     await expect(featureRow).toBeDisplayed();
     await featureRow.$(".branch-title").click();

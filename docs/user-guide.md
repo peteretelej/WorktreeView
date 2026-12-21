@@ -75,8 +75,9 @@ even when unpinned. This starts with the first worktree Git lists,
 often `main`, and stays selected when you change the comparison base.
 Choose **Pinned** to narrow the list and **All** to show every row again.
 
-Click a commit subject to open history, or use the row menu to copy
-details. **Expand list** hides the sidebar until you restore it or
+Click a subject under **Last commit** to open that commit's first
+changed file. Use **Commit history** in the row menu to browse commits
+instead. **Expand list** hides the sidebar until you restore it or
 leave the overview.
 
 Start typing in **Search branches and worktrees** from any live tab.

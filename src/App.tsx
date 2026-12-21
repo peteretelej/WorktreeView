@@ -93,6 +93,18 @@ function findRepo(list: Repo[], repoPath: string, connectionId?: number | null):
 }
 
 function commitTargetOf(commit: CommitInfo): ReviewTarget { return { kind: "commit", sha: commit.sha, parents: commit.parents, defaultBaseAncestor: commit.default_base_ancestor }; }
+type HistorySelection = { commit: string | null; file: string | null | { first: true }; rawUrl?: string };
+type PendingHistorySelect = HistorySelection & {
+  id: number;
+  repoPath: string;
+  connectionId: number | null;
+  startPointLabel: string;
+  startRef: string | null;
+  worktreePath: string | null;
+  selectedCommitSha: string | null;
+  phase: "select_commit" | "resolving_commit" | "select_file";
+};
+
 // The commits bar follows the active ref: the history surface's start point,
 // the reviewed worktree or branch, or the selected inbox worktree. A commit
 // review holds whatever ref the commit was reached from, so the bar keeps
@@ -326,7 +338,7 @@ function App() {
   const [canvasAnchorJump, setCanvasAnchorJump] = useState<{ filePath: string; line: number; view?: "diff" | "file"; nonce: number } | null>(null);
   const [targetedCanvasDoc, setTargetedCanvasDoc] = useState<{ id: number; repoPath: string; connectionId: number | null; nonce: number } | null>(null);
   const [pendingReviewJump, setPendingReviewJump] = useState<{ session: number; repoPath: string; connectionId: number | null; file: string; line: number; view: "diff" | "file"; nonce: number } | null>(null);
-  const [pendingHistorySelect, setPendingHistorySelect] = useState<{ id: number; repoPath: string; connectionId: number | null; startPointLabel: string; startRef: string | null; worktreePath: string | null; commit: string | null; selectedCommitSha: string | null; file: string | null; rawUrl: string; phase: "select_commit" | "resolving_commit" | "select_file" } | null>(null);
+  const [pendingHistorySelect, setPendingHistorySelect] = useState<PendingHistorySelect | null>(null);
   const [pendingDeepLinkConfirm, setPendingDeepLinkConfirm] = useState<{ id: number; path: string; rawUrl: string; targetSummary: string; busy: boolean } | null>(null);
   const [pendingDeepLinkFetch, setPendingDeepLinkFetch] = useState<{ id: number; repoPath: string; connectionId: number | null; missingRef: string; rawUrl: string; targetSummary: string; busy: boolean } | null>(null);
   const startupHydratedRef = useRef<Promise<void>>(Promise.resolve());
@@ -344,7 +356,7 @@ function App() {
   const deepLinkUrlHandlerRef = useRef<(url: string) => Promise<void>>(async () => undefined);
   const activeDeepLinkReviewRef = useRef<{ session: number; rawUrl: string; repoPath: string; connectionId: number | null; missingRefHint: string; targetSummary: string } | null>(null);
   const activeDeepLinkHistoryRef = useRef<{ rawUrl: string; repoPath: string; connectionId: number | null; startPointLabel: string; missingRefHint: string; targetSummary: string } | null>(null);
-  function updatePendingHistorySelect(next: { id: number; repoPath: string; connectionId: number | null; startPointLabel: string; startRef: string | null; worktreePath: string | null; commit: string | null; selectedCommitSha: string | null; file: string | null; rawUrl: string; phase: "select_commit" | "resolving_commit" | "select_file" } | null) {
+  function updatePendingHistorySelect(next: PendingHistorySelect | null) {
     pendingHistorySelectIdRef.current = next?.id ?? 0;
     setPendingHistorySelect(next);
   }
@@ -566,7 +578,7 @@ function App() {
     if (pending.phase === "select_commit") {
       if (!history || history.loading) return;
       if (history.repoPath !== pending.repoPath || (history.connectionId ?? null) !== pending.connectionId || history.startPointLabel !== pending.startPointLabel || (history.startRef ?? null) !== pending.startRef || (history.worktreePath ?? null) !== pending.worktreePath) return;
-      if (history.error) {
+      if (history.error && pending.rawUrl) {
         updatePendingHistorySelect(null);
         return;
       }
@@ -606,7 +618,7 @@ function App() {
           } catch (error) {
             if (!stillOwns()) return;
             updatePendingHistorySelect(null);
-            if (errorCodeOf(error) === "unresolvable_ref") {
+            if (pending.rawUrl && errorCodeOf(error) === "unresolvable_ref") {
               updatePendingDeepLinkFetch({
                 id: nextDeepLinkNonce(),
                 repoPath: pending.repoPath,
@@ -653,10 +665,10 @@ function App() {
         updatePendingHistorySelect(null);
         return;
       }
-      const listed = pending.file ? reviewIndex.files.find((item) => item.path === pending.file) : undefined;
+      const listed = typeof pending.file === "string" ? reviewIndex.files.find((item) => item.path === pending.file) : reviewIndex.files[0];
       if (listed) {
         openHistoryFile(listed);
-      } else if (pending.file) {
+      } else if (typeof pending.file === "string") {
         setOperationError(`File '${pending.file}' was not changed in that commit.`);
       }
       updatePendingHistorySelect(null);
@@ -2261,23 +2273,11 @@ function App() {
         };
         setHistory(null);
         runDeepLinkNav(() => {
-          openHistoryEntry({ repoPath: result.repo_path, startPointLabel, startRef, worktreePath, connectionId: result.connection_id });
+          openHistoryEntry(
+            { repoPath: result.repo_path, startPointLabel, startRef, worktreePath, connectionId: result.connection_id },
+            result.commit || result.file ? { commit: result.commit, file: result.file, rawUrl } : undefined,
+          );
         });
-        if (result.commit || result.file) {
-          updatePendingHistorySelect({
-            id: nextDeepLinkNonce(),
-            repoPath: result.repo_path,
-            connectionId: result.connection_id,
-            startPointLabel,
-            startRef: startRef ?? null,
-            worktreePath: worktreePath ?? null,
-            commit: result.commit,
-            selectedCommitSha: null,
-            file: result.file,
-            rawUrl,
-            phase: "select_commit",
-          });
-        }
         return;
       }
       case "open_thread": {
@@ -2605,7 +2605,12 @@ function App() {
     if (current.kind === "review") changeReviewSetting(commit.sha);
     else if (current.kind === "commit-history" && current.selectedCommit) void openReview(commitTargetOf(current.selectedCommit), current.repoPath, { base: commit.sha, connectionId: current.connectionId ?? null }, current.startRef ?? undefined);
   }
-  function openHistoryEntry(entry: HistoryEntry) { invalidateDeepLinkDispatch(); nav.push({ kind: "commit-history", repoPath: entry.repoPath, startPointLabel: entry.startPointLabel, startRef: entry.startRef ?? null, worktreePath: entry.worktreePath ?? null, selectedCommit: null, selectedFile: null, connectionId: entry.connectionId ?? null }); }
+  function openHistoryEntry(entry: HistoryEntry, selection?: HistorySelection) {
+    invalidateDeepLinkDispatch();
+    const anchor = { ...entry, startRef: entry.startRef ?? null, worktreePath: entry.worktreePath ?? null, connectionId: entry.connectionId ?? null };
+    nav.push({ kind: "commit-history", ...anchor, selectedCommit: null, selectedFile: null });
+    updatePendingHistorySelect(selection ? { ...anchor, ...selection, id: nextDeepLinkNonce(), selectedCommitSha: null, phase: "select_commit" } : null);
+  }
   async function loadHistorySurface(entry: HistoryEntry) {
     const generation = ++historyGenerationRef.current;
     setHistory({ ...entry, commits: [], hasMore: false, loading: true, error: "" });
@@ -3021,7 +3026,7 @@ function App() {
     const target: ReviewTarget = row.worktree ? { kind: "worktree", worktree: row.worktree } : { kind: "ref", name: row.identity };
     void openReview(target, activeRepoPath, { connectionId: activeRepoEffectiveConnectionId, ...(base && { base, scope, reversed: false }) });
   }}
-  onHistory={row => openHistoryEntry({ repoPath: activeRepoPath, startPointLabel: row.name, worktreePath: row.worktree?.path, startRef: row.worktree ? undefined : row.gone?.head_sha ?? row.identity, connectionId: activeRepoEffectiveConnectionId })}
+  onHistory={(row, commit) => openHistoryEntry({ repoPath: activeRepoPath, startPointLabel: row.name, worktreePath: row.worktree?.path, startRef: row.worktree ? undefined : row.gone?.head_sha ?? row.identity, connectionId: activeRepoEffectiveConnectionId }, commit ? { commit, file: { first: true } } : undefined)}
   onThreads={() => openPortal({ kind: "portal", tab: "threads", filters: { ...DEFAULT_PORTAL_FILTERS, threadsProject: { path: activeRepoPath, connectionId: activeRepoEffectiveConnectionId }, threadsState: "all" } })}
   onFetch={() => void refreshProject()} fetching={Boolean(fetchingRepos[activeRepoKey])} />
 </>}</section>}</main>{settingsLocation && <SettingsPage settings={settings} settingsLoadState={settingsLoadState} saveError={settingsSaveError} skillTargets={skillTargets} onInstallSkillTarget={installSkillTargetAt} onBack={() => navigate(-1)} onChange={(patch) => void updateSettingsPatch(patch)} onConnectionsChanged={() => void reloadConnections()} />}</section>{latestArrival && <div className="arrival-cue" role="status" aria-label="Review arrivals"><button className="arrival-open" type="button" onClick={openLatestArrival}><Inbox size={13} /><span><strong>{latestArrival.actor}</strong> {arrivalSentenceBody(latestArrival.moment, arrivalChangeLabel(latestArrival.target_kind, latestArrival.target_key), arrivalProjectLabel(allRepos, latestArrival.repo_path, latestArrival.connectionId ?? null))}{olderArrivalsSuffix(arrivals.length - 1)}</span></button><button className="arrival-dismiss" type="button" aria-label="Dismiss review arrivals" title="Dismiss" onClick={dismissArrivals}><X size={12} /></button></div>}{(skillPrompt.visible || skillInstallError) && !loading && <div className="skill-cue" role="status" aria-label="Agent skill install"><Blocks size={14} className="skill-cue-icon" /><span className="skill-cue-copy"><strong>{skillPrompt.mode === "update" ? "The agent skill changed in this update" : "Install the agent skill?"}</strong><span>{skillInstallError ? "Some folders could not be updated; try again, or manage them in Settings' Agent API." : skillPrompt.mode === "update" ? "Copies in your agents' skills folders no longer match the bundled skill." : `One click installs it into ${skillTargets.length === 1 ? "your detected skills folder" : `all ${skillTargets.length} detected skills folders`}.`}</span></span><button className="settings-select settings-button" type="button" aria-label="Install agent skill" disabled={skillInstalling} onClick={() => void installSkillCopies()}>{skillInstalling ? "Installing..." : skillPrompt.mode === "update" ? "Update copies" : "Install"}</button><button className="arrival-dismiss" type="button" aria-label="Dismiss skill install prompt" title="Dismiss" onClick={() => void dismissSkillCue()}><X size={12} /></button></div>}{paletteOpen && <dialog className="palette-backdrop" ref={paletteRef} aria-label="Find repositories, worktrees, and conversations" onClose={handlePaletteClosed} onKeyDown={handlePaletteKeyDown} onMouseDown={(event) => { if (event.target === event.currentTarget) closePalette(); }}><div className="palette" onMouseDown={(event) => event.stopPropagation()}><div className="palette-input-row"><Search size={17} /><input autoFocus value={query} onChange={(event) => { setQuery(event.currentTarget.value); setSearchPage(0); }} placeholder="Find repositories, worktrees, and conversations" /><button type="button" aria-label="Close search" onClick={closePalette}><X size={16} /></button></div><div className="palette-results">{visiblePaletteRows.map((row, index) => {
