@@ -159,7 +159,10 @@ test("threads filter fields are all discriminating", () => {
   assert.equal(sameAppLocation(base, threadsEntry()), true);
   assert.equal(sameAppLocation(base, threadsEntry({ threadsState: "resolved" })), false);
   assert.equal(sameAppLocation(base, threadsEntry({ threadsVoice: "agents" })), false);
-  assert.equal(sameAppLocation(base, threadsEntry({ threadsProject: "/repo" })), false);
+  const local = threadsEntry({ threadsProject: { path: "/repo", connectionId: null } });
+  assert.equal(sameAppLocation(base, local), false);
+  assert.equal(sameAppLocation(local, threadsEntry({ threadsProject: { path: "/repo", connectionId: 2 } })), false);
+  assert.equal(sameAppLocation(local, threadsEntry({ threadsProject: { path: "/repo", connectionId: null } })), true);
   assert.equal(sameAppLocation(base, threadsEntry({ threadsText: "loop" })), false);
   assert.equal(sameAppLocation(base, reviewsEntry()), false, "the tab itself discriminates");
 });

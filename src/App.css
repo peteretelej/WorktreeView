@@ -54,15 +54,15 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --background: oklch(0.185 0.017 264);
-  --foreground: oklch(0.947 0.008 264);
-  --surface: oklch(0.213 0.018 264);
-  --surface-2: oklch(0.243 0.019 264);
-  --surface-3: oklch(0.283 0.021 264);
-  --elevated: oklch(0.235 0.02 264);
-  --muted: oklch(0.688 0.021 264);
-  --border: oklch(0.31 0.019 264);
-  --primary: oklch(0.78 0.115 196);
+  --background: #0f131b;
+  --foreground: #e6ecf5;
+  --surface: #151a23;
+  --surface-2: #1b222d;
+  --surface-3: #262f3d;
+  --elevated: #191f29;
+  --muted: #98a6ba;
+  --border: #2b3441;
+  --primary: #60d8d0;
   --primary-soft: oklch(0.3 0.045 196);
   --ok: oklch(0.76 0.16 152);
   --ok-soft: oklch(0.35 0.07 152);
@@ -206,13 +206,20 @@ code,
 
 .app-shell {
   display: grid;
-  grid-template-columns: 276px minmax(0, 1fr);
+  grid-template-columns: clamp(242px, 19.6vw, 292px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   width: 100%;
   height: 100%;
   overflow: hidden;
   background: var(--background);
 }
+
+.nav-scrim { position: fixed; inset: 0; border: 0; z-index: 40; background: var(--scrim); }
+.nav-drawer :is(.arrival-cue, .skill-cue) { display: none; }
+.brand-row .nav-toggle { flex: none; margin-left: auto; }
+.nav-collapsed .brand-row { justify-content: center; }
+.nav-collapsed .brand-row .nav-toggle { margin: 0; transform: rotate(180deg); }
+.nav-collapsed .brand-row .brand-mark, .nav-collapsed .project-disclosure { display: none; }
 
 .sidebar {
   display: flex;
@@ -318,7 +325,8 @@ code,
 }
 
 .nav-tab.active {
-  border-color: var(--border);
+  border-color: transparent;
+  color: var(--primary);
 }
 
 .search-trigger {
@@ -358,7 +366,7 @@ code,
   font-size: 11px;
 }
 
-.open-repository-button { margin: 8px 10px; padding: 7px; }
+.open-repository-button { margin: 10px 12px 0; padding: 8px 10px; justify-content: flex-start; font-size: 12px; }
 .open-repository-button:disabled,
 .secondary-button:disabled { cursor: not-allowed; opacity: 0.55; }
 .secondary-button { padding: 7px 10px; }
@@ -388,10 +396,13 @@ kbd {
   text-transform: uppercase;
 }
 
+.project-disclosure { position: absolute; left: 2px; top: 3px; width: 22px; z-index: 1; }
+.project-disclosure + .project-row { grid-template-columns: 26px minmax(0, 1fr); padding-left: 24px; }
+.nav-section-label span { margin-left: 4px; font: 11px var(--font-mono); }
 .project-row {
   display: grid;
   width: 100%;
-  min-height: 44px;
+  min-height: 39px;
   grid-template-columns: 14px 28px minmax(0, 1fr) auto;
   align-items: center;
   gap: 7px;
@@ -424,6 +435,7 @@ kbd {
 
 .project-row:hover,
 .project-row.active {
+  background: var(--primary-soft);
   background: var(--surface-2);
   color: var(--foreground);
 }
@@ -438,9 +450,9 @@ kbd {
   height: 26px;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in oklab, currentColor 25%, var(--border));
   border-radius: 5px;
-  background: var(--background);
+  background: color-mix(in oklab, currentColor 8%, var(--background));
   color: var(--primary);
   font-family: var(--font-mono);
   font-size: 10px;
@@ -525,10 +537,11 @@ kbd {
 .topbar-nav:disabled { opacity: 0.4; cursor: default; }
 .route-chip {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 0;
   border-radius: 6px;
   padding: 3px 9px;
   white-space: nowrap;
@@ -704,9 +717,7 @@ kbd {
 .project-menu {
   position: absolute;
   z-index: 10;
-  top: 34px;
   right: 0;
-  width: 248px;
   padding: 5px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -733,25 +744,39 @@ kbd {
   background: var(--surface-2);
 }
 
-.menu-item.danger {
-  color: var(--danger);
+.heading-actions .project-menu {
+  top: calc(100% + 6px);
+  width: max-content;
+  min-width: 208px;
+  padding: 4px;
 }
 
-.menu-item.danger:hover {
-  background: var(--danger-soft);
+.heading-actions .menu-item {
+  gap: 8px;
+  padding-inline: 10px;
+  white-space: nowrap;
+}
+
+.heading-actions .menu-item svg {
+  transform: translateY(1px);
+}
+
+.heading-actions .menu-item:not(.danger) svg {
+  color: var(--muted);
+}
+
+.heading-actions .menu-item:hover {
+  background: var(--surface-3);
+}
+
+.menu-item.danger svg {
+  color: var(--danger);
 }
 
 .menu-separator {
   height: 1px;
-  margin: 5px 4px;
+  margin: 4px;
   background: var(--border);
-}
-
-.menu-note {
-  margin: 4px 9px 5px;
-  color: var(--muted);
-  font-size: 10.5px;
-  line-height: 1.45;
 }
 
 .eyebrow {
@@ -2213,43 +2238,21 @@ button:disabled {
 }
 
 @media (max-width: 960px) {
-  .app-shell {
-    grid-template-columns: 56px minmax(0, 1fr);
+  .app-shell { grid-template-columns: 56px minmax(0, 1fr); }
+  .nav-drawer .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 41;
+    width: min(288px, 90vw);
+    box-shadow: var(--shadow-overlay);
   }
-
-  .brand-name,
-  .nav-tab span,
-  .search-trigger span,
-  .search-trigger kbd,
-  .nav-section-label,
-  .sidebar-empty,
-  .project-copy,
-  .sidebar-footer span,
-  .open-repository-button span,
-  .project-row > svg {
-    display: none;
-  }
-
-  .nav-tabs {
-    grid-template-columns: 1fr;
-  }
-
-  .nav-tab,
-  .search-trigger,
-  .open-repository-button {
-    justify-content: center;
-  }
-
-  .project-row {
-    grid-template-columns: 1fr;
-    justify-items: center;
-    padding: 4px;
-  }
-
-  .sidebar-footer {
-    justify-content: center;
-    padding: 0;
-  }
+  .nav-drawer .workspace { grid-column: 2; }
+  .app-shell:not(.nav-drawer) .brand-row { padding: 0; justify-content: center; }
+  .app-shell:not(.nav-drawer) .brand-row .nav-toggle { margin: 0; transform: rotate(180deg); }
+  .app-shell:not(.nav-drawer) .sidebar :is(.brand-name, .brand-mark, .nav-tab span, .search-trigger span, .search-trigger kbd, .nav-section-label, .sidebar-empty, .project-copy, .sidebar-footer span, .open-repository-button span, .project-row > svg, .project-disclosure, .sidebar-children, .commits-bar) { display: none; }
+  .app-shell:not(.nav-drawer) .nav-tabs { grid-template-columns: 1fr; }
+  .app-shell:not(.nav-drawer) :is(.nav-tab, .search-trigger, .open-repository-button, .sidebar-footer) { justify-content: center; padding: 6px; }
+  .app-shell:not(.nav-drawer) .project-row { grid-template-columns: 1fr; justify-items: center; padding: 4px; }
 }
 
 @media (max-width: 680px) {
@@ -2532,9 +2535,9 @@ button:disabled {
 .remote-badge { margin-left: 5px; color: var(--info); }
 .remote-state-badge { margin-left: 4px; }
 .remote-state-badge.offline, .remote-state-badge.stale { color: var(--warn); border-color: var(--warn); }
-.commits-bar { display: flex; min-height: 0; flex: 1; flex-direction: column; border-top: 1px solid var(--border); }
-.commits-bar-heading { display: flex; height: 30px; flex: none; align-items: center; justify-content: space-between; padding: 0 6px 0 10px; color: var(--muted); font-size: 10px; font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; }
-.commits-bar-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.commits-bar { display: flex; min-height: 0; flex: 0 1 26%; flex-direction: column; border-top: 1px solid var(--border); }
+.commits-bar-heading { display: flex; height: 30px; flex: none; align-items: center; justify-content: space-between; padding: 0 6px 0 10px; color: var(--muted); font: 12px var(--font-mono); }
+.commits-bar-heading strong { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .commits-bar-heading .icon-button { width: 22px; height: 22px; flex: none; }
 .commits-bar-actions { display: flex; flex: none; gap: 2px; align-items: center; }
 .commit-list { min-height: 0; flex: 1; overflow-y: auto; padding: 2px 4px 6px; }
@@ -2542,18 +2545,26 @@ button:disabled {
 .commit-row:hover { background: var(--surface-2); color: var(--foreground); }
 .commit-row:focus-visible { outline: 1px solid var(--primary); outline-offset: -1px; }
 .commit-row.selected { background: var(--primary-soft); color: var(--foreground); }
-.commit-subject { overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.commit-meta { display: flex; overflow: hidden; align-items: center; gap: 6px; font: 10px var(--font-mono); white-space: nowrap; }
+.commit-subject { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.commit-meta { display: flex; overflow: hidden; align-items: center; gap: 6px; font: 11px var(--font-mono); white-space: nowrap; }
 .commit-meta code { flex: none; color: var(--primary); }
 .commit-meta span { overflow: hidden; text-overflow: ellipsis; }
 .commit-ref { flex: none; overflow: hidden; max-width: 140px; padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; background: var(--surface-2); color: var(--muted); font-size: 9px; text-overflow: ellipsis; }
 .commits-load-more { flex: none; margin: 4px 6px; padding: 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-2); color: var(--foreground); cursor: pointer; font-size: 10px; }
 .commits-load-more:disabled { cursor: not-allowed; opacity: 0.55; }
 .nav-collapsed .commits-bar { display: none; }
-
+.app-shell:not(.nav-collapsed) .show-commits { display: none; }
 @media (max-width: 960px) {
-  .commits-bar { display: none; }
+  .app-shell:not(.nav-drawer) .show-commits { display: inline-flex; }
 }
+
+.branch-name { display: inline-flex; min-width: 0; white-space: nowrap; font-family: var(--font-mono); }
+.branch-name > * { overflow: hidden; text-overflow: ellipsis; }
+.branch-name > span { color: var(--muted); font-weight: 400; }
+.branch-name > b { flex-shrink: .25; color: var(--foreground); }
+.sidebar .nav-tab-count { background: var(--surface-3); color: var(--foreground); }
+.sidebar .search-trigger { font-size: 12px; }
+.sidebar button:focus-visible, .topbar button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 
 @media (max-width: 760px) {
   /* The column variables are owned by the JSX inline style when a pane is

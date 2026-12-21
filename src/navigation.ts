@@ -33,6 +33,7 @@ export type PortalTab = "inbox" | "reviews" | "threads" | "activity";
 export type ReviewsStateFilter = "open" | "settled" | "stale" | "no_request" | "all";
 export type ThreadsStateFilter = "open" | "resolved" | "all";
 export type ThreadsVoiceFilter = "all" | "human" | "agents" | "docs";
+export type ThreadProject = { path: string; connectionId: number | null };
 export type PortalFilters = {
   category: AttentionCategory;
   reviewsState: ReviewsStateFilter;
@@ -40,7 +41,7 @@ export type PortalFilters = {
   reviewsSearch: string;
   threadsState: ThreadsStateFilter;
   threadsVoice: ThreadsVoiceFilter;
-  threadsProject: string;
+  threadsProject: ThreadProject | null;
   threadsText: string;
   activityProject: string;
 };
@@ -52,7 +53,7 @@ export const DEFAULT_PORTAL_FILTERS: PortalFilters = {
   reviewsSearch: "",
   threadsState: "open",
   threadsVoice: "all",
-  threadsProject: "",
+  threadsProject: null,
   threadsText: "",
   activityProject: "",
 };
@@ -96,7 +97,8 @@ export function sameAppLocation(left: AppLocation, right: AppLocation): boolean 
       && left.filters.reviewsSearch === right.filters.reviewsSearch
       && left.filters.threadsState === right.filters.threadsState
       && left.filters.threadsVoice === right.filters.threadsVoice
-      && left.filters.threadsProject === right.filters.threadsProject
+      && left.filters.threadsProject?.path === right.filters.threadsProject?.path
+      && left.filters.threadsProject?.connectionId === right.filters.threadsProject?.connectionId
       && left.filters.threadsText === right.filters.threadsText
       && left.filters.activityProject === right.filters.activityProject;
   }

@@ -2,9 +2,10 @@
 // provides synchronous Markdown-safe canonical URL builders, portal filter
 // mapping, and monotonic event deduplication for the webview.
 import { canonicalBaseSha } from "./comments.ts";
-import { normalizeServerUrl } from "./remote.ts";
+import { normalizeServerUrl, resolveSource, type ServerConnectionRow } from "./remote.ts";
 import {
   DEFAULT_PORTAL_FILTERS,
+  type AppLocation,
   type PortalFilters,
   type PortalTab,
   type ReviewsStateFilter,
@@ -285,10 +286,27 @@ const INBOX_CATEGORIES = new Set<AttentionCategory>(["waiting_on_you", "in_fligh
 const REVIEWS_STATES = new Set<ReviewsStateFilter>(["open", "settled", "stale", "no_request", "all"]);
 const THREADS_STATES = new Set<ThreadsStateFilter>(["open", "resolved", "all"]);
 
+export function portalLocationFromDeepLink(
+  link: Extract<ResolvedDeepLink, { kind: "open_portal" }>,
+  localPaths: string[],
+  connections: ServerConnectionRow[],
+): Extract<AppLocation, { kind: "portal" }> {
+  // Only an explicit server scopes all tabs. An unqualified Threads link
+  // may still name a server-only project, with local paths taking priority.
+  let projectConnection = link.connection_id;
+  if (projectConnection === null && link.tab === "threads" && link.repo) {
+    const source = resolveSource(link.repo, localPaths, connections);
+    if (source.kind === "server") projectConnection = source.connectionId;
+  }
+  const filters = portalFiltersFromDeepLink(link.tab, link.repo, link.state, projectConnection);
+  return { kind: "portal", tab: link.tab, filters, connectionId: link.connection_id };
+}
+
 export function portalFiltersFromDeepLink(
   tab: PortalTab,
   repo: string | null,
   state: string | null,
+  threadConnectionId: number | null = null,
 ): PortalFilters {
   const filters: PortalFilters = { ...DEFAULT_PORTAL_FILTERS };
   if (tab === "inbox") {
@@ -301,7 +319,7 @@ export function portalFiltersFromDeepLink(
       filters.reviewsState = state as ReviewsStateFilter;
     }
   } else if (tab === "threads") {
-    if (repo) filters.threadsProject = repo;
+    if (repo) filters.threadsProject = { path: repo, connectionId: threadConnectionId };
     if (state && THREADS_STATES.has(state as ThreadsStateFilter)) {
       filters.threadsState = state as ThreadsStateFilter;
     }

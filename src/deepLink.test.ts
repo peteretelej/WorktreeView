@@ -7,6 +7,7 @@ import {
   encodeDeepLinkValue,
   normalizeDeepLinkPath,
   portalFiltersFromDeepLink,
+  portalLocationFromDeepLink,
   qualifyRemoteWorktreePath,
   serverQueryValue,
   shouldProcessDeepLinkEvent,
@@ -159,6 +160,22 @@ test("buildThreadDeepLink and buildCanvasDeepLink format local and server URLs",
   assert.equal(buildCanvasDeepLink(7, "   "), "worktreeview://canvas/7");
 });
 
+test("thread links resolve server-only paths and honor local precedence and explicit servers", () => {
+  const path = "/srv/demo";
+  const server = { id: 2, url: "https://demo.example", label: null, token: "", created_at: 0,
+    projects: [{ id: 1, repo_path: path, connection_id: 2, pinned: false, created_at: 0 }] };
+  const link = { kind: "open_portal", tab: "threads", repo: path, state: "resolved", connection_id: null } as const;
+  const inferred = portalLocationFromDeepLink(link, [], [server]);
+  assert.equal(inferred.connectionId, null);
+  assert.deepEqual(inferred.filters.threadsProject, { path, connectionId: 2 });
+  const local = portalLocationFromDeepLink(link, [path], [server]);
+  assert.deepEqual(local.filters.threadsProject, { path, connectionId: null });
+  const explicit = portalLocationFromDeepLink({ ...link, connection_id: 2 }, [path], [server]);
+  assert.equal(explicit.connectionId, 2);
+  assert.deepEqual(explicit.filters.threadsProject, { path, connectionId: 2 });
+  assert.equal(explicit.filters.threadsState, "resolved");
+});
+
 test("portalFiltersFromDeepLink maps tab, repo, and validated state onto PortalFilters", () => {
   assert.deepEqual(
     portalFiltersFromDeepLink("inbox", null, "in_flight"),
@@ -183,7 +200,7 @@ test("portalFiltersFromDeepLink maps tab, repo, and validated state onto PortalF
   );
   assert.deepEqual(
     portalFiltersFromDeepLink("threads", "/repos/demo", "resolved"),
-    { ...DEFAULT_PORTAL_FILTERS, threadsProject: "/repos/demo", threadsState: "resolved" },
+    { ...DEFAULT_PORTAL_FILTERS, threadsProject: { path: "/repos/demo", connectionId: null }, threadsState: "resolved" },
   );
   assert.deepEqual(
     portalFiltersFromDeepLink("activity", "/repos/demo", "ignored"),

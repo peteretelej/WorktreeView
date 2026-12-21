@@ -9,6 +9,8 @@ import {
   normalizeReviewsSearch,
   normalizeThreadsText,
   projectOptions,
+  threadListScope,
+  threadProjectOptions,
   reviewEventText,
   reviewsStateCounts,
   reviewsStatusChip,
@@ -29,6 +31,36 @@ import {
   type PortalSearchMatches,
   type PortalThreadRow,
 } from "./portal.ts";
+
+import { DEFAULT_PORTAL_FILTERS, type ThreadProject } from "./navigation.ts";
+
+test("thread requests use the selected project before limiting and isolate cached results", () => {
+  const scope = (threadsProject: ThreadProject | null, threadsText = "") => threadListScope({
+    kind: "portal", tab: "threads", filters: { ...DEFAULT_PORTAL_FILTERS, threadsProject, threadsText },
+  })!;
+  const all = scope(null);
+  const local = scope({ path: "/repo", connectionId: null });
+  const server = scope({ path: "/repo", connectionId: 2 });
+  const other = scope({ path: "/other", connectionId: 2 });
+  const filtered = scope({ path: "/repo", connectionId: 2 }, "  fix  ");
+  assert.equal(all.connectionId, undefined);
+  assert.equal(all.repoPath, null);
+  assert.equal(local.connectionId, null);
+  assert.equal(local.repoPath, "/repo");
+  assert.equal(server.connectionId, 2);
+  assert.equal(server.repoPath, "/repo");
+  assert.equal(filtered.text, "fix");
+  assert.equal(new Set([all, local, server, other, filtered].map(item => item.scopeKey)).size, 5);
+  assert.equal(threadListScope({ kind: "thread", commentId: 1 })?.connectionId, null);
+});
+
+test("project options keep distinct local and server projects when thread results are empty", () => {
+  const local = { path: "/same", connectionId: null };
+  const server = { path: "/same", connectionId: 1 };
+  const selected = { path: "/removed", connectionId: null };
+  assert.deepEqual(threadProjectOptions([local, server], [], selected), [selected, local, server]);
+  assert.deepEqual(threadProjectOptions([local, server], [], null, 1), [server]);
+});
 
 let nextBase = 0;
 

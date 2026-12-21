@@ -71,9 +71,63 @@ describe("bundled desktop surface pins and archived surfaces", () => {
     git(["branch", "e2e-pin"], repository);
     git(["branch", "e2e-archive"], repository);
     git(["branch", "e2e-gone"], repository);
+    git(["update-ref", "refs/remotes/origin/main", "HEAD"], repository);
     select(repository);
     await openSelectedRepository(repository);
     await expandRepository(repository);
+
+    // A checked-out branch and its checkout keep independent pins and actions.
+    const projectSearch = await $('input[aria-label="Search branches and worktrees"]');
+    await $('.inventory-scope button:last-child').click();
+    await projectSearch.setValue("main");
+    await browser.waitUntil(async () => (await $$(".worktree-row")).length === 3);
+    await expect($('.inventory-scope button:first-child')).toHaveAttribute("aria-pressed", "true");
+
+    // Back must keep Enter on the branch, even though the checkout ranks first.
+    await projectSearch.click();
+    await browser.keys("ArrowDown");
+    await browser.keys("ArrowDown");
+    for (let visit = 0; visit < 2; visit += 1) {
+      await expect($(".worktree-row.selected")).toHaveAttribute("title", "refs/heads/main");
+      await expect($(".worktree-row.selected .branch-title button")).toHaveAttribute("aria-current", "true");
+      await browser.keys("Enter");
+      await expect($(".review-view .scope-fixed")).toHaveText("Committed only");
+      await expect($(".review-view .crumb-leaf")).toHaveAttribute("title", "refs/heads/main");
+      await $('button[aria-label="Navigate back"]').click();
+      await browser.waitUntil(async () => browser.execute(() => document.activeElement?.matches(".overview-filter-input input")),
+        { timeoutMsg: "Back must return focus to project search" });
+    }
+
+    // At minimum height the second row has too little space above or below it.
+    await browser.execute(() => { document.querySelector(".inventory-scroll").style.maxHeight = "264px"; });
+    await $('.worktree-row[title="refs/heads/main"] summary').click();
+    await browser.waitUntil(async () => browser.execute(() => {
+      const items = document.querySelectorAll(".inventory-menu[open] button");
+      return items.length > 0 && Array.from(items).every(item => {
+        const box = item.getBoundingClientRect();
+        return item.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      });
+    }), { timeoutMsg: "every branch action must be reachable inside the short list" });
+    await browser.keys("Tab");
+    await browser.waitUntil(async () => browser.execute(() => document.activeElement?.matches(".inventory-menu[open] .menu-item:first-child")),
+      { timeoutMsg: "Tab must reach the first visible action" });
+    await $('.inventory-menu[open]').$('button=Pin branch').click();
+    await expect($(".inventory-menu[open]")).not.toBeExisting();
+    await expect($('.worktree-row[title="refs/heads/main"] button[aria-label="Unpin branch main"]')).toBeDisplayed();
+    await browser.execute(() => { document.querySelector(".inventory-scroll").style.removeProperty("max-height"); });
+
+    await expect($('button[aria-label="Review branch main"]')).toBeDisplayed();
+    await expect($('button[aria-label="Review worktree main"]')).toBeDisplayed();
+    await openInventoryTab("Remote");
+    await expect($('.worktree-row[title="refs/remotes/origin/main"]')).toBeDisplayed();
+    await expect($('.overview-filter-input input')).toHaveValue("main");
+    await browser.keys("Escape");
+    await expect($('.overview-filter-input input')).toHaveValue("");
+    await expect($('.inventory-scope button:last-child')).toHaveAttribute("aria-pressed", "true");
+    await $('.inventory-scope button:first-child').click();
+    await $('.sidebar-children button[aria-label="Unpin branch main"]').click();
+    await browser.waitUntil(async () => !(await $('button[aria-label="Review branch main"]').isExisting()));
+
     // Unpinned branches stay off the sidebar; the overview's Branches tab
     // is their surface.
     await openInventoryTab("Branches");
@@ -120,6 +174,16 @@ describe("bundled desktop surface pins and archived surfaces", () => {
 
     const goneRow = await $('//button[contains(@class, "sidebar-branch-row")][.//span[normalize-space()="e2e-gone"]][.//span[normalize-space()="gone"]]');
     await expect(goneRow).toBeDisplayed();
+
+    const globalSearch = await $('input[aria-label="Search branches and worktrees"]');
+    await globalSearch.setValue("e2e-archive");
+    const include = await $(".include-archived input");
+    await expect(include).toBeDisplayed();
+    await expect(include).not.toBeSelected();
+    assert.equal(await inventoryRow("e2e-archive").isExisting(), false);
+    await include.click();
+    await expect(inventoryRow("e2e-archive")).toBeDisplayed();
+    await $('button[aria-label="Clear search"]').click();
 
     await openInventoryTab("Archived");
     await expect(inventoryRow("e2e-archive")).toBeDisplayed();

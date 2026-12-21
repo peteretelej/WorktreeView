@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { Bot, ExternalLink, FolderGit2, GitBranch, Inbox, ListTree, MessageSquare, Search, User } from "lucide-react";
 import { attentionAge, isNarrowAttention } from "./requests.ts";
-import { call } from "./remote.ts";
+import { call, type ServerConnectionRow } from "./remote.ts";
+import type { ThreadProject } from "./navigation.ts";
 import { CommentThreadView, type CommentsApi } from "./comments.tsx";
 import { anchorLabel } from "./comments.ts";
 import { CopyButton, usePaneWidth } from "./ui.tsx";
-import { buildThreadDeepLink } from "./deepLink.ts";
+import { buildThreadDeepLink, serverQueryValue } from "./deepLink.ts";
 import { activityDividerIndexForSources, type RemoteSource } from "./remote.ts";
 import {
   activityActorLabel,
@@ -22,6 +23,8 @@ import {
   rowsForThreadsVoice,
   shortSha,
   threadIdentityRef,
+  threadProjectKey,
+  threadProjectOptions,
   threadsStateCounts,
   REVIEWS_STATE_FILTERS,
   THREADS_STATE_FILTERS,
@@ -131,30 +134,39 @@ export type PortalThreadsPayload = { groups: PortalThreadGroup[]; loading: boole
 // the backend; this view counts, narrows by carried fields, and renders.
 // Below ~800px of pane width the participant badges fold into the badges
 // cell, which already wraps.
-export function PortalThreadsTab({ payload, repoNames, threadsState, threadsVoice, threadsProject, threadsText, onState, onVoice, onProject, onText, onOpenThread }: {
+export function PortalThreadsTab({ payload, repoNames, repos, connections, serverId, threadsState, threadsVoice, threadsProject, threadsText, onState, onVoice, onProject, onText, onOpenThread }: {
   payload: PortalThreadsPayload | null;
   repoNames: Map<string, string>;
   threadsState: ThreadsStateFilter;
   threadsVoice: ThreadsVoiceFilter;
-  threadsProject: string;
+  threadsProject: ThreadProject | null;
+  repos: { path: string; connectionId?: number | null }[];
+  connections: ServerConnectionRow[];
+  serverId?: number | null;
   threadsText: string;
   onState: (state: ThreadsStateFilter) => void;
   onVoice: (voice: ThreadsVoiceFilter) => void;
-  onProject: (project: string) => void;
+  onProject: (project: ThreadProject | null) => void;
   onText: (text: string) => void;
   onOpenThread: (thread: PortalThreadRow) => void;
 }) {
   const groups = payload?.groups ?? [];
-  const projectGroups = groups
-    .map((group) => ({ ...group, threads: rowsForProject(group.threads, threadsProject) }))
-    .filter((group) => group.threads.length > 0);
+  const projectGroups = threadsProject ? groups.filter(group =>
+    group.repo_path === threadsProject.path && (group.connection_id ?? null) === threadsProject.connectionId
+  ) : groups;
   const flat = projectGroups.flatMap((group) => group.threads);
   const counts = threadsStateCounts(flat);
   const visibleGroups = projectGroups
     .map((group) => ({ ...group, threads: rowsForThreadsVoice(rowsForThreadsState(group.threads, threadsState), threadsVoice) }))
     .filter((group) => group.threads.length > 0);
   const activeChip = THREADS_STATE_FILTERS.find((chip) => chip.id === threadsState) ?? THREADS_STATE_FILTERS[0];
-  const projects = projectOptions(groups.flatMap((group) => group.threads));
+  const projects = threadProjectOptions(repos, groups, threadsProject, serverId);
+  function projectLabel(project: ThreadProject) {
+    const name = repoNames.get(project.path) ?? project.path;
+    if (project.connectionId === null) return connections.length ? `${name} · Local` : name;
+    const server = connections.find(connection => connection.id === project.connectionId);
+    return `${name} · ${serverQueryValue(server, connections) ?? "Unavailable server"}`;
+  }
   const [paneRef, paneWidth] = usePaneWidth();
   const narrow = paneWidth > 0 && isNarrowAttention(paneWidth);
   const now = useNow(10000);
@@ -162,7 +174,13 @@ export function PortalThreadsTab({ payload, repoNames, threadsState, threadsVoic
     <div className="reviews-filter-row">
       <div className="overview-tabs" role="tablist" aria-label="Thread states">{THREADS_STATE_FILTERS.map((chip) => <button key={chip.id} role="tab" type="button" aria-selected={threadsState === chip.id} className={`overview-tab ${threadsState === chip.id ? "active" : ""}`} onClick={() => onState(chip.id)}>{chip.label}<span className="tab-count">{counts[chip.id]}</span></button>)}</div>
       <div className="overview-tabs" role="tablist" aria-label="Thread voices">{THREADS_VOICE_FILTERS.map((chip) => <button key={chip.id} role="tab" type="button" aria-selected={threadsVoice === chip.id} className={`overview-tab ${threadsVoice === chip.id ? "active" : ""}`} onClick={() => onVoice(chip.id)}>{chip.label}</button>)}</div>
-      <label className="overview-filter-input reviews-project"><select aria-label="Filter by project" value={threadsProject} onChange={(event) => onProject(event.currentTarget.value)}><option value="">All projects</option>{projects.map((path) => <option key={path} value={path}>{repoNames.get(path) ?? path}</option>)}</select></label>
+      <label className="overview-filter-input reviews-project">
+        <select aria-label="Filter by project" value={threadsProject ? threadProjectKey(threadsProject) : ""}
+          onChange={event => onProject(projects.find(project => threadProjectKey(project) === event.currentTarget.value) ?? null)}>
+          <option value="">All projects</option>
+          {projects.map(project => <option key={threadProjectKey(project)} value={threadProjectKey(project)} title={project.path}>{projectLabel(project)}</option>)}
+        </select>
+      </label>
       <div className="overview-filter-input"><Search size={12} /><input type="text" aria-label="Search threads" placeholder="Search thread text" value={threadsText} onChange={(event) => onText(event.currentTarget.value)} /></div>
     </div>
     {payload?.error ? <ReviewsEmpty title="Threads could not be loaded" detail={payload.error} /> : payload === null || (payload.loading && groups.length === 0) ? <ReviewsEmpty title="Loading threads..." detail="Reading stored conversations." /> : flat.length === 0 ? <ReviewsEmpty title="No threads yet" detail="Threads appear here once a review carries comments." /> : <>

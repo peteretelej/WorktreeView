@@ -57,10 +57,50 @@ buttons that cannot succeed.
 
 ## Read the project overview
 
-Opening a project lands on its overview. The header names the project
-with copyable chips for the path, the origin remote, and the default
-branch. Tabs split the inventory into Worktrees, Branches, Remote, and
-Archived, each with a count and a shared search box.
+Select a project name to open its overview. Use the arrow beside the name
+to expand or collapse its pinned items without leaving the current project.
+The button beside the app name collapses the navigator to icons. In narrow
+windows it opens the navigator over the current view. Keyboard focus
+stays in the open navigator. In-app review notifications and the agent
+skill prompt stay hidden until it closes. Press Escape to return to the
+control you were using.
+
+Use the project header to pin the project, copy its path, choose the
+base branch, or fetch updates. In **Project actions**, hover over **Copy
+clone URL** or **Copy path** to preview the full value. **Copy clone URL**
+appears when the project has an origin. **Remove from WorktreeView** asks
+for confirmation before removing the project from the app.
+
+The Worktrees, Branches, Remote, and Archived tabs show
+counts. **Threads** opens conversations for this project.
+
+Click the pin beside a row or drag the row onto **Pinned** to keep it
+in the sidebar. The active project also shows its selected worktree
+even when unpinned. This starts with the first worktree Git lists,
+often `main`, and stays selected when you change the comparison base.
+Choose **Pinned** to narrow the list and **All** to show every row again.
+
+Click a subject under **Last commit** to open that commit's first
+changed file. Use **Commit history** in the row menu to browse commits
+instead. **Expand list** hides the sidebar until you restore it or
+leave the overview.
+
+Start typing in **Search branches and worktrees** from any live tab.
+**Results** starts with all matching worktrees, local branches and
+remote-tracking branches, even if you were browsing **Pinned**. Rows
+with the same name keep separate actions. Choose a tab or **Pinned**
+to narrow the list. **Results** widens the tab selection and **All**
+removes the pin filter. The search uses the project's loaded data.
+Use **Fetch** to update remote-tracking refs.
+Use the arrow keys and Enter to open a result on the current page.
+Back returns focus to search and restores the selected result and scroll
+position. If the result is no longer on the page, choose another row
+before pressing Enter.
+Escape clears the search and restores the previous tab, page, and pin filter.
+
+Archived entries stay out of Results unless you select **Include archived**
+when there are matches. Under **Pinned**, switch to **All** to see that
+option. Searching from **Archived** starts in that tab.
 
 ![Project overview with worktree inventory](images/guide-overview.webp)
 
@@ -133,8 +173,10 @@ The default branch is the one `origin/HEAD` names (`git clone` sets it), else `m
 
 ## Review any commit
 
-Commit history is always in the sidebar, following the project or
-branch you are viewing. Click a commit to review that commit's own
+Commit history in the sidebar follows the project or branch you are
+viewing. If a branch comparison has no changed files, choose a commit
+in the sidebar. **Show commits** reveals the list when the sidebar is
+collapsed. Click a commit to review that commit's own
 diff against its parent; no checkout, no new branch. The commit row in
 the review header keeps the subject visible; click it to expand the
 full description with the author, commit time, and copyable base and
@@ -406,6 +448,14 @@ P0-P3 severity. The chips above the list narrow by state (Open,
 Resolved, All) and by voice (All, Human, Agents, reading any
 participant), the project select narrows to one repository, and the
 search box matches thread and reply text as you type.
+
+Use **Threads** on a project overview to see both open and resolved
+threads for that project. The project picker distinguishes local and
+server copies of the same repository. WorktreeView applies the project
+filter before loading the latest 500 threads. Selecting **All projects**
+clears that filter. A Pulse link that specifies a server keeps all tabs
+on that server. Choose **Show all sources** above the tabs to clear the
+server and project filters while keeping your search and other filters.
 
 ![The Pulse Threads tab grouped by change, with participants and severities](images/guide-pulse-threads.webp)
 

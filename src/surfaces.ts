@@ -1,4 +1,5 @@
-import type { ChangedFile, GoneSurface, ReviewTarget, SurfacePinRef, Worktree } from "./navigation";
+import { bareBranchName, shortToken } from "./format.ts";
+import type { BranchInventory, BranchSummary, SurfaceListing, ChangedFile, GoneSurface, ReviewTarget, SurfacePinRef, Worktree } from "./navigation";
 
 // One sidebar child row the pin/archive logic operates on. Live rows come
 // from the worktree and branch inventory, gone rows from retrospection.
@@ -102,11 +103,100 @@ export function pinnedSurfaces(rows: SurfaceRow[]): SurfaceRow[] {
   return pinned;
 }
 
-// Archived search: case-insensitive substring match on label and detail.
-export function filterGoneSurfaces(surfaces: GoneSurface[], query: string): GoneSurface[] {
+export type InventorySource = "worktrees" | "branches" | "remote" | "archived";
+export type InventoryRow = {
+  source: InventorySource;
+  name: string;
+  identity: string;
+  head: string;
+  pinned: boolean;
+  worktree?: Worktree;
+  branch?: BranchSummary;
+  gone?: GoneSurface;
+  checkedOut?: boolean;
+};
+
+export function inventoryRowKey(row: InventoryRow): string {
+  return JSON.stringify([row.source, row.gone?.kind, row.identity, row.worktree?.branch]);
+}
+
+export function inventoryRows(worktrees: Worktree[], inventory?: BranchInventory | null, listing?: SurfaceListing): InventoryRow[] {
+  const pins = surfacePinIndex(listing?.pinned ?? []);
+  const local = new Map(inventory?.branches.map(branch => [branch.ref_name, branch]));
+  const checkedOut = new Set(worktrees.map(tree => tree.branch));
+  const rows: InventoryRow[] = worktrees.map(worktree => ({
+    source: "worktrees", worktree, branch: local.get(worktree.branch),
+    name: shortToken(worktree.branch), identity: worktree.path, head: local.get(worktree.branch)?.head ?? worktree.head,
+    pinned: pins.has(`worktree:${worktreeKey(worktree.path)}`),
+  }));
+  function appendBranches(source: InventorySource, branches: BranchSummary[]) {
+    for (const branch of [...branches].sort((a, b) => b.commit_date - a.commit_date)) {
+      rows.push({
+        source, branch, name: shortToken(branch.ref_name), identity: branch.ref_name, head: branch.head,
+        pinned: pins.has(`branch:${branch.ref_name}`), checkedOut: checkedOut.has(branch.ref_name),
+      });
+    }
+  }
+  if (inventory) {
+    appendBranches("branches", inventory.branches);
+    appendBranches("remote", inventory.remote_branches);
+  }
+  for (const gone of listing?.gone ?? []) {
+    if (gone.pinned_at !== null) continue;
+    rows.push({ source: "archived", gone, name: goneSurfaceLabel(gone), identity: gone.identity_key, head: gone.head_sha, pinned: false });
+  }
+  return rows;
+}
+
+type InventoryScope = InventorySource | "results";
+type BrowseState = { tab: InventorySource; page: number; pinned: boolean };
+export type Overview = {
+  tab: InventoryScope;
+  query: string;
+  page: number;
+  pinned: boolean;
+  expanded: boolean;
+  includeArchived: boolean;
+  origin?: BrowseState;
+};
+
+export const initialOverview: Overview = { tab: "worktrees", query: "", page: 0, pinned: false, expanded: false, includeArchived: false };
+
+export function searchOverview(state: Overview, query: string): Overview {
+  if (!query.trim()) return { ...state, ...state.origin, query, origin: undefined, includeArchived: false };
+  if (state.tab === "results" || state.origin) return { ...state, query, page: 0 };
+  const { tab, page, pinned } = state;
+  return { ...state, query, page: 0, pinned: false, origin: { tab, page, pinned }, tab: tab === "archived" ? tab : "results" };
+}
+
+export function matchInventory(rows: InventoryRow[], query: string) {
   const needle = query.trim().toLowerCase();
-  if (!needle) return surfaces;
-  return surfaces.filter((surface) => surface.label.toLowerCase().includes(needle) || surface.detail.toLowerCase().includes(needle));
+  if (!needle) return rows;
+  const hits: { row: InventoryRow; rank: number; sortName: string }[] = [];
+  for (const row of rows) {
+    const name = row.name.toLowerCase();
+    const sortName = row.source === "remote" ? bareBranchName(row.identity).toLowerCase() : name;
+    let rank: number;
+    if (name === needle || sortName === needle) rank = 0;
+    else if (name.endsWith("/" + needle)) rank = 1;
+    else if (name.includes(needle)) rank = 2;
+    else if ([row.identity, row.head, row.worktree?.branch, row.branch?.subject, row.branch?.author, row.gone?.label, row.gone?.detail].some(value => value?.toLowerCase().includes(needle))) rank = 3;
+    else continue;
+    hits.push({ row, rank, sortName });
+  }
+  return hits.sort((a, b) => a.rank - b.rank || a.sortName.localeCompare(b.sortName)).map(hit => hit.row);
+}
+
+export function scopeInventory(matches: InventoryRow[], { tab, pinned, includeArchived }: Overview) {
+  const counts = { worktrees: 0, branches: 0, remote: 0, archived: 0, results: 0 };
+  const items = matches.filter(row => {
+    if (pinned && !row.pinned && row.source !== "archived") return false;
+    counts[row.source]++;
+    const included = row.source !== "archived" || (includeArchived && !pinned);
+    if (included) counts.results++;
+    return tab === "results" ? included : tab === row.source;
+  });
+  return { items, counts };
 }
 
 // Open/reveal only needs a plausible checkout root; the backend re-validates
