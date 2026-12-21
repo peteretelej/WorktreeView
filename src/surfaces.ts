@@ -1,4 +1,5 @@
-import type { ChangedFile, GoneSurface, ReviewTarget, SurfacePinRef, Worktree } from "./navigation";
+import { shortToken } from "./format.ts";
+import type { BranchInventory, BranchSummary, SurfaceListing, ChangedFile, GoneSurface, ReviewTarget, SurfacePinRef, Worktree } from "./navigation";
 
 // One sidebar child row the pin/archive logic operates on. Live rows come
 // from the worktree and branch inventory, gone rows from retrospection.
@@ -100,6 +101,47 @@ export function pinnedSurfaces(rows: SurfaceRow[]): SurfaceRow[] {
   const pinned = rows.filter((row) => row.pinnedAt !== null);
   pinned.sort((left, right) => (right.pinnedAt ?? 0) - (left.pinnedAt ?? 0));
   return pinned;
+}
+
+export type InventorySource = "worktrees" | "branches" | "remote" | "archived";
+export type InventoryRow = {
+  source: InventorySource;
+  name: string;
+  identity: string;
+  head: string;
+  pinned: boolean;
+  worktree?: Worktree;
+  branch?: BranchSummary;
+  gone?: GoneSurface;
+  checkedOut?: boolean;
+};
+
+export function inventoryRows(worktrees: Worktree[], inventory?: BranchInventory | null, listing?: SurfaceListing): InventoryRow[] {
+  const pins = surfacePinIndex(listing?.pinned ?? []);
+  const local = new Map(inventory?.branches.map(branch => [branch.ref_name, branch]));
+  const checkedOut = new Set(worktrees.map(tree => tree.branch));
+  const rows: InventoryRow[] = worktrees.map(worktree => ({
+    source: "worktrees", worktree, branch: local.get(worktree.branch),
+    name: shortToken(worktree.branch), identity: worktree.path, head: worktree.head,
+    pinned: pins.has(`worktree:${worktreeKey(worktree.path)}`),
+  }));
+  function appendBranches(source: InventorySource, branches: BranchSummary[]) {
+    for (const branch of [...branches].sort((a, b) => b.commit_date - a.commit_date)) {
+      rows.push({
+        source, branch, name: shortToken(branch.ref_name), identity: branch.ref_name, head: branch.head,
+        pinned: pins.has(`branch:${branch.ref_name}`), checkedOut: checkedOut.has(branch.ref_name),
+      });
+    }
+  }
+  if (inventory) {
+    appendBranches("branches", inventory.branches);
+    appendBranches("remote", inventory.remote_branches);
+  }
+  for (const gone of listing?.gone ?? []) {
+    if (gone.pinned_at !== null) continue;
+    rows.push({ source: "archived", gone, name: goneSurfaceLabel(gone), identity: gone.identity_key, head: gone.head_sha, pinned: false });
+  }
+  return rows;
 }
 
 // Archived search: case-insensitive substring match on label and detail.

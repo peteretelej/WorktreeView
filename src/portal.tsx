@@ -155,6 +155,7 @@ export function PortalThreadsTab({ payload, repoNames, threadsState, threadsVoic
     .filter((group) => group.threads.length > 0);
   const activeChip = THREADS_STATE_FILTERS.find((chip) => chip.id === threadsState) ?? THREADS_STATE_FILTERS[0];
   const projects = projectOptions(groups.flatMap((group) => group.threads));
+  if (threadsProject && !projects.includes(threadsProject)) projects.push(threadsProject);
   const [paneRef, paneWidth] = usePaneWidth();
   const narrow = paneWidth > 0 && isNarrowAttention(paneWidth);
   const now = useNow(10000);

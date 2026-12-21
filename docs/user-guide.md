@@ -62,10 +62,16 @@ to expand or collapse its pinned items without leaving the current project.
 The button beside the app name collapses the navigator to icons. In narrow
 windows it opens the navigator over the current view.
 
-Opening a project lands on its overview. The header names the project
-with copyable chips for the path, the origin remote, and the default
-branch. Tabs split the inventory into Worktrees, Branches, Remote, and
-Archived, each with a count and a shared search box.
+Use the project header to pin the project, copy its path, choose the
+base branch, or fetch updates. The project actions menu includes **Copy
+clone URL**. The Worktrees, Branches, Remote, and Archived tabs show
+counts. **Threads** opens conversations for this project.
+
+Click the pin beside a row or drag the row onto **Pinned** to keep it
+in the sidebar. Choose **Pinned** to narrow the list and **All** to
+show every row again. Click a commit subject to open history, or use
+the row menu to copy details. **Expand list** hides the sidebar until
+you restore it or leave the overview.
 
 ![Project overview with worktree inventory](images/guide-overview.webp)
 

@@ -1,0 +1,62 @@
+.app-shell.inventory-expanded { grid-template-columns: minmax(0, 1fr); }
+.inventory-expanded .sidebar { display: none; }
+.app-shell.inventory-expanded .workspace { grid-column: 1; }
+
+.project-overview { display: flex; flex-direction: column; container-type: inline-size; }
+.project-overview > :not(.inventory-scroll) { flex-shrink: 0; }
+.project-overview .section-heading { align-items: center; }
+.project-title, .inventory-scope, .inventory-pages, .inventory-footer { display: flex; align-items: center; gap: 6px; }
+.project-title h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-source { color: var(--muted); font-size: 10px; }
+.project-overview .project-meta { margin-top: 2px; }
+.project-meta .meta-chip { max-width: 100%; padding: 0; border: 0; background: transparent; }
+.project-overview .base-select { border-color: var(--border); }
+.project-overview .base-select code { max-width: 16cqw; }
+.project-overview .compare-pop { left: auto; right: 0; max-width: calc(100cqw - 156px); }
+.project-overview .inventory-fetch { width: auto; gap: 6px; padding: 0 9px; border: 1px solid var(--border); font-size: 11px; }
+.project-overview .overview-tabs { justify-content: safe center; overflow-x: auto; }
+.project-overview .overview-tab { padding: 7px 12px; margin: 0; white-space: nowrap; }
+.project-overview .overview-filter { flex-flow: row wrap; gap: 8px; margin: 12px 16px; }
+.project-overview .overview-filter-input { min-width: 140px; flex: 1 1 180px; max-width: 420px; }
+.project-overview .overview-filter-input:focus-within { border-color: var(--primary); }
+.inventory-scope { gap: 1px; padding: 2px; border-radius: 6px; background: var(--surface-2); }
+.inventory-threads { margin-left: auto; }
+.inventory-scope button, .inventory-threads, .inventory-pin, .inventory-menu summary, .project-overview .overview-filter-input button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px;
+  border: 0; border-radius: 4px; padding: 0 8px; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer;
+}
+.inventory-scope button[aria-pressed="true"] { background: var(--background); color: var(--foreground); }
+.inventory-scope button:hover, .inventory-threads:hover, .inventory-menu summary:hover, .inventory-menu[open] summary { background: var(--surface); color: var(--foreground); }
+.inventory-scroll { overflow: auto; flex: 1; min-height: 145px; }
+.inventory-scroll :is(.table-header, .worktree-row) { grid-template-columns: minmax(0, 35fr) minmax(120px, 21fr) minmax(0, 37fr) 66px 26px; gap: 10px; padding-inline: 40px 14px; }
+.inventory-scroll .worktree-row { position: relative; min-height: 56px; padding-block: 8px; }
+.inventory-scroll .worktree-row:has(.inventory-menu[open]) { z-index: 3; }
+.inventory-scroll .inventory-pin { position: absolute; left: 8px; width: 26px; padding: 0; opacity: .6; }
+.inventory-pin:hover, .inventory-scroll .inventory-pin.pinned { color: var(--primary); opacity: 1; }
+.inventory-scroll .branch-title button, .inventory-scroll .row-commit-subject { min-width: 0; border: 0; padding: 0; background: transparent; text-align: left; color: inherit; cursor: pointer; }
+.inventory-scroll .branch-title button { display: flex; align-items: center; gap: 6px; }
+.inventory-scroll .branch-title svg { flex-shrink: 0; color: var(--muted); }
+.inventory-scroll .branch-name { display: flex; }
+.inventory-scroll .row-commit-subject:hover { color: var(--primary); text-decoration: underline; }
+.inventory-scroll .row-commit-age { display: flex; gap: 5px; align-items: center; }
+.inventory-scroll .status-chip.dirty::before { content: ""; width: 6px; height: 6px; margin-right: 5px; background: currentColor; border-radius: 50%; }
+.inventory-age { color: var(--muted); font: 10px var(--font-mono); }
+.inventory-menu { position: relative; }
+.inventory-menu summary { padding: 0; width: 26px; list-style: none; }
+.inventory-menu .project-menu { width: 174px; top: 26px; }
+.inventory-menu.above .project-menu { top: auto; bottom: 26px; }
+.inventory-footer { min-height: 38px; border-top: 1px solid var(--border); padding: 0 16px; gap: 12px; color: var(--muted); font-size: 11px; }
+.inventory-pages { margin-left: auto; }
+.inventory-pages .page-controls { border: 0; padding: 0; }
+
+@container (min-width: 670px) {
+  .inventory-scroll .last-commit-cell { display: flex; }
+  .inventory-scroll .table-header span:nth-child(3) { display: block; }
+}
+@container (max-width: 669px) {
+  .inventory-scroll :is(.table-header, .worktree-row) { grid-template-columns: minmax(0, 1fr) 122px 56px 26px; }
+  .inventory-scroll .last-commit-cell, .inventory-scroll .table-header span:nth-child(3) { display: none; }
+  .project-overview .overview-tab { padding-inline: 6px; }
+  .project-overview .section-heading { flex-wrap: wrap; gap: 6px; }
+  .inventory-footer { flex-wrap: wrap; gap: 3px; }
+}
