@@ -113,7 +113,7 @@ describe("bundled desktop surface pins and archived surfaces", () => {
       { timeoutMsg: "Tab must reach the first visible action" });
     await $('.inventory-menu[open]').$('button=Pin branch').click();
     await expect($(".inventory-menu[open]")).not.toBeExisting();
-    await expect($('button[aria-label="Unpin branch main"]')).toBeDisplayed();
+    await expect($('.worktree-row[title="refs/heads/main"] button[aria-label="Unpin branch main"]')).toBeDisplayed();
     await browser.execute(() => { document.querySelector(".inventory-scroll").style.removeProperty("max-height"); });
 
     await expect($('button[aria-label="Review branch main"]')).toBeDisplayed();
@@ -125,7 +125,7 @@ describe("bundled desktop surface pins and archived surfaces", () => {
     await expect($('.overview-filter-input input')).toHaveValue("");
     await expect($('.inventory-scope button:last-child')).toHaveAttribute("aria-pressed", "true");
     await $('.inventory-scope button:first-child').click();
-    await $('button[aria-label="Unpin branch main"]').click();
+    await $('.sidebar-children button[aria-label="Unpin branch main"]').click();
     await browser.waitUntil(async () => !(await $('button[aria-label="Review branch main"]').isExisting()));
 
     // Unpinned branches stay off the sidebar; the overview's Branches tab
