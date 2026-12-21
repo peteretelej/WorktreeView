@@ -2540,6 +2540,10 @@ button:disabled {
 .commits-load-more { flex: none; margin: 4px 6px; padding: 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-2); color: var(--foreground); cursor: pointer; font-size: 10px; }
 .commits-load-more:disabled { cursor: not-allowed; opacity: 0.55; }
 .nav-collapsed .commits-bar { display: none; }
+.app-shell:not(.nav-collapsed) .show-commits { display: none; }
+@media (max-width: 960px) {
+  .app-shell:not(.nav-drawer) .show-commits { display: inline-flex; }
+}
 
 .branch-name { display: inline-flex; min-width: 0; white-space: nowrap; font-family: var(--font-mono); }
 .branch-name > * { overflow: hidden; text-overflow: ellipsis; }

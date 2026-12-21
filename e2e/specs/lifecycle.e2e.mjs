@@ -179,6 +179,7 @@ describe("bundled desktop lifecycle", () => {
     await sidebarBranchRow.$(".branch-title").click();
     await expect($('section[aria-label="Code review"]')).toBeDisplayed();
     await expect($('span[aria-label="Review scope"]')).toHaveText("Committed only");
+    await expect($(".patch-body strong")).toHaveText("Choose a commit to review");
     await $(".crumb-link").click();
     await $(`.sidebar-children button.sidebar-worktree-row`).click();
     await expect($('section[aria-label="Code review"]')).toBeDisplayed();

@@ -168,8 +168,10 @@ The default branch is the one `origin/HEAD` names (`git clone` sets it), else `m
 
 ## Review any commit
 
-Commit history is always in the sidebar, following the project or
-branch you are viewing. Click a commit to review that commit's own
+Commit history in the sidebar follows the project or branch you are
+viewing. If a branch comparison has no changed files, choose a commit
+in the sidebar. **Show commits** reveals the list when the sidebar is
+collapsed. Click a commit to review that commit's own
 diff against its parent; no checkout, no new branch. The commit row in
 the review header keeps the subject visible; click it to expand the
 full description with the author, commit time, and copyable base and
