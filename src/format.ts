@@ -151,9 +151,3 @@ export function relativeTime(unixSeconds: number) {
   if (days < 7) return `${days}d ago`;
   return new Date(unixSeconds * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
-
-// host + path display form of a remote URL; copying always uses the full URL.
-export function originSlug(url: string) {
-  return url.replace(/\.git$/i, "").replace(/^(https?|ssh|git):\/\//i, "").replace(/^[^/@]+@/, "").replace(":", "/");
-}
-

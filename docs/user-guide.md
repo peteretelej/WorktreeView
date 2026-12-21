@@ -65,8 +65,12 @@ is open, keyboard focus stays in it. Press Escape to close it and return
 to the control you were using.
 
 Use the project header to pin the project, copy its path, choose the
-base branch, or fetch updates. The project actions menu includes **Copy
-clone URL**. The Worktrees, Branches, Remote, and Archived tabs show
+base branch, or fetch updates. In **Project actions**, hover over **Copy
+clone URL** or **Copy path** to preview the full value. **Copy clone URL**
+appears when the project has an origin. **Remove from WorktreeView** asks
+for confirmation before removing the project from the app.
+
+The Worktrees, Branches, Remote, and Archived tabs show
 counts. **Threads** opens conversations for this project.
 
 Click the pin beside a row or drag the row onto **Pinned** to keep it

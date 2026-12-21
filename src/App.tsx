@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
-import { Blocks, ChevronsLeft, Clock, Download, FileCheck, FolderGit2, MessageSquare, ChevronDown, ChevronRight, CircleDot, Copy, CornerUpLeft, GitBranch, GitCommitHorizontal, HardDrive, Inbox, LoaderCircle, MessagesSquare, MoreVertical, Pin, PinOff, Plus, Search, Server, Settings as SettingsIcon, Trash2, X } from "lucide-react";
+import { Blocks, ChevronsLeft, Clock, Download, FileCheck, FolderGit2, MessageSquare, ChevronDown, ChevronRight, CircleDot, Copy, CornerUpLeft, GitBranch, GitCommitHorizontal, HardDrive, Inbox, Link2, LoaderCircle, MessagesSquare, MoreVertical, Pin, PinOff, Plus, Search, Server, Settings as SettingsIcon, Trash2, X } from "lucide-react";
 import { createNavigationHistory, DEFAULT_PORTAL_FILTERS, sameReviewTarget, type AppLocation, type BranchInventory, type ChangedFile, type CommitDetail, type CommitInfo, type GoneSurface, type RecordedKey, type RefInventory, type ReviewIdentity, type ReviewScope, type ReviewTarget, type ReviewsStateFilter, type SurfaceListing, type ThreadsStateFilter, type ThreadsVoiceFilter, type Worktree } from "./navigation";
 import { autoReviewBase, workingChangesBase, type WorktreeReviewPreset } from "./reviewPresets";
 import { arrivalChangeLabel, arrivalProjectLabel, arrivalSentenceBody, canDeliverArrival, olderArrivalsSuffix, type SettingsLoadState } from "./arrivals";
@@ -30,7 +30,7 @@ import { HistoryView, type CommitPage, type HistoryEntry, type HistoryState } fr
 import "./App.css";
 import "./inventory.css";
 
-import { authorInitials, compactAge, errorCodeOf, errorMessage, isUnavailableProjectCode, originSlug, shortToken, type CommandError } from "./format";
+import { authorInitials, compactAge, errorCodeOf, errorMessage, isUnavailableProjectCode, shortToken, type CommandError } from "./format";
 import { unwrapLoad, type RemoteLoad, type RemoteLoadState } from "./remoteLoads";
 type Repo = { path: string; name: string; worktrees: Worktree[]; pinned_at: number | null; connectionId?: number | null };
 type SearchResult = { repo: Repo; worktree?: Worktree };
@@ -3014,14 +3014,20 @@ function App() {
 <button className={`icon-button ${menuOpen ? "open" : ""}`} type="button" aria-label="Project actions" title="Project actions" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}>
 <MoreVertical size={15} />
 </button>{menuOpen && <div className="project-menu" role="menu" aria-label="Project actions">
-<button className="menu-item" type="button" role="menuitem" onClick={() => { setMenuOpen(false); void togglePin(activeRepo); }}>{activeRepo.pinned_at === null ? <Pin size={13} /> : <PinOff size={13} />}{activeRepo.pinned_at === null ? "Pin project" : "Unpin project"}</button>
-{activeInventory?.origin_url && <button className="menu-item" role="menuitem" type="button" title={activeInventory.origin_url} aria-label="Copy clone URL" onClick={() => { void copyText(activeInventory.origin_url!); setMenuOpen(false); }}><Copy size={13} />Copy clone URL <span className="meta-chip-label">{originSlug(activeInventory.origin_url)}</span></button>}
-<button className="menu-item" type="button" role="menuitem" onClick={() => { void copyText(activeRepo.path); setMenuOpen(false); }}>
-<Copy size={13} />Copy path</button>
-<div className="menu-separator" />
+<button className="menu-item" type="button" role="menuitem" onClick={() => { setMenuOpen(false); void togglePin(activeRepo); }}>
+  {activeRepo.pinned_at === null ? <Pin size={14} /> : <PinOff size={14} />}
+  {activeRepo.pinned_at === null ? "Pin project" : "Unpin project"}
+</button>
+{activeInventory?.origin_url && <button className="menu-item" type="button" role="menuitem" aria-label="Copy clone URL" title={activeInventory.origin_url} onClick={() => { void copyText(activeInventory.origin_url!); setMenuOpen(false); }}>
+  <Link2 size={14} />Copy clone URL
+</button>}
+<button className="menu-item" type="button" role="menuitem" title={activeRepo.path} onClick={() => { void copyText(activeRepo.path); setMenuOpen(false); }}>
+  <Copy size={14} />Copy path
+</button>
+<div className="menu-separator" role="separator" />
 <button className="menu-item danger" type="button" role="menuitem" onClick={() => { setMenuOpen(false); setRemoveTarget(activeRepo); }}>
-<Trash2 size={13} />Remove from WorktreeView</button>
-<p className="menu-note">Removes the project from this app only. Your repository, worktrees, and history on disk are never touched.</p>
+  <Trash2 size={14} />Remove from WorktreeView
+</button>
 </div>}</div>}</div>{loading ? <Empty icon={<CircleDot size={24} />} title="Loading repositories..." detail="Reading saved repositories." /> : loadError ? <Empty icon={<CircleDot size={24} />} title="Repositories could not be loaded" detail={loadError} /> : !activeRepo ? <Empty icon={<FolderGit2 size={24} />} title="No repositories" detail="Open a local Git folder to begin." action={<button className="secondary-button" type="button" onClick={() => void openRepository()} disabled={opening}>Open repository...</button>} /> : activeRepoHydrating ? <Empty icon={<CircleDot size={24} />} title="Loading worktrees..." detail="Reading live worktree identity." /> : activeRepoError ? <Empty icon={<CircleDot size={24} />} title={activeProjectUnavailable ? "Project unavailable" : "Worktrees unavailable"} detail={activeRepoError.message} action={activeProjectUnavailable && activeRepo ? <div className="empty-actions"><button className="secondary-button" type="button" onClick={() => void relistProject(activeRepo.path, activeRepoEffectiveConnectionId)}>Re-check</button><button className="danger-button" type="button" onClick={() => setRemoveTarget(activeRepo)}>Remove from WorktreeView</button></div> : undefined} /> : activeRepo.worktrees.length === 0 ? <Empty icon={<CircleDot size={24} />} title="No worktrees" detail="This repository has no linked worktrees." /> : <>
 <ProjectInventory key={activeRepoKey} state={overview} onChange={setOverview} position={inventoryPosition}
   worktrees={activeRepo.worktrees} inventory={inventories[activeRepoKey]} listing={surfaces[activeRepoKey]}
