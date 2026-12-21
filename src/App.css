@@ -215,6 +215,7 @@ code,
 }
 
 .nav-scrim { position: fixed; inset: 0; border: 0; z-index: 40; background: var(--scrim); }
+.nav-drawer :is(.arrival-cue, .skill-cue) { display: none; }
 .brand-row .nav-toggle { flex: none; margin-left: auto; }
 .nav-collapsed .brand-row { justify-content: center; }
 .nav-collapsed .brand-row .nav-toggle { margin: 0; transform: rotate(180deg); }
