@@ -55,8 +55,9 @@
 .inventory-age { color: var(--muted); font: 10px var(--font-mono); }
 .inventory-menu { position: relative; }
 .inventory-menu summary { padding: 0; width: 26px; list-style: none; }
-.inventory-menu .project-menu { width: 174px; top: 26px; }
-.inventory-menu.above .project-menu { top: auto; bottom: 26px; }
+.inventory-menu summary::-webkit-details-marker { display: none; }
+.inventory-menu summary svg { pointer-events: none; }
+.inventory-menu .project-menu { width: 174px; top: 0; overflow-y: auto; overscroll-behavior: contain; }
 .inventory-footer { min-height: 38px; border-top: 1px solid var(--border); padding: 0 16px; gap: 12px; color: var(--muted); font-size: 11px; }
 .inventory-pages { margin-left: auto; }
 .inventory-pages .page-controls { border: 0; padding: 0; }

@@ -98,7 +98,24 @@ describe("bundled desktop surface pins and archived surfaces", () => {
         { timeoutMsg: "Back must return focus to project search" });
     }
 
-    await $('button[aria-label="Pin branch main"]').click();
+    // At minimum height the second row has too little space above or below it.
+    await browser.execute(() => { document.querySelector(".inventory-scroll").style.maxHeight = "264px"; });
+    await $('.worktree-row[title="refs/heads/main"] summary').click();
+    await browser.waitUntil(async () => browser.execute(() => {
+      const items = document.querySelectorAll(".inventory-menu[open] button");
+      return items.length > 0 && Array.from(items).every(item => {
+        const box = item.getBoundingClientRect();
+        return item.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+      });
+    }), { timeoutMsg: "every branch action must be reachable inside the short list" });
+    await browser.keys("Tab");
+    await browser.waitUntil(async () => browser.execute(() => document.activeElement?.matches(".inventory-menu[open] .menu-item:first-child")),
+      { timeoutMsg: "Tab must reach the first visible action" });
+    await $('.inventory-menu[open]').$('button=Pin branch').click();
+    await expect($(".inventory-menu[open]")).not.toBeExisting();
+    await expect($('button[aria-label="Unpin branch main"]')).toBeDisplayed();
+    await browser.execute(() => { document.querySelector(".inventory-scroll").style.removeProperty("max-height"); });
+
     await expect($('button[aria-label="Review branch main"]')).toBeDisplayed();
     await expect($('button[aria-label="Review worktree main"]')).toBeDisplayed();
     await openInventoryTab("Remote");

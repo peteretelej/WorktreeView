@@ -16,6 +16,26 @@ const tabs = [
 const results = { id: "results", label: "Results", pager: "Result pages" } as const;
 const sources = { worktrees: "Worktree", branches: "Local", remote: "Remote", archived: "Archived" };
 
+function placeRowMenu(list: HTMLDivElement) {
+  const details = list.querySelector<HTMLDetailsElement>(".inventory-menu[open]");
+  if (!details) return;
+  const menu = details.querySelector<HTMLElement>(".project-menu")!;
+  const top = list.getBoundingClientRect().top + 4;
+  const bottom = top + list.clientHeight - 8;
+  const anchor = details.getBoundingClientRect();
+  menu.style.maxHeight = `${bottom - top}px`;
+  const height = menu.offsetHeight;
+  menu.style.right = "";
+  if (anchor.bottom + 2 + height <= bottom) {
+    menu.style.top = "calc(100% + 2px)";
+  } else if (anchor.top - height - 2 >= top) {
+    menu.style.top = `-${height + 2}px`;
+  } else {
+    menu.style.right = "calc(100% + 4px)";
+    menu.style.top = `${Math.max(top, Math.min(anchor.top, bottom - height)) - anchor.top}px`;
+  }
+}
+
 function highlight(text: string, needle: string) {
   const at = needle ? text.toLowerCase().indexOf(needle) : -1;
   if (at < 0) return text;
@@ -69,6 +89,12 @@ export function ProjectInventory({ state, position, onChange, worktrees, invento
       if (position.current) position.current.scrollTop = scroll.scrollTop;
     };
   }, [position]);
+  useLayoutEffect(() => {
+    const scroll = list.current!;
+    const observer = new ResizeObserver(() => placeRowMenu(scroll));
+    observer.observe(scroll);
+    return () => observer.disconnect();
+  }, []);
   useLayoutEffect(() => {
     if (cursor >= 0) document.getElementById(`inventory-row-${cursor}`)?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
@@ -154,10 +180,13 @@ export function ProjectInventory({ state, position, onChange, worktrees, invento
         <div className="row-commit-age">{head && <span className="commit-hash"><code title={head}>{detached && "HEAD "}{shortToken(head)}</code><CopyButton ghost value={head} label={`Copy commit hash ${shortToken(head)}`} /></span>}<span className="path-text">{highlight(branch?.author ?? "", needle)}</span></div>
       </div>
       <span className="inventory-age">{date ? relativeTime(date) : ""}</span>
-      <details className="inventory-menu" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
-        <summary aria-label={`Actions for ${name}`} onClick={e => { e.currentTarget.focus(); e.currentTarget.parentElement?.classList.toggle("above", e.currentTarget.getBoundingClientRect().bottom > window.innerHeight - 220); }}><MoreHorizontal size={15} /></summary>
-        <div className="project-menu" onClick={closeMenu}>
-          {!gone && <button type="button" className="menu-item" onClick={() => onReview(row)}>Open review</button>}
+      <details className="inventory-menu" onToggle={e => { if (e.currentTarget.open) placeRowMenu(list.current!); }}
+        onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }}
+        onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); } }}>
+        <summary aria-label={`Actions for ${name}`} onClick={e => e.currentTarget.focus()}><MoreHorizontal size={15} /></summary>
+        {/* WebKit blurs the summary before a button click, closing the menu over the row underneath. */}
+        <div className="project-menu" onMouseDown={e => e.preventDefault()} onClick={closeMenu}>
+          {!gone && <button type="button" className="menu-item" onClick={() => open(row)}>Open review</button>}
           <button type="button" className="menu-item" onClick={() => onHistory(row)}>Commit history</button>
           <button type="button" className="menu-item" onClick={() => void copyText(name)}>Copy name</button>
           <button type="button" className="menu-item" onClick={() => void copyText(identity)}>{kind === "branch" ? "Copy full ref" : "Copy path"}</button>
@@ -202,7 +231,9 @@ export function ProjectInventory({ state, position, onChange, worktrees, invento
     </div>
     {branchPending && items.length > 0 && <div className="inventory-notice" role="status">{inventory === null ? "Branch inventory unavailable. Showing available matches." : "Loading branches..."}</div>}
     {needle && cursorKey !== null && cursor < 0 && visible.length > 0 && <div className="inventory-notice" role="status">Results changed. Select a row to open it.</div>}
-    <div className={`inventory-scroll ${tab === "results" ? "combined" : ""}`} ref={list}>
+    <div className={`inventory-scroll ${tab === "results" ? "combined" : ""}`} ref={list} onScroll={e => {
+      e.currentTarget.querySelector(".inventory-menu[open]")?.removeAttribute("open");
+    }}>
       <div className="table-header" aria-hidden="true">{tab === "results" && <span className="inventory-source">Source</span>}<span>{tab === "archived" ? "Archived surface" : tab === "worktrees" ? "Worktree" : tab === "results" ? "Name" : "Branch"}</span><span>{tab === "archived" ? "" : "Status"}</span><span>{tab === "archived" ? "Commit" : "Last commit"}</span><span>{tab === "archived" ? "Last seen" : "Age"}</span></div>
       <div className="worktree-list" id="inventory-rows">{visible.map(renderRow)}
         {!items.length && <div className="filter-empty">{branchPending ? inventory === null ? "Branch inventory unavailable" : "Loading branch inventory..." : pinned ? <button className="link-button" type="button" onClick={() => update({ pinned: false })}>Show unpinned {emptyLabel}</button> : needle ? `No ${emptyLabel} match "${query}"` : tab === "remote" ? <>No remote branches yet. <button className="link-button" type="button" disabled={fetching} onClick={onFetch}>Fetch remote</button></> : `No ${emptyLabel}`}</div>}
