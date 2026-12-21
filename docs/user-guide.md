@@ -60,7 +60,9 @@ buttons that cannot succeed.
 Select a project name to open its overview. Use the arrow beside the name
 to expand or collapse its pinned items without leaving the current project.
 The button beside the app name collapses the navigator to icons. In narrow
-windows it opens the navigator over the current view.
+windows it opens the navigator over the current view. While the navigator
+is open, keyboard focus stays in it. Press Escape to close it and return
+to the control you were using.
 
 Use the project header to pin the project, copy its path, choose the
 base branch, or fetch updates. The project actions menu includes **Copy

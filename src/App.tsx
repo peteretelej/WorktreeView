@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -162,8 +162,13 @@ function App() {
   const [loading, setLoading] = useState(true); const [opening, setOpening] = useState(false); const [loadError, setLoadError] = useState(""); const [operationError, setOperationError] = useState(""); const [repoErrors, setRepoErrors] = useState<Record<string, RepoError>>({}); const [hydratingRepos, setHydratingRepos] = useState<Record<string, number>>({});
   const [collapsed, setCollapsed] = useState(false); const [paletteOpen, setPaletteOpen] = useState(false); const [query, setQuery] = useState(""); const [searchPage, setSearchPage] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const navigatorToggle = useRef<HTMLButtonElement>(null);
+  const drawerOpener = useRef<HTMLElement | null>(null);
   const narrowNav = useMemo(() => window.matchMedia("(max-width: 960px)"), []);
   function toggleNavigator() {
+    if (narrowNav.matches && !drawerOpen) {
+      drawerOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     if (overview.expanded) {
       setOverview(current => ({ ...current, expanded: false }));
       setCollapsed(false);
@@ -173,9 +178,19 @@ function App() {
     if (narrowNav.matches) setDrawerOpen((value) => !value);
     else setCollapsed((value) => !value);
   }
+  useLayoutEffect(() => {
+    if (drawerOpen) {
+      navigatorToggle.current?.focus();
+    } else if (drawerOpener.current) {
+      drawerOpener.current.focus({ preventScroll: true });
+      drawerOpener.current = null;
+    }
+  }, [drawerOpen]);
   useEffect(() => {
     function close() { setDrawerOpen(false); }
-    function escape(event: KeyboardEvent) { if (event.key === "Escape") close(); }
+    function escape(event: KeyboardEvent) {
+      if (event.key === "Escape" && !event.defaultPrevented && !document.querySelector("dialog[open]")) close();
+    }
     narrowNav.addEventListener("change", close);
     window.addEventListener("keydown", escape);
     return () => {
@@ -2835,7 +2850,7 @@ function App() {
 <div className="brand-row">
 <BrandMark />
 <span className="brand-name">WorktreeView</span>
-<button className="icon-button nav-toggle" type="button" title="Toggle project navigator (Ctrl B)" aria-label="Toggle project navigator" onClick={toggleNavigator}><ChevronsLeft size={16} /></button>
+<button ref={navigatorToggle} className="icon-button nav-toggle" type="button" title="Toggle project navigator (Ctrl B)" aria-label="Toggle project navigator" onClick={toggleNavigator}><ChevronsLeft size={16} /></button>
 </div>
 <button className="open-repository-button" type="button" aria-label="Open repository" title={collapsed ? undefined : "Open repository"} data-tip="Open repository..." onClick={() => void openRepository()} disabled={opening}>
 <FolderGit2 size={14} />
@@ -2926,7 +2941,7 @@ function App() {
 <HardDrive size={13} />read-only / local</span>
 </div>
 </aside>
-<section className="workspace">
+<section className="workspace" inert={drawerOpen}>
 <div className="live-error" role="status" aria-live="polite">{statusMessage}</div>{operationError && <div className="operation-error" role="status"><span className="operation-error-message">{operationError}</span><button className="error-dismiss" type="button" aria-label="Dismiss error" title="Dismiss" onClick={() => setOperationError("")}><X size={12} /></button></div>}{pendingDeepLinkConfirm && <div className="deep-link-banner" role="region" aria-label="Deep link repository confirmation"><div className="deep-link-banner-copy"><strong>Open unregistered repository?</strong><span>This link targets {pendingDeepLinkConfirm.targetSummary}: <code>{pendingDeepLinkConfirm.path}</code></span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => void confirmDeepLinkRepo()}>{pendingDeepLinkConfirm.busy ? "Adding..." : "Add repository & open"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkConfirm.busy} onClick={() => updatePendingDeepLinkConfirm(null)}>Cancel</button></div></div>}{pendingDeepLinkFetch && <div className="deep-link-banner" role="region" aria-label="Deep link fetch recovery"><div className="deep-link-banner-copy"><strong>Ref not found locally</strong><span>Could not resolve <code>{pendingDeepLinkFetch.missingRef}</code> for {pendingDeepLinkFetch.targetSummary}. Fetch from remotes to retry.</span></div><div className="deep-link-banner-actions"><button className="primary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => void retryDeepLinkAfterFetch()}>{pendingDeepLinkFetch.busy ? "Fetching..." : "Fetch remotes & retry"}</button><button className="secondary-button" type="button" disabled={pendingDeepLinkFetch.busy} onClick={() => updatePendingDeepLinkFetch(null)}>Dismiss</button></div></div>}{topBarLabel && <TopBar label={topBarLabel} canBack={nav.canBack()} canForward={nav.canForward()} onBack={() => navigate(-1)} onForward={() => navigate(1)} onSearch={openPalette} />}<main className="content">{portalLocation ?
       <div className="portal-view">
         <header className="portal-head">
