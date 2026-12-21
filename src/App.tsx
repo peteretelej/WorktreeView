@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { createRef, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -15,7 +15,7 @@ import { DEFAULT_ZOOM, snapZoom, stepZoom, zoomShortcut } from "./zoom";
 import { snapTextScale, stepTextScale } from "./textScale";
 import { imageMimeForPath } from "./stream";
 import { initialOverview, searchOverview, pinnedSurfaces, surfaceRows, worktreeKey, type SurfaceRow } from "./surfaces";
-import { BranchName, ProjectInventory } from "./inventory";
+import { BranchName, ProjectInventory, type InventoryPosition } from "./inventory";
 import { ATTENTION_TABS, attentionAge, attentionPreview, attentionRows, attentionStatus, attentionTabCounts, groupedChangeLabel, isNarrowAttention, requestStatusLabel, reviewsBackLabel, rowsForAttentionTab, type AttentionCategory, type AttentionQueue, type AttentionRow, type RequestChange, type ReviewRequestRow } from "./requests.ts";
 import { normalizeReviewsSearch, threadListScope, threadIdentityRef, type PortalActivityEvent, type PortalReviewRow, type PortalSearchMatches, type PortalThreadDetail as PortalThreadRecord, type PortalThreadGroup, type ReviewIdentityRef } from "./portal.ts";
 import { PortalActivityTab, PortalReviewsTab, PortalThreadDetail, PortalThreadsTab, useNow, usePaneWidth, type PortalActivityPayload, type PortalReviewsPayload, type PortalThreadPayload, type PortalThreadsPayload } from "./portal.tsx";
@@ -863,6 +863,7 @@ function App() {
       window.clearInterval(timer);
     };
   }, [activeRepo?.path, activeRepo?.connectionId]);
+  const inventoryPosition = useMemo(() => createRef<InventoryPosition>(), [activeRepoKey]);
   useEffect(() => setOverview(initialOverview), [activeRepoPath, activeRepoEffectiveConnectionId]);
   useEffect(() => {
     if (location.kind !== "inbox") setOverview(current => current.expanded ? { ...current, expanded: false } : current);
@@ -2979,6 +2980,7 @@ function App() {
           if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented || !overview.query || menuOpen || drawerOpen) return;
           if ((event.target as Element).closest(".base-select-wrap")) return;
           event.preventDefault();
+          inventoryPosition.current = null;
           setOverview(searchOverview(overview, ""));
           event.currentTarget.querySelector<HTMLInputElement>(".overview-filter-input input")?.focus();
           event.currentTarget.querySelector(".inventory-scroll")?.scrollTo(0, 0);
@@ -3010,7 +3012,7 @@ function App() {
 <Trash2 size={13} />Remove from WorktreeView</button>
 <p className="menu-note">Removes the project from this app only. Your repository, worktrees, and history on disk are never touched.</p>
 </div>}</div>}</div>{loading ? <Empty icon={<CircleDot size={24} />} title="Loading repositories..." detail="Reading saved repositories." /> : loadError ? <Empty icon={<CircleDot size={24} />} title="Repositories could not be loaded" detail={loadError} /> : !activeRepo ? <Empty icon={<FolderGit2 size={24} />} title="No repositories" detail="Open a local Git folder to begin." action={<button className="secondary-button" type="button" onClick={() => void openRepository()} disabled={opening}>Open repository...</button>} /> : activeRepoHydrating ? <Empty icon={<CircleDot size={24} />} title="Loading worktrees..." detail="Reading live worktree identity." /> : activeRepoError ? <Empty icon={<CircleDot size={24} />} title={activeProjectUnavailable ? "Project unavailable" : "Worktrees unavailable"} detail={activeRepoError.message} action={activeProjectUnavailable && activeRepo ? <div className="empty-actions"><button className="secondary-button" type="button" onClick={() => void relistProject(activeRepo.path, activeRepoEffectiveConnectionId)}>Re-check</button><button className="danger-button" type="button" onClick={() => setRemoveTarget(activeRepo)}>Remove from WorktreeView</button></div> : undefined} /> : activeRepo.worktrees.length === 0 ? <Empty icon={<CircleDot size={24} />} title="No worktrees" detail="This repository has no linked worktrees." /> : <>
-<ProjectInventory key={activeRepoKey} state={overview} onChange={setOverview}
+<ProjectInventory key={activeRepoKey} state={overview} onChange={setOverview} position={inventoryPosition}
   worktrees={activeRepo.worktrees} inventory={inventories[activeRepoKey]} listing={surfaces[activeRepoKey]}
   statuses={statusByPath} selected={selectedWorktreePath} updated={refreshedAt[activeRepoKey]}
   onPin={activeRepoRemote ? undefined : row => void toggleSurfacePin(activeRepoPath, row.gone?.kind ?? (row.worktree ? "worktree" : "branch"), row.identity, !row.pinned)}

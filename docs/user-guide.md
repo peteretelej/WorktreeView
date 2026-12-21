@@ -83,6 +83,9 @@ to narrow the list. **Results** widens the tab selection and **All**
 removes the pin filter. The search uses the project's loaded data.
 Use **Fetch** to update remote-tracking refs.
 Use the arrow keys and Enter to open a result on the current page.
+Back returns focus to search and restores the selected result and scroll
+position. If the result is no longer on the page, choose another row
+before pressing Enter.
 Escape clears the search and restores the previous tab, page, and pin filter.
 
 Archived entries stay out of Results unless you select **Include archived**

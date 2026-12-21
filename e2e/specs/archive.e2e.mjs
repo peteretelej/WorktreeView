@@ -82,14 +82,30 @@ describe("bundled desktop surface pins and archived surfaces", () => {
     await projectSearch.setValue("main");
     await browser.waitUntil(async () => (await $$(".worktree-row")).length === 3);
     await expect($('.inventory-scope button:first-child')).toHaveAttribute("aria-pressed", "true");
+
+    // Back must keep Enter on the branch, even though the checkout ranks first.
+    await projectSearch.click();
+    await browser.keys("ArrowDown");
+    await browser.keys("ArrowDown");
+    for (let visit = 0; visit < 2; visit += 1) {
+      await expect($(".worktree-row.selected")).toHaveAttribute("title", "refs/heads/main");
+      await expect($(".worktree-row.selected .branch-title button")).toHaveAttribute("aria-current", "true");
+      await browser.keys("Enter");
+      await expect($(".review-view .scope-fixed")).toHaveText("Committed only");
+      await expect($(".review-view .crumb-leaf")).toHaveAttribute("title", "refs/heads/main");
+      await $('button[aria-label="Navigate back"]').click();
+      await browser.waitUntil(async () => browser.execute(() => document.activeElement?.matches(".overview-filter-input input")),
+        { timeoutMsg: "Back must return focus to project search" });
+    }
+
     await $('button[aria-label="Pin branch main"]').click();
     await expect($('button[aria-label="Review branch main"]')).toBeDisplayed();
     await expect($('button[aria-label="Review worktree main"]')).toBeDisplayed();
     await openInventoryTab("Remote");
     await expect($('.worktree-row[title="refs/remotes/origin/main"]')).toBeDisplayed();
-    await expect(projectSearch).toHaveValue("main");
+    await expect($('.overview-filter-input input')).toHaveValue("main");
     await browser.keys("Escape");
-    await expect(projectSearch).toHaveValue("");
+    await expect($('.overview-filter-input input')).toHaveValue("");
     await expect($('.inventory-scope button:last-child')).toHaveAttribute("aria-pressed", "true");
     await $('.inventory-scope button:first-child').click();
     await $('button[aria-label="Unpin branch main"]').click();

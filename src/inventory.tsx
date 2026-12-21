@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { ChevronsLeft, ChevronsRight, GitBranch, Maximize2, MessageSquare, Minimize2, MoreHorizontal, Pin, Search, X } from "lucide-react";
 import { copyText } from "./clipboard";
 import { changesLabel, isDefaultRow, isMainBranchRow, relativeTime, shortToken, STALE_AFTER_SECONDS } from "./format";
@@ -21,8 +21,11 @@ function highlight(text: string, needle: string) {
   if (at < 0) return text;
   return <>{text.slice(0, at)}<mark>{text.slice(at, at + needle.length)}</mark>{text.slice(at + needle.length)}</>;
 }
+export type InventoryPosition = { key: string; scrollTop: number };
+
 type Props = {
   state: Overview;
+  position: RefObject<InventoryPosition | null>;
   onChange: (next: Overview) => void;
   worktrees: Worktree[];
   inventory: BranchInventory | null | undefined;
@@ -38,7 +41,7 @@ type Props = {
   fetching: boolean;
 };
 
-export function ProjectInventory({ state, onChange, worktrees, inventory, listing, statuses, selected, updated, onPin, onReview, onHistory, onThreads, onFetch, fetching }: Props) {
+export function ProjectInventory({ state, position, onChange, worktrees, inventory, listing, statuses, selected, updated, onPin, onReview, onHistory, onThreads, onFetch, fetching }: Props) {
   const { tab, query, expanded } = state;
   const rows = useMemo(() => inventoryRows(worktrees, inventory, listing), [worktrees, inventory, listing]);
   const needle = query.trim().toLowerCase();
@@ -48,20 +51,36 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
   const activeTabs = needle ? [results, ...tabs] : tabs;
   const active = activeTabs.find(t => t.id === tab)!;
   const filter = tab === "archived" ? "Filter archived" : "Search branches and worktrees";
-  const [cursorKey, setCursorKey] = useState<string | null>(null);
+  const [cursorKey, setCursorKey] = useState(() => position.current?.key ?? null);
   const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const size = tab === "worktrees" ? 100 : 50;
   const pages = Math.max(1, Math.ceil(items.length / size));
   const page = Math.min(state.page, pages - 1);
   const visible = items.slice(page * size, (page + 1) * size);
   const cursor = !needle || cursorKey === null ? -1 : visible.findIndex(row => inventoryRowKey(row) === cursorKey);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const scroll = list.current!;
+    if (position.current) {
+      scroll.scrollTop = position.current.scrollTop;
+      input.current?.focus({ preventScroll: true });
+    }
+    return () => {
+      if (position.current) position.current.scrollTop = scroll.scrollTop;
+    };
+  }, [position]);
+  useLayoutEffect(() => {
     if (cursor >= 0) document.getElementById(`inventory-row-${cursor}`)?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
-  const list = useRef<HTMLDivElement>(null);
   const pinDrop = useRef<HTMLButtonElement>(null);
   const drag = useRef<{ x: number; y: number; id: number } | null>(null);
+  function selectResult(row: InventoryRow) {
+    const key = inventoryRowKey(row);
+    position.current = { key, scrollTop: 0 };
+    setCursorKey(key);
+  }
   const update = (patch: Partial<Overview>) => {
+    position.current = null;
     setCursorKey(null);
     onChange({ ...state, page: 0, ...patch });
     list.current?.scrollTo(0, 0);
@@ -69,7 +88,11 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
   const branchPending = !inventory && (tab === "results" || tab === "branches" || tab === "remote");
   const emptyLabel = tab === "archived" ? "archived surfaces" : tab === "remote" ? "remote branches" : tab;
   const defaultBranch = inventory?.default_branch;
-  const open = (row: InventoryRow) => row.gone ? onHistory(row) : onReview(row);
+  function open(row: InventoryRow) {
+    if (needle) selectResult(row);
+    if (row.gone) onHistory(row);
+    else onReview(row);
+  }
 
   function changeQuery(value: string) {
     update(searchOverview(state, value));
@@ -87,7 +110,9 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
     const date = gone ? gone.last_seen_at / 1000 : branch?.commit_date;
     const pinLabel = `${row.pinned ? "Unpin" : "Pin"} ${kind}`;
     const closeMenu = (event: MouseEvent) => event.currentTarget.closest("details")?.removeAttribute("open");
-    return <div id={`inventory-row-${index}`} key={inventoryRowKey(row)} className={`worktree-row ${(needle ? cursor === index : worktree && identity === selected) ? "selected" : ""}`} title={identity}
+    const current = needle ? cursor === index : !!worktree && identity === selected;
+    const label = `${gone ? "Open history for archived" : "Review"} ${kind} ${name} (${identity})`;
+    return <div id={`inventory-row-${index}`} key={inventoryRowKey(row)} className={`worktree-row ${current ? "selected" : ""}`} title={identity}
       onClick={event => { if (!(event.target as Element).closest("button, details")) open(row); }}
       onPointerDown={event => {
         if (!onPin || row.pinned || !pinDrop.current || event.button || event.pointerType !== "mouse" || (event.target as Element).closest("button:not(.branch-title button), details")) return;
@@ -110,7 +135,7 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
       {tab === "results" && <span className="inventory-source">{sources[row.source]}</span>}
       <div className="worktree-cell">
         <div className="branch-title">
-          <button type="button" onClick={() => open(row)}><GitBranch size={13} /><strong><BranchName name={name} needle={needle} /></strong></button>
+          <button id={`inventory-target-${index}`} type="button" aria-label={label} aria-current={current || undefined} onClick={() => open(row)}><GitBranch size={13} /><strong><BranchName name={name} needle={needle} /></strong></button>
           {isMainBranchRow(ref, defaultBranch) && <span className="main-badge">main</span>}
           {detached && <span className="detached-badge">detached</span>}
           {worktree && branch && Date.now() / 1000 - branch.commit_date > STALE_AFTER_SECONDS && <span className="stale-badge">stale</span>}
@@ -148,7 +173,7 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
     <div className="overview-filter">
       <label className="overview-filter-input"><Search size={14} />
         <input ref={input} type="text" aria-label={filter} placeholder={filter} value={query}
-          aria-activedescendant={visible[cursor] && needle ? `inventory-row-${cursor}` : undefined}
+          aria-controls="inventory-rows" aria-activedescendant={cursor >= 0 ? `inventory-target-${cursor}` : undefined}
           onChange={event => changeQuery(event.currentTarget.value)}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing || !needle) return;
@@ -162,7 +187,7 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const next = event.key === "ArrowDown" ? Math.min(cursor + 1, visible.length - 1) : Math.max(cursor - 1, 0);
-              setCursorKey(inventoryRowKey(visible[next]));
+              selectResult(visible[next]);
             }
           }} />
         {query && <button type="button" aria-label="Clear search" onClick={() => { changeQuery(""); input.current?.focus(); }}><X size={14} /></button>}
@@ -179,7 +204,7 @@ export function ProjectInventory({ state, onChange, worktrees, inventory, listin
     {needle && cursorKey !== null && cursor < 0 && visible.length > 0 && <div className="inventory-notice" role="status">Results changed. Select a row to open it.</div>}
     <div className={`inventory-scroll ${tab === "results" ? "combined" : ""}`} ref={list}>
       <div className="table-header" aria-hidden="true">{tab === "results" && <span className="inventory-source">Source</span>}<span>{tab === "archived" ? "Archived surface" : tab === "worktrees" ? "Worktree" : tab === "results" ? "Name" : "Branch"}</span><span>{tab === "archived" ? "" : "Status"}</span><span>{tab === "archived" ? "Commit" : "Last commit"}</span><span>{tab === "archived" ? "Last seen" : "Age"}</span></div>
-      <div className="worktree-list">{visible.map(renderRow)}
+      <div className="worktree-list" id="inventory-rows">{visible.map(renderRow)}
         {!items.length && <div className="filter-empty">{branchPending ? inventory === null ? "Branch inventory unavailable" : "Loading branch inventory..." : pinned ? <button className="link-button" type="button" onClick={() => update({ pinned: false })}>Show unpinned {emptyLabel}</button> : needle ? `No ${emptyLabel} match "${query}"` : tab === "remote" ? <>No remote branches yet. <button className="link-button" type="button" disabled={fetching} onClick={onFetch}>Fetch remote</button></> : `No ${emptyLabel}`}</div>}
       </div>
     </div>
